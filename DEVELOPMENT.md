@@ -569,3 +569,77 @@ D 部分原本要和"上一版 13.2 MB 旧 exe"对比启动耗时（`_startup_ti
 - 判"窗口有没有出现"不要只靠标题子串，尤其是被比较的 exe 可能来自改名之前；
 - 归档 exe 时**把构建提交号一起记下来**，否则事后分不清这份备份到底是哪一版；
 - 会弹窗的验证脚本**先问用户**再跑（`_diag_old_exe_launch.py` 顶部已加警告）。
+
+---
+
+## 1.1 输出目录（默认 Videos）+ 人性化改造（2026-12-15）
+
+### 输出目录
+
+- 默认 `%USERPROFILE%\Videos`（界面上显示拼接后的完整路径，如 `C:\Users\Administrator\Videos`），
+  改过会记住（`av1_batch_converter.json`：`%APPDATA%` 下的打包版 / 源码版放脚本旁边，
+  已进 `.gitignore`）。也可以直接粘贴路径；清空后开跑会自动落回默认值（`resolve_output_dir()`），
+  不会弹「必填」之类的提示 —— 用户 2026-12-15 明确要求不要"必填"这种反直觉设计。
+- 名字现在不出现在源文件目录了（除非你选的就是那里）：非 `.mp4` 源 → `<原名>.mp4`；
+  `.mp4` 源 → `<原名>.av1.mp4`（原名就是 mp4，写同名会把正在解码的源文件顶掉）；
+  与输出目录里已有的文件撞名 → `<原名> (2).mp4`，**永不覆盖已存在的文件**。
+  `plan_outputs()` 在开跑前就把整批的目标名字定好（同批次内两个同名也编号）。
+- **不再删源文件**。编码写 `.av1part` 临时文件，`os.replace` 改成正名；失败/取消清掉临时文件。
+- 坑：临时文件扩展名 `.av1part` 不是已知容器，ffmpeg 报 `Unable to choose an output format`
+  → 必须显式 `-f mp4`（`ffmpeg_command()` 里那个 `-f mp4` 不是多余的）。
+- 坑：`-loglevel error` 把带 Duration 的横幅也吞了（stderr 一行都没有）→ 总时长改用一次
+  `ffmpeg -hide_banner -i <file>` 的 `probe_duration()` 读（不依赖 ffprobe，内置包只带 ffmpeg.exe）。
+- 坑：libaom 会间歇输出 `out_time_us=N/A`，别拿它当 0 或清空位置，要保留上次进度。
+- 转换子进程 `cwd` 设成输出目录：`ffmpeg` 对相对输出路径会按自己的 cwd 解析。
+
+### 实时进度
+
+- ffmpeg 加 `-nostats -progress pipe:1`：stdout 一行一个 `key=value`（`out_time_us=` / `progress=end`），
+  `ProgressTracker` 解析成百分比；总时长 `probe_duration()` 给。
+- 列表每行带状态：`- 路径` / `>> 路径 · 21% · 还要 3m20s` / `[ok]` / `[x]`。状态栏显示总进度和
+  贴满的 ETA（`_report_batch_eta`，全批按已完成比例估算，1s 节流）。进度条仍按「已完成文件数」。
+- 显示百分比只在**变了**才刷新（ffmpeg 一次 progress 会连吐好几行重复值）。
+- Stop 现在 `terminate()` 正在跑的 ffmpeg（`_processes` 记着 proc + .av1part 临时文件）→ 立刻停，
+  不留半截文件；旧版只能等当前文件跑完。
+- 关窗（X）在忙时会问一句，确认后同样杀进程；`WM_DELETE_WINDOW` → `_on_close`。
+- `stop_event` 每批新建（旧版 `clear()` 会把刚按的 Stop 抹掉）。
+
+### HiDPI：4K 下字小
+
+实测（窗口搬到 168 DPI 的 4K 屏）：映射那一刻 `dpi_scale()` 仍是 1.0（字号 -12、行高 15、窗口
+900×650），得等到 400ms 后的 `_poll_monitor_dpi` 才补成 1.75。原代码还有两个缺口：
+- `_sync_dpi` 改了 `_dpi_scale` 却**不更新 `_applied_scale`** → 从 4K 拖回 96% 屏，`_rescale_ui` 的
+  `ratio` 算成 1.0，1575 宽的窗口缩不回去（实测 1575→1575）。
+- 启动时窗口按 Tk 默认落在主屏（本机 2560×1440@96%）；用户把鼠标放 4K 屏上再启动也还是开在主屏。
+
+改法：`build_gui()` 用 `GetCursorPos`+`MonitorFromPoint` 把窗口摆到鼠标所在显示器
+（`_center_on_cursor_monitor`）；`__init__` 末尾 `root.after(0, self._sync_dpi)` 让窗口一映射就按
+实际 DPI 重排；`_sync_dpi` 里补 `self._applied_scale = dpi_scale()`；`_enable_dpi_awareness` 先试
+PerMonitorV2（`SetProcessDpiAwarenessContext(-4)`）再退 `SetProcessDpiAwareness(2)`。
+
+### 列表交互 / 统计
+
+- `Delete` 删选中（`_on_delete_key`，绑在 listbox）；没选中时按焦点行删（`_remove_selected`）。
+  选中后「移除选中」才点亮（`_on_list_selection`，`<<ListboxSelect>>`）。
+- 双击一行 → 资源管理器里定位（`open_in_explorer`）；右键菜单：移除 / 打开所在文件夹 / 复制路径 /
+  清空列表 / 打开输出文件夹。
+- 统计行（右下）：`N 个文件 · 12.3 MB`，忙时加 `· 已完成 3/10`，后面跟输出目录。
+- 拖放：原来 `event.data` 就是一个大字符串（`{路径 带空格}`），旧代码直接对整串 `strip('"')`，
+  带空格或花括号的路径会加坏 → 改 `root.tk.splitlist(event.data)`。
+- 去重：`_add_paths` 按 `normcase(normpath(path))` 去重（旧版大小写/斜杠不同能重复加）。
+- 添加文件时不再重复插 listbox 的旧写法，统一走 `_add_paths`（顺带刷新统计）。
+- 设置持久化：output_dir / concurrency / encoder / language / theme → `av1_batch_converter.json`
+  （`save_settings` 原子写；读取时目录不存在会被忽略）。
+
+### 验证
+
+- `tests/test_core.py` — 43 条 unittest（`python -m unittest discover -s tests -q`）：三语键、
+  时长解析、进度跟踪、输出命名/冲突编号、设置读写、ffmpeg 命令行、默认目录/空值回退。无窗口。
+- `_gui_flow_check.py` — 无头走真 GUI 对象（`withdraw()`）的整流程 40+ 断言：默认目录预填、坏目录报错、
+  假 ffmpeg 真跑全批、进度 20/40/60/80/100、Stop 杀进程+清临时文件、Delete、
+  去重、拖放带空格路径、设置往返、清空字段回落默认。**用 `mainloop()` 驱动**（`root.after` 需要真正的 mainloop，
+  手工 `update()` 轮询会卡住）。
+- 真实 4K 样片（`C:\Users\Administrator\Downloads\001-第1话 工作日①-4K 超清-HEVC.mp4` 截 2 秒）：
+  cpu_aom 编码 9.4s 成功，progress 5 个采样（1.9→100），无 .av1part 残留，源文件没动。
+- `_dpi_check.py` / `_i18n_check.py` 适配新版：`_i18n_check.py` 里旧属性 `mod.LANG_NAMES` 早已
+  不存在（HEAD 就没有），改成 `LANG_LABELS` 并加上新的 3 个可见文案。

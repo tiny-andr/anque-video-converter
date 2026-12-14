@@ -2,11 +2,13 @@
 import os
 import re
 import sys
+import json
 import math
 import ctypes
 import shutil
 import subprocess
 import threading
+import time
 import uuid
 
 # Workaround: tkinterdnd2 tries to import tkinter.tix, which was removed in Python 3.13
@@ -54,7 +56,7 @@ DEFAULT_THEME = "dark"
 # --------------------------------------------------------------------- localization
 
 APP_TITLE = "AV1 Batch Converter"
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
 
 LANGUAGES = ["zh", "ja", "en"]
 LANG_LABELS = {"zh": "中", "ja": "日", "en": "EN"}
@@ -89,6 +91,7 @@ STRINGS = {
         "status_list_cleared": "List cleared",
         "status_loaded_cmdline": "Loaded {n} files from command line",
         "status_cannot_add": "Cannot add files while conversion is running",
+        "status_nothing_selected": "Select a file first",
         "log_no_encoder": "No usable encoder found - none of the listed encoders could start.",
         "log_ffmpeg_bundled": "ffmpeg: bundled with the program",
         "log_ffmpeg_beside": "ffmpeg: beside the program ({path})",
@@ -138,6 +141,39 @@ STRINGS = {
         "fd_all_files": "All files",
         "fd_text_files": "Text files",
         "fd_select_list": "Select list.txt",
+        "output_dir": "Output folder:",
+        "output_dir_choose": "Choose...",
+        "output_dir_clear": "Default",
+        "tip_output_dir": "Converted videos are written here. Change it if you like.",
+        "tip_output_clear": "Reset to the default output folder",
+        "list_stats": "{n} files - {size}",
+        "list_summary": "{done}/{total} finished",
+        "list_pending": "queued",
+        "list_running": "{pct}  {eta} left",
+        "list_done": "done - {path}",
+        "list_failed": "failed",
+        "status_waiting": "Waiting for a free slot - {n} running",
+        "status_eta": "{pct} - {eta} left",
+        "status_eta_unknown": "working - measuring speed...",
+        "log_output_dir": "Output folder: {path}",
+        "log_output_overwrites": "WARNING: the output folder is the source folder - converted files land next to their originals.",
+        "log_output_planned": "Will write: {src} -> {dst}",
+        "log_eta_note": "Time left is a rough estimate and can jump, especially on the first file.",
+        "log_canceled": "Canceled: {path}",
+        "log_missing_source": "Source file is gone, skipped: {path}",
+        "log_output_unavailable": "Output folder is missing or cannot be created: {path}",
+        "mb_close_busy_title": "Conversion running",
+        "mb_close_busy_msg": "A batch is still running. Stop it and quit?",
+        "mb_missing_source_title": "Some files are missing",
+        "mb_missing_source_msg": "{n} added files no longer exist and were removed from the list.",
+        "mb_output_failed_title": "Output folder problem",
+        "mb_output_failed_msg": "Cannot write to the output folder:\n{path}\n\nChoose another folder and try again.",
+        "fd_select_output": "Select the output folder",
+        "menu_remove": "Remove from list",
+        "menu_clear": "Clear list",
+        "menu_reveal": "Show in folder",
+        "menu_copy": "Copy path",
+        "menu_open_output": "Open output folder",
     },
     "zh": {
         "add_folder": "添加文件夹",
@@ -168,6 +204,7 @@ STRINGS = {
         "status_list_cleared": "列表已清空",
         "status_loaded_cmdline": "已从命令行载入 {n} 个文件",
         "status_cannot_add": "转换中无法添加文件",
+        "status_nothing_selected": "请先选中一个文件",
         "log_no_encoder": "未找到可用的编码器 —— 列表里的编码器都无法启动。",
         "log_ffmpeg_bundled": "ffmpeg：随程序自带",
         "log_ffmpeg_beside": "ffmpeg：与程序同目录（{path}）",
@@ -217,6 +254,39 @@ STRINGS = {
         "fd_all_files": "所有文件",
         "fd_text_files": "文本文件",
         "fd_select_list": "选择 list.txt",
+        "output_dir": "输出目录:",
+        "output_dir_choose": "选择...",
+        "output_dir_clear": "默认",
+        "tip_output_dir": "转换后的视频写到这里，可以改",
+        "tip_output_clear": "恢复默认输出目录",
+        "list_stats": "{n} 个文件 · {size}",
+        "list_summary": "已完成 {done}/{total}",
+        "list_pending": "排队中",
+        "list_running": "{pct} · 还要 {eta}",
+        "list_done": "完成 · {path}",
+        "list_failed": "失败",
+        "status_waiting": "等待空闲槽位 —— 正在跑 {n} 个",
+        "status_eta": "{pct} · 还要 {eta}",
+        "status_eta_unknown": "转换中 —— 正在测速...",
+        "log_output_dir": "输出目录: {path}",
+        "log_output_overwrites": "注意：输出目录就是源文件所在目录，转换结果会和原文件放在一起。",
+        "log_output_planned": "将写入: {src} -> {dst}",
+        "log_eta_note": "剩余时间只是粗略估计，会跳来跳去，第一个文件尤其不准。",
+        "log_canceled": "已取消: {path}",
+        "log_missing_source": "源文件已不存在，跳过: {path}",
+        "log_output_unavailable": "输出目录不存在且无法创建: {path}",
+        "mb_close_busy_title": "转换进行中",
+        "mb_close_busy_msg": "批量转换还没结束，要停止转换并退出吗？",
+        "mb_missing_source_title": "部分文件不存在",
+        "mb_missing_source_msg": "有 {n} 个已添加的文件已不存在，已从列表中移除。",
+        "mb_output_failed_title": "输出目录有问题",
+        "mb_output_failed_msg": "无法写入这个输出目录：\n{path}\n\n请换一个目录再试。",
+        "fd_select_output": "选择输出目录",
+        "menu_remove": "从列表移除",
+        "menu_clear": "清空列表",
+        "menu_reveal": "打开所在文件夹",
+        "menu_copy": "复制路径",
+        "menu_open_output": "打开输出文件夹",
     },
     "ja": {
         "add_folder": "フォルダを追加",
@@ -247,6 +317,7 @@ STRINGS = {
         "status_list_cleared": "リストをクリアしました",
         "status_loaded_cmdline": "コマンドラインから {n} 件読み込みました",
         "status_cannot_add": "変換中はファイルを追加できません",
+        "status_nothing_selected": "先にファイルを選択してください",
         "log_no_encoder": "使用可能なエンコーダーが見つかりません - 一覧のエンコーダーはどれも起動できませんでした。",
         "log_ffmpeg_bundled": "ffmpeg: 同梱",
         "log_ffmpeg_beside": "ffmpeg: プログラムと同じ場所（{path}）",
@@ -296,6 +367,39 @@ STRINGS = {
         "fd_all_files": "すべてのファイル",
         "fd_text_files": "テキストファイル",
         "fd_select_list": "list.txt を選択",
+        "output_dir": "出力先フォルダ:",
+        "output_dir_choose": "選択...",
+        "output_dir_clear": "既定",
+        "tip_output_dir": "変換後の動画はここに書き出されます。変更できます。",
+        "tip_output_clear": "既定の出力先に戻す",
+        "list_stats": "{n} ファイル · {size}",
+        "list_summary": "完了 {done}/{total}",
+        "list_pending": "待機中",
+        "list_running": "{pct} · 残り {eta}",
+        "list_done": "完了 · {path}",
+        "list_failed": "失敗",
+        "status_waiting": "空きを待っています - {n} 件実行中",
+        "status_eta": "{pct} · 残り {eta}",
+        "status_eta_unknown": "変換中 - 速度を計測しています...",
+        "log_output_dir": "出力先フォルダ: {path}",
+        "log_output_overwrites": "注意: 出力先が元ファイルと同じフォルダです。変換結果は元ファイルの隣に保存されます。",
+        "log_output_planned": "書き出し: {src} -> {dst}",
+        "log_eta_note": "残り時間はおおよその目安で、変動します。特に最初のファイルでは不正確です。",
+        "log_canceled": "キャンセル: {path}",
+        "log_missing_source": "元ファイルが見つかりません。スキップ: {path}",
+        "log_output_unavailable": "出力先フォルダが存在せず、作成できません: {path}",
+        "mb_close_busy_title": "変換中です",
+        "mb_close_busy_msg": "バッチ変換がまだ実行中です。停止して終了しますか？",
+        "mb_missing_source_title": "一部のファイルが見つかりません",
+        "mb_missing_source_msg": "{n} 件のファイルが存在しないため、リストから削除しました。",
+        "mb_output_failed_title": "出力先の問題",
+        "mb_output_failed_msg": "この出力先に書き込めません:\n{path}\n\n別のフォルダを選んでください。",
+        "fd_select_output": "出力先フォルダを選択",
+        "menu_remove": "リストから削除",
+        "menu_clear": "リストをクリア",
+        "menu_reveal": "フォルダを開く",
+        "menu_copy": "パスをコピー",
+        "menu_open_output": "出力先フォルダを開く",
     },
 }
 
@@ -456,6 +560,14 @@ def build_ffmpeg_args(backend_key):
 
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".wmv", ".flv", ".webm", ".m4v", ".mts", ".m2ts"}
 
+# Text colour for a state the user has to fix (missing or unusable output folder).
+OUTPUT_MISSING_COLOUR = "#e81123"
+
+OUTPUT_EXT = ".mp4"
+# Partially written encodes always land on a temp name; only a finished file is ever
+# moved to its final name, so an interrupted batch cannot leave a broken video behind.
+PART_SUFFIX = ".av1part"
+
 # Windows 11 dark palette, tuned to sit on top of the Mica base layer.
 DARK = {
     "bg": "#202020",
@@ -505,8 +617,21 @@ def _accent_color():
 
 
 def _enable_dpi_awareness():
+    """Make the process per-monitor DPI aware, as early as possible.
+
+    PerMonitorV2 (-4) is the only mode where a window gets its own DPI and keeps
+    getting told when it moves between monitors; SetProcessDpiAwareness(2) is the
+    older per-monitor mode, and SetProcessDPIAware() the system-aware fallback.
+    Without any of them Windows bitmap-stretches the window on a 4K screen, which
+    is the classic "everything is tiny" look.
+    """
     if not ENABLE_PER_MONITOR_DPI or os.name != "nt":
         return
+    try:
+        if ctypes.windll.user32.SetProcessDpiAwarenessContext(ctypes.c_void_p(-4)):
+            return
+    except Exception:
+        pass
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(2)
     except Exception:
@@ -694,6 +819,421 @@ def apply_window_theme(root, mode=DEFAULT_THEME):
     return theme
 
 
+# ------------------------------------------------------------ conversion plumbing
+#
+# Nothing below touches Tk, so it can be exercised without a window. The GUI owns
+# threads and widgets; these functions own the two things that are easy to get wrong:
+# where a file is written, and what ffmpeg is currently doing.
+
+TIME_RE = re.compile(r"time=(\d+):(\d{2}):(\d{2})(?:\.(\d+))?")
+DURATION_RE = re.compile(r"Duration:\s*(\d+):(\d{2}):(\d{2})(?:\.(\d+))?")
+
+
+def parse_clock(hours, minutes, seconds, fraction=None):
+    """Seconds from the h:mm:ss[.ff] pieces of an ffmpeg line, or None."""
+    try:
+        total = int(hours) * 3600 + int(minutes) * 60 + int(seconds)
+    except (TypeError, ValueError):
+        return None
+    if fraction:
+        total += float("0." + fraction)
+    return float(total)
+
+
+def parse_duration(text):
+    """Media length in seconds from an ffmpeg banner line, or None for N/A."""
+    match = DURATION_RE.search(text or "")
+    if not match:
+        return None
+    seconds = parse_clock(*match.groups())
+    return seconds if seconds and seconds > 0 else None
+
+
+def parse_progress_time(line):
+    """The 'time=' position ffmpeg reports while encoding, in seconds, or None."""
+    match = TIME_RE.search(line or "")
+    if not match:
+        return None
+    return parse_clock(*match.groups())
+
+
+def format_seconds(seconds):
+    """'42s' below a minute, '3m20s' below an hour, '1h03m' above - for ETAs."""
+    if seconds is None or seconds != seconds or seconds < 0:
+        return "--"
+    seconds = int(round(seconds))
+    if seconds < 60:
+        return "%ds" % seconds
+    if seconds < 3600:
+        return "%dm%02ds" % (seconds // 60, seconds % 60)
+    return "%dh%02dm" % (seconds // 3600, (seconds % 3600) // 60)
+
+
+def format_size(num_bytes):
+    """Human size, switching unit at 1024 except for MB/GB where 1000 reads truer."""
+    if not num_bytes or num_bytes < 0:
+        return "0 MB"
+    if num_bytes < 1024 * 1024:
+        return "%.0f KB" % (num_bytes / 1024.0)
+    if num_bytes < 1024 ** 3:
+        return "%.1f MB" % (num_bytes / 1024.0 / 1024.0)
+    return "%.2f GB" % (num_bytes / 1024.0 / 1024.0 / 1024.0)
+
+
+def _read_lines(stream, handler):
+    """Feed a child's output to `handler` line by line until it closes."""
+    if stream is None:
+        return
+    try:
+        for line in iter(stream.readline, ""):
+            handler(line)
+    except (ValueError, OSError):
+        pass
+    finally:
+        try:
+            stream.close()
+        except Exception:
+            pass
+
+
+class ProgressTracker:
+    """Turn ffmpeg's live output into a percentage and a time remaining.
+
+    ffmpeg is asked for `-progress pipe:1`, which prints `out_time_us=<µs>` lines a
+    couple of times a second, plus `progress=end` when it is done. The total length
+    comes from the `Duration:` line of the same output.
+    """
+
+    def __init__(self):
+        self.total = None
+        self.position = 0.0
+        self.finished = False
+
+    def feed(self, line):
+        """Feed one output line. Returns (percent or None, position seconds)."""
+        line = line.strip()
+        if "Duration:" in line and self.total is None:
+            self.total = parse_duration(line)
+        elif line.startswith("out_time_us=") or line.startswith("out_time_ms="):
+            raw = line.split("=", 1)[1].strip()
+            try:
+                value = float(raw)
+            except ValueError:
+                # libaom reports out_time_us=N/A between frames; keep the last
+                # known position instead of blanking the percentage to "--".
+                return self.percent(), self.position
+            # out_time_ms is really microseconds (an ffmpeg naming wart); both keys
+            # carry the same value, so treat either as microseconds.
+            self.position = max(0.0, value / 1000000.0)
+        elif line.startswith("out_time="):
+            seconds = parse_progress_time(line)
+            if seconds is not None:
+                self.position = seconds
+        elif line.startswith("progress="):
+            if line.split("=", 1)[1].strip() == "end":
+                self.finished = True
+                if self.total:
+                    self.position = max(self.position, self.total)
+        elif "time=" in line:
+            # Only reached when ffmpeg was not asked for -progress; keeps old logs working.
+            seconds = parse_progress_time(line)
+            if seconds is not None:
+                self.position = seconds
+        return self.percent(), self.position
+
+    def percent(self):
+        # No position yet means "nothing to show", not "0%": a long NVENC pass can
+        # report Duration seconds before its first out_time_us and would otherwise
+        # sit at a fake 0%.
+        if not self.total or not self.position:
+            return None
+        return max(0.0, min(100.0, self.position / self.total * 100.0))
+
+
+def ffmpeg_command(ffmpeg, source, backend_args, work_path):
+    """Arguments for one encode.
+
+    -progress pipe:1 gives the GUI something to show; -nostats keeps the old
+    stderr noise out of the pipe now that nobody parses it. The temp file replaces
+    the final name, so a crashed run never leaves a complete-looking video.
+
+    -f mp4 is not optional: the work file ends in .av1part, and ffmpeg picks the
+    muxer from the extension, so without it every encode fails with
+    "Unable to choose an output format".
+    """
+    return [
+        ffmpeg,
+        "-hide_banner",
+        "-loglevel", "error",
+        "-nostats",
+        "-progress", "pipe:1",
+        "-i", source,
+        *backend_args,
+        "-f", "mp4",
+        "-y", work_path,
+    ]
+
+
+def probe_duration(ffmpeg, source):
+    """Length of the media in seconds, from ffmpeg's own input info.
+
+    The encode runs at -loglevel error, which also suppresses the banner that
+    carries the Duration line - so a separate no-output `ffmpeg -i <file>` call
+    prints just the input details. Returns None when it cannot be read.
+    """
+    try:
+        proc = subprocess.Popen(
+            [ffmpeg, "-hide_banner", "-i", source],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+            universal_newlines=True, encoding="utf-8", errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except OSError:
+        return None
+    total = None
+    try:
+        for line in iter(proc.stderr.readline, ""):
+            if "Duration:" in line:
+                total = parse_duration(line)
+                break
+    except (ValueError, OSError):
+        pass
+    finally:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        try:
+            proc.wait(timeout=10)
+        except Exception:
+            pass
+    return total
+
+
+def default_output_name(source, reserved=None):
+    """`<name>.mp4`, without clobbering a source file or another output.
+
+    A source that is already called `<name>.mp4` cannot be written in place - that
+    would delete the very file being decoded - so it becomes `<name>.av1.mp4`.
+    Names are compared case-insensitively because this runs on Windows, and
+    `reserved` carries the names this batch is already going to produce.
+    """
+    reserved = reserved or set()
+    name = os.path.basename(source)
+    base, ext = os.path.splitext(name)
+    candidate = base + OUTPUT_EXT
+    if ext.lower() == OUTPUT_EXT and _same_name(name, candidate):
+        candidate = base + ".av1" + OUTPUT_EXT
+    elif candidate.lower() in {r.lower() for r in reserved}:
+        candidate = base + ".av1" + OUTPUT_EXT
+    return candidate
+
+
+def _same_name(path_a, path_b):
+    return os.path.normcase(path_a) == os.path.normcase(path_b)
+
+
+def unique_output_path(output_dir, name):
+    """(final path, path free for writing) - `x (2).mp4` when `x.mp4` exists.
+
+    The writing path is always a distinct `.av1part` name, never the final one, so
+    the final file only ever appears through a rename of a finished encode.
+    """
+    stem, ext = os.path.splitext(name)
+    candidate = name
+    index = 2
+    while True:
+        final = os.path.join(output_dir, candidate)
+        if not os.path.exists(final):
+            return final, unique_work_path(final)
+        candidate = "%s (%d)%s" % (stem, index, ext)
+        index += 1
+
+
+def unique_work_path(final_path):
+    """A free `<final>.av1part` (or `<final> (2).av1part`) to encode into."""
+    stem, ext = os.path.splitext(final_path)
+    work = final_path + PART_SUFFIX
+    index = 2
+    while os.path.exists(work):
+        work = "%s (%d)%s%s" % (stem, index, ext, PART_SUFFIX)
+        index += 1
+    return work
+
+
+def plan_outputs(sources, output_dir):
+    """Map each source to its final destination before a batch starts.
+
+    Two folders can both hold `episode.mp4`; writing both to one output folder would
+    silently lose one, so the second one gets a numbered name. An existing file in
+    the output folder is never replaced either - that too gets a numbered name. The
+    plan is fixed up front so the file list can show exactly what will be produced.
+    """
+    folder_for = {}
+    for source in sources:
+        folder = os.path.normcase(os.path.normpath(output_dir or os.path.dirname(source)))
+        if folder not in folder_for:
+            try:
+                folder_for[folder] = {n.lower() for n in os.listdir(folder)}
+            except OSError:
+                folder_for[folder] = set()
+    used = set()
+    planned = {}
+    for source in sources:
+        folder = output_dir or os.path.dirname(source)
+        taken = folder_for[os.path.normcase(os.path.normpath(folder))]
+        name = default_output_name(source)
+        stem, ext = os.path.splitext(name)
+        index = 2
+        while name.lower() in used or name.lower() in taken:
+            name = "%s (%d)%s" % (stem, index, ext)
+            index += 1
+        used.add(name.lower())
+        planned[source] = os.path.join(folder, name)
+    return planned
+
+
+def open_in_explorer(path):
+    """Reveal a file, or open a folder, in Windows Explorer."""
+    target = os.path.normpath(path)
+    if os.path.isfile(target):
+        subprocess.Popen(["explorer", "/select,", target])
+    else:
+        folder = target if os.path.isdir(target) else os.path.dirname(target)
+        if folder and os.path.isdir(folder):
+            subprocess.Popen(["explorer", folder])
+
+
+# ------------------------------------------------------------------- settings file
+
+def settings_path():
+    """Per-user config file, or None when the app is not packed.
+
+    Packed builds keep it in %APPDATA%; running from source keeps it beside the
+    script so a development checkout never touches the user's real settings.
+    """
+    if getattr(sys, "frozen", False):
+        base = os.environ.get("APPDATA") or os.path.expanduser("~")
+    else:
+        base = _program_dir()
+    return os.path.join(base, "av1_batch_converter.json")
+
+
+def load_settings(path=None):
+    """Saved settings, or {} when there is no readable file."""
+    path = path or settings_path()
+    if not path:
+        return {}
+    try:
+        with open(path, "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def save_settings(settings, path=None):
+    """Write settings atomically; returns False instead of raising on failure."""
+    path = path or settings_path()
+    if not path:
+        return False
+    temp = path + ".tmp"
+    try:
+        folder = os.path.dirname(path)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
+        with open(temp, "w", encoding="utf-8") as handle:
+            json.dump(settings, handle, ensure_ascii=False, indent=2)
+        os.replace(temp, path)
+        return True
+    except OSError:
+        try:
+            if os.path.exists(temp):
+                os.remove(temp)
+        except OSError:
+            pass
+        return False
+
+
+def _saved_int(settings, key, fallback, low, high):
+    """An integer setting clamped to a sane range, falling back on junk."""
+    try:
+        value = int(settings.get(key, fallback))
+    except (TypeError, ValueError):
+        return fallback
+    return max(low, min(high, value))
+
+
+def _saved_path(settings, key):
+    """A saved directory, kept only if it still exists."""
+    value = settings.get(key)
+    if isinstance(value, str) and value.strip() and os.path.isdir(value):
+        return value
+    return ""
+
+
+def default_output_dir():
+    """The default output folder: %USERPROFILE%\\Videos, as a full real path.
+
+    Expanded here so the box shows e.g. C:\\Users\\Administrator\\Videos, not a
+    placeholder token. The user is free to type or browse for another folder.
+    """
+    profile = os.environ.get("USERPROFILE") or os.path.expanduser("~")
+    return os.path.join(profile, "Videos")
+
+
+def resolve_output_dir(text):
+    """What an output folder entry means: blank falls back to the default."""
+    return (text or "").strip() or default_output_dir()
+
+
+def build_gui(initial_paths=None):
+    """Create the window, sitting on the monitor the cursor is on.
+
+    Tk defaults to the primary display, which is the wrong guess when the 4K
+    screen is the second one - the window would open at 100% metrics on a 150%
+    display and then sit there waiting for the user to drag it. Parking it on the
+    cursor's monitor means the very first layout is already the right size.
+    """
+    root = TkinterDnD.Tk()
+    _center_on_cursor_monitor(root)
+    return ConverterGUI(root, initial_paths=initial_paths)
+
+
+def _center_on_cursor_monitor(root):
+    """Move the not-yet-mapped window onto the monitor holding the mouse pointer."""
+    if os.name != "nt":
+        return
+    try:
+        import ctypes.wintypes as wintypes
+        user32 = ctypes.windll.user32
+        point = wintypes.POINT()
+        if not user32.GetCursorPos(ctypes.byref(point)):
+            return
+        monitor = user32.MonitorFromPoint(point, 2)  # MONITOR_DEFAULTTONEAREST
+        if not monitor:
+            return
+
+        class MONITORINFO(ctypes.Structure):
+            _fields_ = [("cbSize", wintypes.DWORD),
+                        ("rcMonitor", wintypes.RECT),
+                        ("rcWork", wintypes.RECT),
+                        ("dwFlags", wintypes.DWORD)]
+
+        info = MONITORINFO()
+        info.cbSize = ctypes.sizeof(MONITORINFO)
+        if not user32.GetMonitorInfoW(monitor, ctypes.byref(info)):
+            return
+        work = info.rcWork
+        width, height = sc(WINDOW_SIZE[0]), sc(WINDOW_SIZE[1])
+        x = work.left + max(0, (work.right - work.left - width) // 2)
+        y = work.top + max(0, (work.bottom - work.top - height) // 2)
+        root.geometry("+%d+%d" % (x, y))
+    except Exception:
+        # A window in the default place is worse than nothing but never fatal.
+        pass
+
+
 class Tooltip:
     """Themed tooltip that appears after a short hover delay."""
 
@@ -777,26 +1317,55 @@ class ConverterGUI:
         self._applied_scale = dpi_scale()
         self.root.geometry(f"{sc(WINDOW_SIZE[0])}x{sc(WINDOW_SIZE[1])}")
         self.root.minsize(sc(MIN_SIZE[0]), sc(MIN_SIZE[1]))
+        self.root.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        saved = load_settings()
 
         self.file_list = []
         self.stop_event = threading.Event()
         self.worker = None
         self._busy = False
+        self._closing = False
+        self._asking_close = False
+        self._plan = {}
+        self._active_output_dir = ""
+        self._active_concurrency = 1
+        self._fraction = {}
+        self._batch_started = 0.0
+        self._last_eta_update = 0.0
+        # Active ffmpeg processes, keyed by the path being converted, so Stop can kill
+        # them instead of waiting for hours-long encodes to finish.
+        self._processes = {}
+        self._process_lock = threading.Lock()
+        self._watchdogs = {}
+
+        # Per-row state for the file list: path -> dict(status, pct, eta, output).
+        self._row_state = {}
 
         # Widget-independent state, so a rebuild after a DPI change keeps it.
-        self.concurrent_var = tk.IntVar(value=1)
+        self.concurrent_var = tk.IntVar(value=_saved_int(saved, "concurrency", 1, 1, 16))
         self.encoder_availability = {}
         self._last_valid_encoder = None
         self._active_backend_key = None
+
+        # Output folder: defaults to %USERPROFILE%\Videos (shown as the full path);
+        # a saved choice wins. The user can type or browse for another folder.
+        self.output_var = tk.StringVar(
+            value=_saved_path(saved, "output_dir") or default_output_dir())
+        self._output_after_job = None
+        self.output_var.trace_add("write", self._on_output_var_changed)
 
         # Follow the Windows UI language on startup; the header button cycles it.
         self.language = system_language()
         self._status_key = "ready"
         self._status_args = {}
 
-        self.theme_mode = DEFAULT_THEME
+        self.theme_mode = saved.get("theme") if saved.get("theme") in PALETTES else DEFAULT_THEME
         self.theme = apply_window_theme(self.root, self.theme_mode)
         self._build_ui()
+        # One-shot: opening on the monitor under the cursor changes the scale, and the
+        # widgets built a moment ago are still at the old size.
+        self.root.after(0, self._sync_dpi)
         self._probe_encoders()
 
         if initial_paths:
@@ -815,6 +1384,29 @@ class ConverterGUI:
         self._build_theme_toggle(header)
         self._build_language_toggle(header)
 
+        # Output folder first: defaults to %USERPROFILE%\Videos, editable below.
+        output_row = ttk.Frame(self.frame)
+        output_row.pack(fill=tk.X, pady=(0, sc(GAP)))
+        self._output_row = output_row
+        self.output_label = ttk.Label(output_row, text=self._t("output_dir"))
+        self.output_label.pack(side=tk.LEFT, padx=(0, sc(GAP)))
+        self.output_entry = ttk.Entry(output_row, textvariable=self.output_var)
+        self.output_entry.pack(side=tk.LEFT, fill=tk.X, expand=True)
+        self.output_entry.bind("<Button-1>", self._on_output_entry_click, add="+")
+        self.output_label.configure(foreground=self._output_colour())
+        self.output_entry.configure(foreground=self._output_colour())
+        self.output_tooltip = Tooltip(self.output_entry, lambda: self._t("tip_output_dir"),
+                                      lambda: self.theme)
+        self.output_choose_btn = ttk.Button(output_row, text=self._t("output_dir_choose"),
+                                            command=self._choose_output_dir)
+        self.output_choose_btn.pack(side=tk.LEFT, padx=(sc(GAP), 0))
+        self.output_clear_btn = ttk.Button(output_row, text=self._t("output_dir_clear"),
+                                           command=self._reset_output_dir)
+        self.output_clear_btn.pack(side=tk.LEFT, padx=(sc(GAP), 0))
+        self.output_clear_tooltip = Tooltip(self.output_clear_btn,
+                                            lambda: self._t("tip_output_clear"),
+                                            lambda: self.theme)
+
         btn_frame = ttk.Frame(self.frame)
         btn_frame.pack(fill=tk.X, pady=sc(GAP))
 
@@ -829,9 +1421,14 @@ class ConverterGUI:
         self.clear_btn = ttk.Button(btn_frame, text=self._t("clear_list"), command=self._clear_list)
         self.clear_btn.pack(side=tk.LEFT, padx=sc(GAP))
 
+        # The list lives inside a frame of its own so rows can be re-rendered in place
+        # (percentages change as a file encodes) without rebuilding the selection.
+        list_wrap = ttk.Frame(self.frame)
+        list_wrap.pack(fill=tk.BOTH, expand=True, pady=sc(GAP))
         self.listbox = tk.Listbox(
-            self.frame,
+            list_wrap,
             selectmode=tk.EXTENDED,
+            activestyle="none",
             bg=self.theme["sunken"],
             fg=self.theme["text"],
             selectbackground=self.theme["accent"],
@@ -841,13 +1438,19 @@ class ConverterGUI:
             highlightcolor=self.theme["accent"],
             relief="flat",
             borderwidth=0,
+            exportselection=False,
         )
-        self.listbox.pack(fill=tk.BOTH, expand=True, pady=sc(GAP))
-
-        scrollbar = ttk.Scrollbar(self.listbox)
+        scrollbar = ttk.Scrollbar(list_wrap, orient=tk.VERTICAL, command=self.listbox.yview)
+        self.listbox.configure(yscrollcommand=scrollbar.set)
         scrollbar.pack(side=tk.RIGHT, fill=tk.Y)
-        self.listbox.config(yscrollcommand=scrollbar.set)
-        scrollbar.config(command=self.listbox.yview)
+        self.listbox.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
+
+        # Delete / remove / double-click / right-click: everything a file list is
+        # expected to answer to without reaching for a button.
+        self.listbox.bind("<Delete>", self._on_delete_key)
+        self.listbox.bind("<<ListboxSelect>>", self._on_list_selection)
+        self.listbox.bind("<Double-Button-1>", self._on_list_double_click)
+        self.listbox.bind("<Button-3>", self._on_list_right_click)
 
         self.tip_label = ttk.Label(
             self.frame,
@@ -859,10 +1462,18 @@ class ConverterGUI:
         self.listbox.drop_target_register(DND_FILES)
         self.listbox.dnd_bind('<<Drop>>', self._on_drop)
 
+        status_row = ttk.Frame(self.frame)
+        status_row.pack(fill=tk.X, pady=sc(2))
         self.status_var = tk.StringVar(value=self._t("ready"))
-        self.status_label = ttk.Label(self.frame, textvariable=self.status_var,
+        self.status_label = ttk.Label(status_row, textvariable=self.status_var,
                                       font=font_px(FONT_BODY))
-        self.status_label.pack(anchor=tk.W, pady=sc(2))
+        self.status_label.pack(side=tk.LEFT, anchor=tk.W)
+        self.list_stats_var = tk.StringVar(value="")
+        self.list_stats_label = ttk.Label(status_row, textvariable=self.list_stats_var,
+                                          font=font_px(FONT_BODY),
+                                          foreground=self.theme["text_dim"])
+        self.list_stats_label.pack(side=tk.RIGHT, anchor=tk.E)
+        self._refresh_list_stats()
 
         self.progress = ttk.Progressbar(self.frame, mode="determinate")
         self.progress.pack(fill=tk.X, pady=sc(GAP))
@@ -904,7 +1515,9 @@ class ConverterGUI:
 
         self.concurrent_label = ttk.Label(action_frame, text=self._t("max_concurrent"))
         self.concurrent_label.pack(side=tk.LEFT, padx=(sc(25), sc(GAP)))
-        ttk.Spinbox(action_frame, from_=1, to=16, textvariable=self.concurrent_var, width=5).pack(side=tk.LEFT)
+        self.concurrent_spin = ttk.Spinbox(action_frame, from_=1, to=16,
+                                           textvariable=self.concurrent_var, width=5)
+        self.concurrent_spin.pack(side=tk.LEFT)
 
         self.encoder_label = ttk.Label(action_frame, text=self._t("encoder"))
         self.encoder_label.pack(side=tk.LEFT, padx=(sc(25), sc(GAP)))
@@ -987,6 +1600,9 @@ class ConverterGUI:
     def _apply_language(self):
         """Re-render every visible string after a language change."""
         self.root.title(APP_TITLE)
+        self.output_label.config(text=self._t("output_dir"))
+        self.output_choose_btn.config(text=self._t("output_dir_choose"))
+        self.output_clear_btn.config(text=self._t("output_dir_clear"))
         self.add_folder_btn.config(text=self._t("add_folder"))
         self.add_files_btn.config(text=self._t("add_files"))
         self.load_list_btn.config(text=self._t("load_list"))
@@ -998,6 +1614,8 @@ class ConverterGUI:
         self.encoder_label.config(text=self._t("encoder"))
         self.tip_label.config(text=self._t("tip_drag"))
         self.log_frame.config(text=self._t("log_title"))
+        self._refresh_list_rows()
+        self._refresh_list_stats()
         self._refresh_status()
 
     def _draw_theme_icon(self, hover=False):
@@ -1040,15 +1658,28 @@ class ConverterGUI:
         if not self._alive():
             return
         try:
-            dpi = _window_dpi(self.root)
-            if abs(dpi - self._applied_dpi) >= 1.0:
-                previous = self._applied_scale
-                self._applied_dpi = dpi
-                apply_dpi_scaling(self.root, dpi)
-                self._rescale_ui(previous)
+            self._sync_dpi()
         except Exception:
             pass
         self.root.after(700, self._poll_monitor_dpi)
+
+    def _sync_dpi(self):
+        """Rescale when the window sits on a monitor whose DPI differs from ours."""
+        try:
+            dpi = _window_dpi(self.root)
+        except Exception:
+            return False
+        if abs(dpi - self._applied_dpi) < 1.0:
+            return False
+        previous = self._applied_scale
+        self._applied_dpi = dpi
+        apply_dpi_scaling(self.root, dpi)
+        # Remember the new scale: _rescale_ui compares the next move against it to
+        # work out the window size, so a move back to the first monitor would
+        # otherwise keep the enlarged window.
+        self._applied_scale = dpi_scale()
+        self._rescale_ui(previous)
+        return True
 
     def _alive(self):
         try:
@@ -1089,6 +1720,8 @@ class ConverterGUI:
         self.concurrent_var.set(concurrent)
         for path in saved:
             self.listbox.insert(tk.END, path)
+        # Row text carries widths derived from the old scale; re-render them.
+        self._refresh_list_rows()
         if log:
             self.log_box.configure(state=tk.NORMAL)
             self.log_box.insert("1.0", log)
@@ -1107,11 +1740,227 @@ class ConverterGUI:
         self.root.geometry(f"{max(sc(MIN_SIZE[0]), old_w)}"
                            f"x{max(sc(MIN_SIZE[1]), old_h)}")
         self._style_native_widgets()
+        self._refresh_list_stats()
         self._refresh_status()
         self._grey_unavailable_items()
         self._bind_dropdown_events()
         self._draw_theme_icon()
         self._draw_language_icon()
+
+    # ------------------------------------------------------------ output folder
+
+    def _on_output_var_changed(self, *_):
+        """Update the colour hint as the folder is typed or picked."""
+        self._output_after_job_cancel()
+        self.output_label.configure(foreground=self._output_colour())
+        self.output_entry.configure(foreground=self._output_colour())
+        # Save a moment after typing stops, not on every keystroke.
+        self._output_after_job = self.root.after(600, self._save_settings)
+
+    def _output_after_job_cancel(self):
+        if self._output_after_job is not None:
+            try:
+                self.root.after_cancel(self._output_after_job)
+            except Exception:
+                pass
+            self._output_after_job = None
+
+    def _output_colour(self):
+        """Normal text for a usable folder, red while the path is empty or missing."""
+        theme = getattr(self, "theme", None) or PALETTES[DEFAULT_THEME]
+        path = self.output_var.get().strip()
+        if not path or not os.path.isdir(path):
+            return OUTPUT_MISSING_COLOUR
+        return theme["text"]
+
+    def _choose_output_dir(self):
+        if self._busy:
+            return
+        start = self.output_var.get().strip()
+        if not start and self.file_list:
+            start = os.path.dirname(self.file_list[0])
+        folder = filedialog.askdirectory(title=self._t("fd_select_output"),
+                                         initialdir=start or None,
+                                         mustexist=True)
+        if not folder:
+            return
+        folder = os.path.normpath(folder)
+        self.output_var.set(folder)
+        self._save_settings()
+        self._refresh_list_stats()
+        self._log(self._t("log_output_dir", path=folder))
+
+    def _reset_output_dir(self):
+        """Back to the default output folder (%USERPROFILE%\\Videos)."""
+        if self._busy:
+            return
+        self.output_var.set(default_output_dir())
+        self._save_settings()
+
+    def _on_output_entry_click(self, event=None):
+        """Clicking an emptied box asks for a folder right away."""
+        if not self._busy and not self.output_var.get().strip():
+            self.root.after_idle(self._choose_output_dir)
+            return "break"
+        return ""
+
+    # ------------------------------------------------------------------ settings
+
+    def _current_settings(self):
+        return {
+            "output_dir": self.output_var.get().strip(),
+            "concurrency": self._concurrent_value(),
+            "encoder": self._active_backend_key or "",
+            "language": self.language,
+            "theme": self.theme_mode,
+        }
+
+    def _save_settings(self):
+        self._output_after_job = None
+        save_settings(self._current_settings())
+
+    def _concurrent_value(self):
+        try:
+            value = int(self.concurrent_var.get())
+        except Exception:
+            return 1
+        return max(1, min(16, value))
+
+    # ---------------------------------------------------------------- list model
+
+    def _row_key(self, path):
+        return path
+
+    def _set_row(self, path, **fields):
+        state = self._row_state.setdefault(path, {"status": "pending"})
+        state.update(fields)
+        self._render_row(path)
+
+    def _render_row(self, path):
+        """Rewrite one list row in place, keeping the scroll position and selection."""
+        try:
+            index = self.file_list.index(path)
+        except ValueError:
+            return
+        if index >= self.listbox.size():
+            return
+        selected = index in self.listbox.curselection()
+        self.listbox.delete(index)
+        self.listbox.insert(index, self._row_text(path))
+        if selected:
+            self.listbox.selection_set(index)
+
+    def _refresh_list_rows(self):
+        if not hasattr(self, "listbox"):
+            return
+        self.listbox.delete(0, tk.END)
+        for path in self.file_list:
+            self.listbox.insert(tk.END, self._row_text(path))
+
+    def _row_symbol(self, status):
+        """Plain-ASCII-safe markers: half the fonts in a fresh Windows box lack ▶✓✗."""
+        return {"running": ">>", "done": "[ok]", "failed": "[x]", "waiting": ".."}.get(
+            status, "-")
+
+    def _row_text(self, path):
+        state = self._row_state.get(path) or {}
+        status = state.get("status", "pending")
+        name = path  # full path stays visible, same as the list always showed
+        mark = self._row_symbol(status)
+        if status == "running":
+            pct = state.get("pct")
+            pct_text = ("%d%%" % pct) if pct is not None else "--"
+            return "%s %s  ·  %s" % (mark, name, self._t("list_running", pct=pct_text,
+                                                        eta=format_seconds(state.get("eta"))))
+        if status == "done":
+            return "%s %s" % (mark, name)
+        if status == "failed":
+            return "%s %s  ·  %s" % (mark, name, self._t("list_failed"))
+        if status == "waiting":
+            return "%s %s  ·  %s" % (mark, name, self._t("status_waiting", n=state.get("n", 0)))
+        return "%s %s" % (mark, name)
+
+    def _refresh_list_stats(self):
+        """Rows: what is queued, how big it is, and where it will land."""
+        if not hasattr(self, "list_stats_var"):
+            return
+        if not self.file_list:
+            self.list_stats_var.set("")
+            return
+        total_bytes = 0
+        unknown = 0
+        for path in self.file_list:
+            try:
+                total_bytes += os.path.getsize(path)
+            except OSError:
+                unknown += 1
+        text = self._t("list_stats", n=len(self.file_list), size=format_size(total_bytes))
+        if unknown:
+            text += "  (%d ?)" % unknown
+        done = sum(1 for p in self.file_list
+                   if (self._row_state.get(p) or {}).get("status") in ("done", "failed"))
+        if self._busy or done:
+            text += "  ·  " + self._t("list_summary", done=done, total=len(self.file_list))
+        output_dir = self.output_var.get().strip()
+        if output_dir:
+            text += "  ·  " + output_dir
+        self.list_stats_var.set(text)
+
+    # --------------------------------------------------------------- list events
+
+    def _on_list_selection(self, event=None):
+        """Enable Remove only when something is selected."""
+        if not hasattr(self, "remove_btn"):
+            return
+        has_selection = bool(self.listbox.curselection())
+        self.remove_btn.config(state=tk.NORMAL if has_selection and not self._busy
+                               else tk.DISABLED)
+
+    def _on_delete_key(self, event=None):
+        self._remove_selected()
+        return "break"
+
+    def _on_list_double_click(self, event=None):
+        index = self.listbox.nearest(event.y) if event is not None else -1
+        if 0 <= index < len(self.file_list):
+            open_in_explorer(self.file_list[index])
+
+    def _on_list_right_click(self, event=None):
+        index = self.listbox.nearest(event.y) if event is not None else -1
+        if not (0 <= index < len(self.file_list)):
+            return
+        if index not in self.listbox.curselection():
+            self.listbox.selection_clear(0, tk.END)
+            self.listbox.selection_set(index)
+            self._on_list_selection()
+        menu = tk.Menu(self.root, tearoff=0)
+        menu.add_command(label=self._t("menu_remove"),
+                         command=self._remove_selected,
+                         state=tk.DISABLED if self._busy else tk.NORMAL)
+        menu.add_command(label=self._t("menu_reveal"),
+                         command=lambda p=self.file_list[index]: open_in_explorer(p))
+        menu.add_separator()
+        menu.add_command(label=self._t("menu_copy"),
+                         command=lambda p=self.file_list[index]: self._copy_text(p))
+        menu.add_separator()
+        menu.add_command(label=self._t("menu_clear"),
+                         command=self._clear_list,
+                         state=tk.DISABLED if self._busy else tk.NORMAL)
+        if self.output_var.get().strip():
+            menu.add_command(label=self._t("menu_open_output"),
+                             command=lambda: open_in_explorer(self.output_var.get().strip()))
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def _copy_text(self, text):
+        try:
+            self.root.clipboard_clear()
+            self.root.clipboard_append(text)
+        except Exception:
+            pass
+
 
     def _probe_encoders(self):
         """Detect usable encoders, pick the best one, and grey out the rest."""
@@ -1269,6 +2118,8 @@ class ConverterGUI:
         self.theme = apply_window_theme(self.root, self.theme_mode)
         self._style_native_widgets()
         self._draw_theme_icon(hover=True)
+        self._refresh_list_rows()
+        self._save_settings()
 
     def _style_native_widgets(self):
         """Re-apply colors to classic tk widgets, which the ttk theme cannot reach."""
@@ -1284,17 +2135,25 @@ class ConverterGUI:
             highlightbackground=theme["border"], highlightcolor=theme["accent"],
         )
         self.tip_label.configure(foreground=theme["text_dim"])
+        self.list_stats_label.configure(foreground=theme["text_dim"])
+        # The output entry carries a state colour (red while the path is invalid).
+        self.output_label.configure(foreground=self._output_colour())
+        self.output_entry.configure(foreground=self._output_colour())
         # Greyed-out dropdown entries are painted with theme colors, so refresh them too.
         self._grey_unavailable_items()
 
     def _set_ui_busy(self, busy):
         self._busy = busy
         state = tk.DISABLED if busy else tk.NORMAL
+        self.output_choose_btn.config(state=state)
+        self.output_clear_btn.config(state=state)
         self.add_folder_btn.config(state=state)
         self.add_files_btn.config(state=state)
         self.load_list_btn.config(state=state)
         self.remove_btn.config(state=state)
         self.clear_btn.config(state=state)
+        self._on_list_selection()
+        self._refresh_list_stats()
 
     def _log(self, msg):
         self.log_box.config(state=tk.NORMAL)
@@ -1302,20 +2161,43 @@ class ConverterGUI:
         self.log_box.see(tk.END)
         self.log_box.config(state=tk.DISABLED)
 
+    # ------------------------------------------------------------- adding files
+
+    def _add_paths(self, paths):
+        """Append new sources and return (added, already listed) counts."""
+        known = {os.path.normcase(p) for p in self.file_list}
+        added = 0
+        duplicates = 0
+        for path in paths:
+            path = os.path.normpath(path)
+            key = os.path.normcase(path)
+            if key in known:
+                duplicates += 1
+                continue
+            known.add(key)
+            self.file_list.append(path)
+            self._row_state.setdefault(path, {"status": "pending"})
+            self.listbox.insert(tk.END, self._row_text(path))
+            added += 1
+        self._refresh_list_stats()
+        return added, duplicates
+
+    def _videos_in_folder(self, folder):
+        found = []
+        for root_dir, _, files in os.walk(folder):
+            for name in sorted(files):
+                if os.path.splitext(name)[1].lower() in VIDEO_EXTS:
+                    found.append(os.path.join(root_dir, name))
+        return found
+
     def _add_folder(self):
+        if self._busy:
+            self._set_status("status_cannot_add")
+            return
         folder = filedialog.askdirectory(title=self._t("fd_select_folder"))
         if not folder:
             return
-        added = 0
-        for root_dir, _, files in os.walk(folder):
-            for f in files:
-                ext = os.path.splitext(f)[1].lower()
-                if ext in VIDEO_EXTS:
-                    path = os.path.join(root_dir, f)
-                    if path not in self.file_list:
-                        self.file_list.append(path)
-                        self.listbox.insert(tk.END, path)
-                        added += 1
+        added, _ = self._add_paths(self._videos_in_folder(folder))
         self._set_status("status_added_folder", n=added)
         self._log(self._t("log_added_folder", path=folder, n=added))
 
@@ -1330,12 +2212,7 @@ class ConverterGUI:
         )
         if not files:
             return
-        added = 0
-        for path in files:
-            if path not in self.file_list:
-                self.file_list.append(path)
-                self.listbox.insert(tk.END, path)
-                added += 1
+        added, _ = self._add_paths(files)
         self._set_status("status_added_files", n=added, total=len(self.file_list))
         self._log(self._t("log_added_files", n=added))
 
@@ -1343,7 +2220,12 @@ class ConverterGUI:
         if self._busy:
             self._set_status("status_cannot_add")
             return
-        paths = self.root.tk.splitlist(event.data)
+        try:
+            # tk.splitlist is the only correct reader for a drop event: it keeps
+            # paths with spaces in one piece and unescapes {..} groups.
+            paths = list(self.root.tk.splitlist(event.data))
+        except tk.TclError:
+            paths = [event.data.strip("{}")]
         if not paths:
             return
 
@@ -1351,16 +2233,7 @@ class ConverterGUI:
         for path in paths:
             path = path.strip('"')
             if os.path.isdir(path):
-                added = 0
-                for root_dir, _, files in os.walk(path):
-                    for f in files:
-                        ext = os.path.splitext(f)[1].lower()
-                        if ext in VIDEO_EXTS:
-                            file_path = os.path.join(root_dir, f)
-                            if file_path not in self.file_list:
-                                self.file_list.append(file_path)
-                                self.listbox.insert(tk.END, file_path)
-                                added += 1
+                added, _ = self._add_paths(self._videos_in_folder(path))
                 self._log(self._t("log_dropped_folder", path=path, n=added))
                 total_added += added
             elif os.path.isfile(path):
@@ -1369,11 +2242,9 @@ class ConverterGUI:
                     self._load_list_file(path)
                     total_added += len(self.file_list) - count_before
                     continue
-                ext = os.path.splitext(path)[1].lower()
-                if ext in VIDEO_EXTS and path not in self.file_list:
-                    self.file_list.append(path)
-                    self.listbox.insert(tk.END, path)
-                    total_added += 1
+                if os.path.splitext(path)[1].lower() in VIDEO_EXTS:
+                    added, _ = self._add_paths([path])
+                    total_added += added
 
         self._set_status("status_added_drop", n=total_added, total=len(self.file_list))
         self._log(self._t("log_drop_complete", n=total_added))
@@ -1388,7 +2259,7 @@ class ConverterGUI:
         self._load_list_file(path)
 
     def _load_list_file(self, path):
-        added = 0
+        entries = []
         try:
             with open(path, "r", encoding="utf-8") as f:
                 for line in f:
@@ -1398,10 +2269,9 @@ class ConverterGUI:
                     if not os.path.isabs(line):
                         base = os.path.dirname(path)
                         line = os.path.join(base, line)
-                    if os.path.isfile(line) and line not in self.file_list:
-                        self.file_list.append(line)
-                        self.listbox.insert(tk.END, line)
-                        added += 1
+                    if os.path.isfile(line):
+                        entries.append(line)
+            added, _ = self._add_paths(entries)
             self._set_status("status_loaded_files", n=added, path=path)
             self._log(self._t("log_loaded_list", path=path, n=added))
         except Exception as e:
@@ -1409,44 +2279,56 @@ class ConverterGUI:
                                  self._t("mb_load_failed", err=e))
 
     def _remove_selected(self):
+        if not self.file_list:
+            return
+        # Remove Selected removes the selection; with nothing selected it removes the
+        # row under the keyboard focus, which is what people mean when they press it.
         selected = list(self.listbox.curselection())
         if not selected:
-            messagebox.showinfo(self._t("mb_info_title"), self._t("mb_select_msg"))
+            active = self.listbox.index(tk.ACTIVE) if self.listbox.size() else None
+            if active is not None and 0 <= active < len(self.file_list):
+                selected = [active]
+        if not selected:
+            self._set_status("status_nothing_selected")
             return
         # Remove from back to front so indices stay valid
         removed = 0
         for idx in reversed(selected):
-            path = self.file_list[idx]
-            self.file_list.pop(idx)
+            if not (0 <= idx < len(self.file_list)):
+                continue
+            path = self.file_list.pop(idx)
+            self._row_state.pop(path, None)
             self.listbox.delete(idx)
             removed += 1
         self._set_status("status_removed", n=removed, total=len(self.file_list))
         self._log(self._t("log_removed", n=removed))
+        self._refresh_list_stats()
+        self._on_list_selection()
 
     def _clear_list(self):
+        if self._busy:
+            self._set_status("status_cannot_add")
+            return
         self.file_list.clear()
+        self._row_state.clear()
         self.listbox.delete(0, tk.END)
         self._set_status("status_list_cleared")
+        self._refresh_list_stats()
+        self._on_list_selection()
 
     def _handle_initial_paths(self, paths):
+        videos = []
         for p in paths:
             p = p.strip('"')
             if os.path.isdir(p):
                 self._log(self._t("log_initial_folder", path=p))
-                for root_dir, _, files in os.walk(p):
-                    for f in files:
-                        ext = os.path.splitext(f)[1].lower()
-                        if ext in VIDEO_EXTS:
-                            path = os.path.join(root_dir, f)
-                            if path not in self.file_list:
-                                self.file_list.append(path)
-                                self.listbox.insert(tk.END, path)
+                videos.extend(self._videos_in_folder(p))
             elif os.path.isfile(p):
                 if p.lower().endswith(".txt"):
                     self._load_list_file(p)
-                elif os.path.splitext(p)[1].lower() in VIDEO_EXTS and p not in self.file_list:
-                    self.file_list.append(p)
-                    self.listbox.insert(tk.END, p)
+                elif os.path.splitext(p)[1].lower() in VIDEO_EXTS:
+                    videos.append(p)
+        self._add_paths(videos)
         self._set_status("status_loaded_cmdline", n=len(self.file_list))
 
     def _start(self):
@@ -1457,15 +2339,58 @@ class ConverterGUI:
             messagebox.showinfo(self._t("mb_busy_title"), self._t("mb_busy_msg"))
             return
 
+        # An emptied field falls back to the default folder rather than blocking.
+        output_dir = resolve_output_dir(self.output_var.get())
+        if not self.output_var.get().strip():
+            self.output_var.set(output_dir)
+        output_dir = os.path.normpath(output_dir)
+        try:
+            os.makedirs(output_dir, exist_ok=True)
+        except OSError:
+            messagebox.showerror(self._t("mb_output_failed_title"),
+                                 self._t("mb_output_failed_msg", path=output_dir))
+            self.output_entry.focus_set()
+            return
+        if not os.path.isdir(output_dir):
+            messagebox.showerror(self._t("mb_output_failed_title"),
+                                 self._t("mb_output_failed_msg", path=output_dir))
+            return
+
         backend_key = self._selected_backend_key()
         if backend_key is None:
             messagebox.showwarning(self._t("mb_no_encoder_title"), self._t("mb_no_encoder_msg"))
             return
+
+        # A file deleted since it was added would otherwise fail one by one.
+        missing = [p for p in self.file_list if not os.path.isfile(p)]
+        if missing:
+            for path in missing:
+                self._log(self._t("log_missing_source", path=path))
+            self.file_list = [p for p in self.file_list if os.path.isfile(p)]
+            self._row_state = {p: s for p, s in self._row_state.items() if p in self.file_list}
+            self._refresh_list_rows()
+            messagebox.showwarning(self._t("mb_missing_source_title"),
+                                   self._t("mb_missing_source_msg", n=len(missing)))
+            if not self.file_list:
+                return
+
         # Snapshot for the worker thread - reading a Tk variable off the UI thread is not safe.
         self._active_backend_key = backend_key
+        self._active_output_dir = output_dir
+        self._active_concurrency = self._concurrent_value()
 
-        self.stop_event.clear()
+        # The plan is fixed before anything starts, so no two files in this batch can
+        # be written to the same name, and the log can say where every file goes.
+        self._plan = plan_outputs(list(self.file_list), output_dir)
+        for path in self.file_list:
+            self._set_row(path, status="pending", pct=None, eta=None,
+                          output=self._plan.get(path))
+
+        # A brand-new event per batch: a Stop from the previous run must not leak in,
+        # and an idempotent clear() would also erase a Stop pressed right after Start.
+        self.stop_event = threading.Event()
         self._set_ui_busy(True)
+        self._refresh_list_stats()
         self.worker = threading.Thread(target=self._convert_all, daemon=True)
         self.worker.start()
 
@@ -1474,113 +2399,290 @@ class ConverterGUI:
             self._set_status("not_running")
             return
         self.stop_event.set()
+        self._kill_running_processes()
         self._set_status("stopping")
 
-    def _convert_all(self):
-        total = len(self.file_list)
-        self.progress.config(maximum=total, value=0)
-        completed = 0
-        self.stop_event.clear()
-
-        max_workers = max(1, self.concurrent_var.get())
-        backend = BACKENDS_BY_KEY.get(self._active_backend_key)
-        label = backend["label"] if backend else "?"
-        self.root.after(0, lambda: self._log(
-            self._t("log_start", total=total, n=max_workers, label=label)))
-        if backend and backend["codec"] == "libsvtav1":
-            self.root.after(0, lambda: self._log(self._t("log_cpu_slow")))
-
-        def update_status(done):
-            self.root.after(0, lambda v=done: self.progress.config(value=v))
-            self.root.after(0, lambda d=done: self._set_status("processing", done=d, total=total))
-
-        def process_future(future, path):
-            nonlocal completed
-            completed += 1
+    def _kill_running_processes(self):
+        """Terminate every ffmpeg this batch started, and reap its work file."""
+        with self._process_lock:
+            running = list(self._processes.values())
+            self._processes.clear()
+        for proc, work_path in running:
             try:
-                success, msg = future.result()
-            except Exception as e:
-                msg = self._t("log_exception", path=path, err=e)
-            self.root.after(0, lambda m=msg: self._log(m))
-            update_status(completed)
+                proc.terminate()
+            except Exception:
+                pass
+            # Don't block the UI thread: wait for the process to let go in a thread.
+            threading.Thread(target=self._reap_work_file, args=(proc, work_path),
+                             daemon=True).start()
 
-        with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = {}
-            for file_path in self.file_list:
-                if self.stop_event.is_set():
-                    self.root.after(0, lambda: self._log(self._t("log_stop_requested")))
-                    break
-                self.root.after(0, lambda p=file_path: self._log(self._t("log_queued", path=p)))
-                future = executor.submit(self._convert_one, file_path)
-                futures[future] = file_path
-
-            for future in as_completed(futures):
-                if self.stop_event.is_set():
-                    continue
-                process_future(future, futures[future])
-
-        def finish():
-            self._set_ui_busy(False)
-            if self.stop_event.is_set():
-                self._set_status("stopped_by_user")
-                messagebox.showinfo(self._t("mb_stopped_title"), self._t("mb_stopped_msg"))
-            else:
-                self._set_status("done")
-                messagebox.showinfo(self._t("mb_done_title"), self._t("mb_done_msg"))
-        self.root.after(0, finish)
-
-    def _convert_one(self, file_path):
-        file_dir = os.path.dirname(file_path)
-        filename = os.path.splitext(os.path.basename(file_path))[0]
-        tmp_name = f"{filename}_tmp_{uuid.uuid4().hex[:8]}.mp4"
-        output_path = os.path.join(file_dir, f"{filename}.mp4")
-        tmp_path = os.path.join(file_dir, tmp_name)
-
-        cmd = [
-            FFMPEG_CMD,
-            "-loglevel", "error",
-            "-stats",
-            "-i", file_path,
-            *build_ffmpeg_args(self._active_backend_key),
-            "-y", tmp_path,
-        ]
-
+    def _reap_work_file(self, proc, path):
         try:
-            creationflags = subprocess.CREATE_NO_WINDOW
-            subprocess.run(
-                cmd, check=True, capture_output=True, text=True,
-                creationflags=creationflags
-            )
-        except subprocess.CalledProcessError as e:
-            self._safe_remove(tmp_path)
-            return False, self._t("log_failed", path=file_path) + f"\n{e.stderr or e}"
-        except FileNotFoundError:
-            return False, self._t("log_ffmpeg_missing", path=file_path)
+            proc.wait(timeout=10)
+        except Exception:
+            pass
+        self._remove_work_file(path)
 
-        try:
-            if os.path.exists(file_path):
-                os.remove(file_path)
-            os.rename(tmp_path, output_path)
-        except OSError as e:
-            self._safe_remove(tmp_path)
-            return False, self._t("log_replace_failed", path=file_path, err=e)
-
-        return True, self._t("log_done", path=output_path)
-
-    def _safe_remove(self, path):
-        try:
-            if os.path.exists(path):
+    def _remove_work_file(self, path):
+        if not path:
+            return
+        for _ in range(10):
+            try:
+                if not os.path.exists(path):
+                    return
                 os.remove(path)
+                return
+            except OSError:
+                # ffmpeg may still be shutting down and holding the file open.
+                time.sleep(0.1)
+
+    # --------------------------------------------------------------- conversion
+
+    def _convert_all(self):
+        """Worker thread: run the planned batch and report to the UI by callback."""
+        stop_event = self.stop_event
+        sources = list(self._plan.keys())
+        total = len(sources)
+        backend_key = self._active_backend_key
+        backend = BACKENDS_BY_KEY.get(backend_key)
+        label = backend["label"] if backend else "?"
+        label_ref = {"label": label}
+
+        self._ui_call(lambda: self.progress.config(maximum=total, value=0))
+        self._ui_call(lambda: self._log(self._t(
+            "log_start", total=total, n=self._active_concurrency, label=label_ref["label"])))
+        self._ui_call(self._announce_output_folder)
+        self._ui_call(lambda: self._refresh_list_stats())
+        if backend and backend["codec"] == "libsvtav1":
+            self._ui_call(lambda: self._log(self._t("log_cpu_slow")))
+        self._ui_call(lambda: self._log(self._t("log_eta_note")))
+
+        # Timing for the batch-level estimate: how far along each file is, in percent.
+        started_at = time.monotonic()
+        fraction = {source: 0.0 for source in sources}
+        self._fraction = fraction
+        self._batch_started = started_at
+
+        def on_progress(source, pct, eta):
+            fraction[source] = (pct or 0.0) / 100.0
+
+        finished = {"count": 0}
+
+        def process_one(source):
+            self._ui_call(lambda s=source: self._set_row(s, status="running", pct=0, eta=None))
+            self._ui_call(lambda s=source: self._log(self._t("log_queued", path=s)))
+            result = self._convert_one(source, self._plan[source], backend_key, on_progress)
+            done, message = result[0], result[1]
+            if stop_event.is_set():
+                status = "pending"
+            else:
+                status = "done" if done else "failed"
+            self._ui_call(lambda s=source, st=status: self._set_row(s, status=st,
+                                                                   pct=None, eta=None))
+            self._ui_call(lambda m=message: self._log(m))
+            finished["count"] += 1
+            count = finished["count"]
+            self._ui_call(lambda: self.progress.config(value=count))
+            self._ui_call(lambda c=count: self._set_status("processing", done=c, total=total))
+            self._ui_call(lambda: self._refresh_list_stats())
+
+        with ThreadPoolExecutor(max_workers=self._active_concurrency) as executor:
+            futures = {}
+            for source in sources:
+                if stop_event.is_set():
+                    self._ui_call(lambda: self._log(self._t("log_stop_requested")))
+                    break
+                futures[executor.submit(process_one, source)] = source
+            for future in as_completed(futures):
+                try:
+                    future.result()
+                except Exception as e:
+                    self._ui_call(lambda err=e: self._log(str(err)))
+
+        self._ui_call(self._finish_batch)
+
+    def _announce_output_folder(self):
+        """Log the destination plan once per batch, on the UI thread."""
+        sources = list(self._plan.keys())
+        output_dir = self._active_output_dir
+        self._log(self._t("log_output_dir", path=output_dir))
+        if output_dir and all(
+                os.path.normcase(os.path.dirname(os.path.normpath(source))) ==
+                os.path.normcase(os.path.normpath(output_dir)) for source in sources):
+            self._log(self._t("log_output_overwrites"))
+        for source in sources:
+            self._log(self._t("log_output_planned", src=source, dst=self._plan[source]))
+
+    def _ui_call(self, func):
+        """Hand work to the Tk thread; the app may already be closing."""
+        if self._closing:
+            return
+        try:
+            self.root.after(0, func)
+        except (RuntimeError, tk.TclError):
+            pass
+
+    def _finish_batch(self):
+        if self._closing:
+            return
+        self._set_ui_busy(False)
+        self._refresh_list_stats()
+        if self.stop_event.is_set():
+            self._set_status("stopped_by_user")
+            if not self._closing:
+                messagebox.showinfo(self._t("mb_stopped_title"), self._t("mb_stopped_msg"))
+        else:
+            self._set_status("done")
+            if not self._closing:
+                messagebox.showinfo(self._t("mb_done_title"), self._t("mb_done_msg"))
+
+    def _convert_one(self, source, final_path, backend_key, on_progress):
+        """Encode one file. Returns (ok, log message); never raises."""
+        work_path = unique_work_path(final_path)
+        cmd = ffmpeg_command(FFMPEG_CMD, source, build_ffmpeg_args(backend_key), work_path)
+        tracker = ProgressTracker()
+        tracker.total = probe_duration(FFMPEG_CMD, source)
+        errors = []
+        # Run the encoder in the output folder: ffmpeg resolves a relative output
+        # path against its own working directory, so leaving cwd to the caller's
+        # choice would write "ep.mp4.av1part" somewhere else entirely and the rename
+        # would then fail with "file not found".
+        run_dir = os.path.dirname(os.path.normpath(final_path)) or None
+        os.makedirs(run_dir or ".", exist_ok=True)
+        last_reported = {"key": object()}
+
+        def handle_line(line):
+            pct, _position = tracker.feed(line)
+            if pct is not None or tracker.position:
+                # ffmpeg repeats the same counters on the next line (progress=...),
+                # so only touch the UI when the number actually moved.
+                if pct != last_reported["key"]:
+                    last_reported["key"] = pct
+                    on_progress(source, pct, None)
+                    self._ui_call(lambda s=source, p=pct: self._update_running_row(s, p))
+            elif line and "Duration:" not in line and not line.startswith(
+                    ("frame=", "fps=", "stream_", "bitrate=", "total_size=", "out_time",
+                     "speed=", "progress=", "dup_frames", "drop_frames")):
+                errors.append(line)
+            if pct is not None:
+                self._report_batch_eta(source)
+
+        def handle_stderr(line):
+            # -loglevel error means anything on stderr is a real message.
+            if line.strip():
+                errors.append(line)
+
+        try:
+            creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            proc = subprocess.Popen(
+                cmd,
+                cwd=run_dir,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                universal_newlines=True,
+                encoding="utf-8",
+                errors="replace",
+                creationflags=creationflags,
+            )
+        except FileNotFoundError:
+            return False, self._t("log_ffmpeg_missing", path=source)
+        except OSError as e:
+            return False, self._t("log_failed", path=source) + "\n%s" % e
+
+        with self._process_lock:
+            self._processes[source] = (proc, work_path)
+
+        stderr_thread = threading.Thread(target=_read_lines, args=(proc.stderr, handle_stderr),
+                                         daemon=True)
+        stderr_thread.start()
+        try:
+            _read_lines(proc.stdout, handle_line)
+            returncode = proc.wait()
+        finally:
+            stderr_thread.join(timeout=5)
+            with self._process_lock:
+                self._processes.pop(source, None)
+
+        if self.stop_event.is_set():
+            self._remove_work_file(work_path)
+            return False, self._t("log_canceled", path=source)
+        if returncode != 0:
+            self._remove_work_file(work_path)
+            detail = "".join(errors[-40:]).strip()
+            return False, self._t("log_failed", path=source) + ("\n%s" % detail if detail else "")
+
+        # Only a finished encode reaches this point, so the final name never points
+        # at a half-written file. os.replace is atomic on one volume; across volumes
+        # it falls back to a copy, which is still the right end state.
+        try:
+            os.makedirs(os.path.dirname(final_path) or ".", exist_ok=True)
+            os.replace(work_path, final_path)
         except OSError:
+            try:
+                shutil.move(work_path, final_path)
+            except OSError as e:
+                self._remove_work_file(work_path)
+                return False, self._t("log_replace_failed", path=final_path, err=e)
+        return True, self._t("log_done", path=final_path)
+
+    def _update_running_row(self, source, pct):
+        if not self._busy:
+            return
+        pct = None if pct is None else int(pct)
+        self._set_row(source, status="running", pct=pct)
+        self._refresh_list_stats()
+
+    def _report_batch_eta(self, source):
+        """Throttled batch estimate: elapsed over fraction done, minus elapsed."""
+        now = time.monotonic()
+        if now - getattr(self, "_last_eta_update", 0.0) < 1.0:
+            return
+        self._last_eta_update = now
+        fraction = getattr(self, "_fraction", {})
+        if not fraction:
+            return
+        total_fraction = sum(fraction.values())
+        if total_fraction <= 0.01:
+            self._ui_call(lambda: self._set_status("status_eta_unknown"))
+            return
+        elapsed = now - getattr(self, "_batch_started", now)
+        remaining = elapsed / total_fraction - elapsed
+        pct = min(100, int(total_fraction / max(1, len(fraction)) * 100))
+        self._ui_call(lambda p=pct, r=remaining: self._set_status(
+            "status_eta", pct="%d%%" % p, eta=format_seconds(r)))
+
+    # ------------------------------------------------------------------ closing
+
+    def _on_close(self):
+        """Stop a running batch and its ffmpeg children before the window goes."""
+        if self._busy and self._asking_close:
+            # Second close while the first dialog is still up: take that as "yes".
+            self._kill_running_processes()
+            return
+        if self._busy:
+            self._asking_close = True
+            try:
+                confirmed = messagebox.askyesno(self._t("mb_close_busy_title"),
+                                                self._t("mb_close_busy_msg"))
+            finally:
+                self._asking_close = False
+            if not confirmed:
+                return
+            self.stop_event.set()
+            self._kill_running_processes()
+        self._save_settings()
+        self._closing = True
+        try:
+            self.root.destroy()
+        except tk.TclError:
             pass
 
 
 def main():
     _enable_dpi_awareness()
     initial = sys.argv[1:] if len(sys.argv) > 1 else None
-    root = TkinterDnD.Tk()
-    app = ConverterGUI(root, initial_paths=initial)
-    root.mainloop()
+    app = build_gui(initial_paths=initial)
+    app.root.mainloop()
 
 
 if __name__ == "__main__":

@@ -26,6 +26,10 @@ spec = importlib.util.spec_from_loader("av1conv", loader)
 mod = importlib.util.module_from_spec(spec)
 loader.exec_module(mod)
 
+# Do not let the check write into the real per-user settings file.
+mod.settings_path = lambda: os.path.join(__import__("tempfile").gettempdir(),
+                                         "av1_i18n_check_settings.json")
+
 mod._enable_dpi_awareness()
 root = mod.TkinterDnD.Tk()
 app = mod.ConverterGUI(root)
@@ -82,6 +86,9 @@ def shot(tag):
 
 def visible_strings():
     return {
+        "output": app.output_label.cget("text"),
+        "output_choose": app.output_choose_btn.cget("text"),
+        "output_clear": app.output_clear_btn.cget("text"),
         "add_folder": app.add_folder_btn.cget("text"),
         "add_files": app.add_files_btn.cget("text"),
         "load_list": app.load_list_btn.cget("text"),
@@ -127,7 +134,7 @@ for _ in range(len(mod.LANGUAGES) + 1):
     crop = shot(f"lang_{lang}")
     strings = visible_strings()
     results[lang] = strings
-    print(f"\n--- language = {lang} ({mod.LANG_NAMES[lang]}) ---")
+    print(f"\n--- language = {lang} ({mod.LANG_LABELS[lang]}) ---")
     for key, value in strings.items():
         print(f"  {key:<11} = {value!r}")
     print(f"  language icon label = {mod.LANG_LABELS[lang]!r}")

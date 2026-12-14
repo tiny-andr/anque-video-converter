@@ -12,6 +12,10 @@ spec = importlib.util.spec_from_loader("av1conv", loader)
 mod = importlib.util.module_from_spec(spec)
 loader.exec_module(mod)
 
+# Do not let the layout check write into the real per-user settings file.
+mod.settings_path = lambda: os.path.join(__import__("tempfile").gettempdir(),
+                                         "av1_i18n_layout_settings.json")
+
 mod._enable_dpi_awareness()
 root = mod.TkinterDnD.Tk()
 app = mod.ConverterGUI(root)

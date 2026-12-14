@@ -21,6 +21,14 @@ spec = importlib.util.spec_from_loader("av1conv", loader)
 mod = importlib.util.module_from_spec(spec)
 loader.exec_module(mod)
 
+# Keep the check out of the real per-user settings file.
+import tempfile
+mod.settings_path = lambda: os.path.join(tempfile.gettempdir(), "av1_dpi_check_settings.json")
+try:
+    os.remove(mod.settings_path())
+except OSError:
+    pass
+
 mod._enable_dpi_awareness()
 root = mod.TkinterDnD.Tk()
 root.withdraw()  # keep it off the desktop for the whole run
@@ -123,8 +131,7 @@ print("\n" + "=" * 70)
 print("state must survive the rebuild")
 print("=" * 70)
 app.file_list = ["D:/a.mp4", "D:/b.mkv"]
-for p in app.file_list:
-    app.listbox.insert("end", p)
+app._refresh_list_rows()
 app.concurrent_var.set(3)
 app._log("sentinel log line")
 mod.apply_dpi_scaling(root, 144)
@@ -136,8 +143,11 @@ print(f"  log kept    = {'sentinel log line' in app.log_box.get('1.0', 'end')}")
 print(f"  encoder     = {app.encoder_var.get()!r}")
 print(f"  status      = {app.status_var.get()!r}")
 print(f"  language    = {app.language!r}")
-if list(app.listbox.get(0, "end")) != app.file_list:
+if app.file_list != ["D:/a.mp4", "D:/b.mkv"]:
     failing("the file list did not survive the rebuild")
+rows = list(app.listbox.get(0, "end"))
+if len(rows) != len(app.file_list) or not all(p in r for p, r in zip(app.file_list, rows)):
+    failing("the file list rows did not survive the rebuild")
 if app.concurrent_var.get() != 3:
     failing("the concurrency value did not survive the rebuild")
 if "sentinel log line" not in app.log_box.get("1.0", "end"):

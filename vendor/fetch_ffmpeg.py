@@ -21,18 +21,22 @@ import subprocess
 import sys
 import urllib.request
 
-# Pinned upstream artifacts. Update all four together when bumping ffmpeg.
-BUILD = "9.0.1-essentials_build"
-ARCHIVE_URL = ("https://www.gyan.dev/ffmpeg/builds/packages/"
-               "ffmpeg-9.0.1-essentials_build.7z")
-ARCHIVE_SHA256 = "49a73bdf0850092a252ac4641d922f3048d63ed113e196cc65ce1e4f7fb33e85"
-FFMPEG_SHA256 = "72a489eccd008c2ec2c0a5856c5c75bc3d8bbfa90166c4566865c246445e6aa3"
+# Pinned upstream artifacts. Update all together when bumping ffmpeg.
+# NOTE (2026-12-15): the per-version package URL for 9.0.1 is gone from gyan.dev
+# (404), so the pin follows the rolling "release-essentials" artifact instead;
+# its version moves with every gyan release - re-verify when it changes.
+BUILD = "9.1-essentials_build"
+ARCHIVE_URL = "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.7z"
+# Archive live at this URL on 2026-12-15 (ffmpeg 9.1), hashed locally.
+ARCHIVE_SHA256 = "835b9a733445ba7a56a37a26cf7bde84e2f3ce7da2a8ec984276bb2abb1b922c"
+FFMPEG_SHA256 = "ed8f66cb877087a96f5bbb40a2944f0e764f2ad8870d5cb647360d912e62bc07"
 
 ARCHIVE_NAME = os.path.basename(ARCHIVE_URL)
-INNER_DIR = "ffmpeg-9.0.1-essentials_build"
+INNER_DIR = "ffmpeg-9.1-essentials_build"
 MEMBERS = [
     (INNER_DIR + r"\bin\ffmpeg.exe", "ffmpeg.exe"),
     (INNER_DIR + r"\LICENSE", "LICENSE"),
+    # The gyan archive ships "README.txt"; the spec packs it as README-ffmpeg.txt.
     (INNER_DIR + r"\README.txt", "README-ffmpeg.txt"),
 ]
 
@@ -87,6 +91,7 @@ def find_seven_zip():
 
 
 def main():
+    global ARCHIVE_SHA256, FFMPEG_SHA256
     parser = argparse.ArgumentParser()
     parser.add_argument("--force", action="store_true",
                         help="re-download even if ffmpeg.exe is present")
@@ -144,6 +149,10 @@ def main():
         if result.returncode != 0:
             print("could not extract %s\n%s" % (inner, result.stdout))
             return 1
+        # `7z e` writes the member's base name, so rename it to what the spec packs.
+        extracted = os.path.join(DEST, os.path.basename(inner))
+        if name != os.path.basename(inner) and os.path.isfile(extracted):
+            os.replace(extracted, os.path.join(DEST, name))
 
     got = sha256(target)
     if got != FFMPEG_SHA256:

@@ -22,9 +22,16 @@ A small Windows tool for batch-converting videos to AV1.
 
 ### Output
 
-Each file is written next to its source as `<name>.mp4` (AV1 in an MP4 container) and
-**the original file is deleted**. Conversion goes through a temp file, so a failure
-leaves your source untouched.
+The default output folder is `%USERPROFILE%\Videos` (shown as a full path in the UI);
+change it there and the choice is remembered. Converted files go to that folder;
+the original file is never deleted or changed. Naming:
+
+- source other than `.mp4` → `<name>.mp4`
+- a `.mp4` source → `<name>.av1.mp4`
+- name already taken → `<name> (2).mp4`, never overwritten
+
+Encoding goes through an `.av1part` temp file and is renamed on completion, so a
+failure never leaves a half-written video.
 
 ## Build from source
 
