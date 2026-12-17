@@ -93,19 +93,44 @@ NVIDIA GPU (NVENC) → AMD GPU (AMF) → Intel iGPU (QSV) → CPU (SVT-AV1)
 
 不可用的设备在下拉框里**显示为灰色且点不动**（点击会响铃提示，不会改变选择）。
 
-### 各设备的编码参数
+### 各设备的编码参数（1.0.2 起：质量档位 高 / 中 / 低）
 
-| 设备 | 编码器 | 参数 |
-| --- | --- | --- |
-| NVIDIA | `av1_nvenc` | `-preset p7 -rc vbr -cq 28 -b:v 0 -tune hq` |
-| AMD | `av1_amf` | `-quality quality -rc cqp -qp_i 28 -qp_p 28` |
-| Intel | `av1_qsv` | `-preset 7 -global_quality 28` |
-| CPU | `libsvtav1` | `-preset 6 -crf 30` |
+| 设备 | 编码器 | 高 | 中（原参数，默认） | 低 |
+| --- | --- | --- | --- | --- |
+| NVIDIA | `av1_nvenc` | `-preset p7 -rc vbr -cq 22 -b:v 0 -tune hq` | `-preset p7 -rc vbr -cq 28 -b:v 0 -tune hq` | `-preset p7 -rc vbr -cq 34 -b:v 0 -tune hq` |
+| AMD | `av1_amf` | `-quality quality -rc cqp -qp_i 22 -qp_p 22` | `-quality quality -rc cqp -qp_i 28 -qp_p 28` | `-quality quality -rc cqp -qp_i 34 -qp_p 34` |
+| Intel | `av1_qsv` | `-preset 7 -global_quality 22` | `-preset 7 -global_quality 28` | `-preset 7 -global_quality 34` |
+| CPU | `libsvtav1` | `-preset 6 -crf 24` | `-preset 6 -crf 30` | `-preset 6 -crf 36` |
+| CPU（自带 ffmpeg 实际可用的分支） | `libaom-av1` | `-cpu-used 6 -crf 24` | `-cpu-used 6 -crf 30` | `-cpu-used 6 -crf 36` |
 
 公共参数（所有设备一致）：`-g 240 -movflags +faststart -c:a aac -b:a 128k`
 
-> 注意 cq / global_quality / crf 三者的刻度**互不等价**，同样的 `28` 在不同编码器上画质不同。
-> NVENC 保持原参数未动（`-cq 28`）；SVT-AV1 用 `-crf 30` 是为了贴近 NVENC 的观感。
+- 档位只动质量旋钮（CQ / QP / global_quality / CRF），速度 preset 不变。每档相差 6 个刻度：
+  硬件三条分支 22 / 28 / 34，CPU 的 CRF 24 / 30 / 36。中档与此前版本逐字节一致，旧配置升级后行为不变。
+- cq / qp / global_quality / CRF 的刻度**互不等价**，不要跨编码器直接换算数值。
+- 参数在 `ENCODER_BACKENDS` 的 `args`（中档）和 `quality_args`（高 / 低），由 `build_ffmpeg_args()` 组装。
+
+### 输出分辨率（独立于质量档位）
+
+下拉框：跟随源文件（默认）/ 4K / 1080P / 720P。内部键 `source` / `2160p` / `1080p` / `720p`。
+
+- `source`：不添加任何滤镜，参数与旧版完全相同。
+- 其余三档是上限盒（3840x2160 / 1920x1080 / 1280x720）：等比缩放到盒内、长宽保持偶数、不放大。
+  4K 的 4096x2160 宽银幕会变成 3840x2026，竖屏 2160x3840 降 1080P 会变成 608x1080，小于目标的源保持原样。
+- 追加在编码器参数后的 `-vf`（`scale_filter()` 生成）：
+
+  ```
+  -vf scale=w='min(1920,iw)':h='min(1080,ih)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos
+  ```
+
+- 分辨率与质量各自独立，`build_ffmpeg_args(backend, quality, resolution)` 组合两者；默认参数调用输出与旧版一致。
+- 二者都持久化到配置的 `quality` / `resolution`，每次 Start 时快照给本批，转换中切换只影响下一批。
+
+### 启动去白屏（1.0.2）
+
+- 现象：`TkinterDnD.Tk()` 后根窗口先以默认白色画布上屏，主题和控件尚未画完，同步的编码器探测又占着主循环，用户会看到一整块白窗再跳成正常界面。
+- `build_gui()` 创建根窗口后立刻 `attributes("-alpha", 0.0)`：窗口保持 mapped（几何与 `_window_dpi` 行为不变）但完全透明。透明态下完成 `ConverterGUI`（主题、控件、初始文件、编码器探测），再由 `_reveal_when_painted()` 调 `update_idletasks()` / `update()` 完成首次绘制并执行排队的 `after(0, _sync_dpi)`（必要时按真实显示器 DPI 重建），最后才恢复 `-alpha 1.0`。初始化抛异常时恢复透明度并销毁根窗口，不留下透明幽灵。
+- 验证：打包 exe 连续启动 5 次，`GetLayeredWindowAttributes` 从首次可见到显现全程 `alpha=0`；变为 `255` 的瞬间三个客户区背景采样点已是暗色主题的 `(26,26,26)` / `(32,32,32)`，包括 150% 缩放显示器；没有白色或亮色过渡帧。代价是显现前要等解包与探测完成（实测约 4–6 秒），到可用的总耗时不变。
 
 **CPU 编码（SVT-AV1）比 GPU 慢一到两个数量级**，只在没有可用 GPU 编码器时作为保底，选中时日志里会提示。
 
@@ -303,7 +328,7 @@ Windows 11 风格外观，通过 `pywinstyles` 调用 DWM 实现，不是控件�
 三个坑：
 
 - **`_rescale_ui` 里必须先重新 `apply_window_theme()`**。不重新应用的话，ttk 的 style 还是旧的一套，字体和 padding 全都停在原来的尺寸 —— 只重建控件是没用的，ttk 控件的样式来自 style，不是来自控件本身。
-- **`withdraw()` 过的窗口不认 `geometry()` 尺寸变更**。窗口没映射时改 geometry，读回来还是老值。验证时只能用「拦截 `geometry` 调用、断言请求的尺寸」这种办法（见 `_dpi_check.py`）。
+- **`withdraw()` 过的窗口不认 `geometry()` 尺寸变更**。窗口没映射时改 geometry，读回来还是老值。验证时只能用「拦截 `geometry` 调用、断言请求的尺寸」这种办法（见 `tests/manual/dpi_check.py`）。
 - 拖到另一个显示器时窗口尺寸也要跟着放大：按新旧缩放比换算当前尺寸，并同步 `minsize`。
 
 ### 语言切换（中 / 日 / 英）
@@ -395,28 +420,28 @@ Windows 用系统主题绘制、不理会 Tk 配色，深色下会露出一条�
 - 产物生成后手动替换 `C:\Users\Administrator\Documents\shell\av1_batch_converter.exe`
 - 打包时间约 26 秒（含压缩 98 MB 的 ffmpeg）
 
-自检脚本（都不真正转换视频）：
+开发期脚本按用途分区，不再散在仓库根，也不再以 `_` 前缀混在源码旁边：
+
+- `tests/manual/`：手工或无头 GUI 验证，直接加载当前源码；文件名不以 `test` 开头，不会被 unittest 自动发现。从仓库根用 `python tests/manual/<脚本名>.py` 运行。
+- `tools/dev/`：文档截图生成与字形排查工具，从仓库根用 `python tools/dev/<脚本名>.py` 运行。
+- 它们输出的截图、临时工作目录、临时配置一律写到仓库根的 `tmp/`（已忽略，可随时清）；`.gitignore` 不再用根目录 `_shot_*.png` 这类通配符，根上再出现截图会直接显示为未追踪。
+
+当前保留的自检脚本（都不真正转换视频）：
 
 | 脚本 | 验证对象 | 产物 |
 | --- | --- | --- |
-| `_screenshot_check.py` | 源码版外观：逐个控件采样颜色 + 模拟悬浮验证 tooltip + 点击主题按钮再采样 | `_shot_dark_initial.png` / `_shot_tooltip.png` / `_shot_dark_toggled.png` |
-| `_verify_exe.py` | 打包版外观：真实启动进程 → 截图 → 找主题按钮并真点击 → 对比切换前后 | `_shot_exe_dark.png` / `_shot_exe_light.png` |
-| `_enc_check.py` | 设备检测与下拉框：探测结果、默认选择、置灰颜色、**模拟真实点击验证灰色项点不动** | `_shot_dropdown.png` |
-| `_enc_shots.py` | 布局：宽窗口 / 最小窗口 / 亮色三种状态截图 + 控件是否溢出 | `_shot_enc_wide.png` / `_shot_enc_narrow.png` / `_shot_enc_light.png` |
-| `_verify_exe_enc.py` | 打包版里的 Encoder 控件：启动 exe → 扫描界面文字分布 → 右上角打 ASCII 图确认渲染正常 | `_shot_exe_enc.png` |
-| `_i18n_check.py` | 源码版三语：三语下逐个控件取文字、三语唯一性、语言按钮在主题按钮左侧、编码参数是否写进日志、切换加速器是否重打 | `_shot_i18n_lang_zh.png` / `_lang_ja.png` / `_lang_en.png` / `_encoder_switched.png` / `_narrow.png` |
-| `_i18n_layout.py` | 三语 × 三档窗口尺寸（900 / 700 / 620 宽）下控件是否溢出或被裁 | 无（纯文本报告） |
-| `_verify_exe_i18n.py` | 打包版三语：启动 exe → 扫描头部找两个图标按钮 → 真实点击三次 → 用**墨迹签名**判断界面确实换过语言且第三次点回原语言 | `_shot_exe_i18n_1_start.png` / `_lang_click1~3.png` / `_theme_toggled.png` |
-| `_exe_focus_diag.py` | 诊断脚本：每次点击后查进程是否存活、窗口句柄、前台窗口是谁（用来定位"截图抓错窗口"） | 无（纯文本报告） |
-| `_quiet_toggle_check.py` | **不占屏幕**的验证：窗口 `withdraw()` 后直接调方法切主题/语言 ×N，断言日志一行没长、按钮确实生效、死字符串已清空 | 无（纯文本报告） |
-| `_dpi_check.py` | DPI 缩放：窗口 `withdraw()` 后依次按 96 / 144 / 96 驱动 `apply_dpi_scaling`，断言正文字体、标题字体、图标、按钮 padding、窗口尺寸都跟着变，且状态（文件列表/并发/日志/编码器选择）在重建后保留 | 无（纯文本报告） |
-| `_verify_exe_release.py` | 发布前验收：读 PE 里的版本资源、启动 exe、**PrintWindow** 抓客户区、与上一版已验收截图做墨迹签名比对 | `_shot_release_capture.png` |
-| `_make_docs_shots.py` | 生成 README 用的截图：**每个语言各出一对（亮/暗）**。源码进程内直接调 `_toggle_language()` / `_toggle_theme()` 切换，PrintWindow 抓图；保存前把界面上每个按钮/标签的实际文案和 `STRINGS[lang]` 逐一比对，**再把截图里按钮内部字形的实际墨迹宽度和 `Font.measure()` 量出来的该语言文案宽度做比对**，确保"字号对了"不只是控件属性对了 | `docs/screenshot-{dark,light}-{zh,ja,en}.png` 共 6 张 |
-| `_ink_width_diag.py` | 当上面那条字形宽度校验失败时用它排查：对每个按钮打印 `Font.measure()` 结果与多个阈值（40/25/15/8）下的墨迹宽度。阈值全一致说明不是抗锯齿问题，而是**CJK 字形的墨迹天然比步进宽度窄**（右边距），属于正常现象 | 无（纯文本报告） |
-| `_shot_exe_themes.py` | 尝试用投递窗口消息（`PostMessage`）点主题按钮抓 exe 的亮色截图。**结论：Tk 会忽略非前台窗口的投递鼠标消息**，此路不通，保留作为记录 | 无 |
-| `_verify_bundled_ffmpeg.py` | **内置 ffmpeg 全套验收**（1.0.1）：存档里有没有 `ffmpeg\ffmpeg.exe`/`LICENSE`/`README-ffmpeg.txt` 且大小对得上、解析优先级、日志文本、启动耗时、以及**用像素读 exe 自己的日志**（见下） | `_shot_bundled_{ref,exe,beside}_log.png` + `_shot_release_capture.png` |
-| `_startup_timing.py` | 启动耗时专项：解包 / 窗口创建 / 可见三个阶段，新旧 exe 在**同一 PATH 下**对比，另外单独计时 `detect_backends()` 和每个后端 | 无（纯文本报告） |
-| `_diag_worker_thread.py` | 诊断脚本：证明「进程内建过 Tk 窗口后，工作线程里循环调 EnumWindows 会挂死」（见下文） | 无（纯文本报告） |
+| `tests/manual/screenshot_check.py` | 源码版外观：逐个控件采样颜色 + 模拟悬浮验证 tooltip + 点击主题按钮再采样 | `tmp/_shot_dark_initial.png` / `tmp/_shot_tooltip.png` / `tmp/_shot_dark_toggled.png` |
+| `tests/manual/enc_check.py` | 设备检测与下拉框：探测结果、默认选择、置灰颜色、**模拟真实点击验证灰色项点不动** | `tmp/_shot_dropdown.png` |
+| `tests/manual/enc_shots.py` | 布局：宽窗口 / 最小窗口 / 亮色三种状态截图 + 控件是否溢出 | `tmp/_shot_enc_wide.png` / `tmp/_shot_enc_narrow.png` / `tmp/_shot_enc_light.png` |
+| `tests/manual/i18n_check.py` | 源码版三语：三语下逐个控件取文字、三语唯一性、语言按钮在主题按钮左侧、编码参数是否写进日志、切换加速器是否重打 | `tmp/_shot_i18n_lang_zh.png` / `_lang_ja.png` / `_lang_en.png` / `_encoder_switched.png` / `_narrow.png` |
+| `tests/manual/i18n_layout.py` | 三语 × 三档窗口尺寸（900 / 700 / 620 宽）下控件是否溢出或被裁 | 无（纯文本报告） |
+| `tests/manual/quiet_toggle_check.py` | **不占屏幕**的验证：窗口 `withdraw()` 后直接调方法切主题/语言 ×N，断言日志一行没长、按钮确实生效、死字符串已清空 | 无（纯文本报告） |
+| `tests/manual/dpi_check.py` | DPI 缩放：窗口 `withdraw()` 后依次按 96 / 144 / 96 驱动 `apply_dpi_scaling`，断言正文字体、标题字体、图标、按钮 padding、窗口尺寸都跟着变，且状态（文件列表/并发/日志/编码器选择）在重建后保留 | 无（纯文本报告） |
+| `tests/manual/gui_flow_check.py` | 无头走真 GUI 对象（`withdraw()`）的整流程 40+ 断言：默认目录预填、坏目录报错、假 ffmpeg 真跑全批、进度、Stop、Delete、去重、拖放、设置往返 | 无（纯文本报告；临时工作目录建在 `tmp/` 并在结束时删除） |
+| `tools/dev/make_docs_shots.py` | 生成 README 用的截图：**每个语言各出一对（亮/暗）**。源码进程内直接调 `_toggle_language()` / `_toggle_theme()` 切换，PrintWindow 抓图；保存前把界面上每个按钮/标签的实际文案和 `STRINGS[lang]` 逐一比对，**再把截图里按钮内部字形的实际墨迹宽度和 `Font.measure()` 量出来的该语言文案宽度做比对**，确保"字号对了"不只是控件属性对了 | `docs/screenshot-{dark,light}-{zh,ja,en}.png` 共 6 张（正式图，入库）；原始整窗抓图在 `tmp/_shot_docs_*_full.png` |
+| `tools/dev/ink_width_diag.py` | 当上面那条字形宽度校验失败时用它排查：对每个按钮打印 `Font.measure()` 结果与多个阈值（40/25/15/8）下的墨迹宽度。阈值全一致说明不是抗锯齿问题，而是**CJK 字形的墨迹天然比步进宽度窄**（右边距），属于正常现象 | 无（纯文本报告） |
+
+已退追踪的一次性诊断/打包验收脚本（2026-12-18 清理，共 10 个）：`_diag_old_exe_launch.py`、`_diag_worker_thread.py`、`_exe_focus_diag.py`、`_shot_exe_themes.py`、`_startup_timing.py`、`_verify_exe.py`、`_verify_exe_enc.py`、`_verify_exe_i18n.py`、`_verify_exe_release.py`、`_verify_bundled_ffmpeg.py`。它们要么依赖个人部署路径（`C:\Users\Administrator\Documents\shell`、`C:\Users\Administrator\bin`）、旧标题 `AV1 NVENC Batch Converter`、缺失的基线截图或已不存在的归档 exe，要么只是已得出结论的死路记录，不能在新 clone 上复现。工作副本归档在本机忽略目录 `tmp/archive/dev-scripts/`，旧截图归到 `tmp/archive/shots/`；需要翻旧实现看 git 历史。**下文再提到这些旧名时均指归档脚本，不再位于仓库根。**
 
 > **README 截图必须和 README 的语言一致**（用户 2026-09-17 指出）：英文 README 用英文界面截图、
 > 中文 README 用中文、日文 README 用日文，所以是 3 语言 × 2 主题 = 6 张图，
@@ -428,9 +453,9 @@ Windows 用系统主题绘制、不理会 Tk 配色，深色下会露出一条�
 > （用户原话："hidpi 和多语言是一个程序自己该做的。这能写进功能里面？"）。
 > 加速设备表、画质说明、解析优先级、验证方法、坑位一律只留在本文档。
 
-改动配色后跑 `_screenshot_check.py`，改完打包再跑 `_verify_exe.py`、`_verify_exe_enc.py` 和 `_verify_exe_i18n.py`。
-只是改文案/日志这类**不动布局**的改动，跑 `_quiet_toggle_check.py` 就够了，不必惊动屏幕。
-发布前跑 `_verify_exe_release.py`，要重出 README 截图跑 `_make_docs_shots.py`（6 张一次出齐）。
+改动配色后跑 `tests/manual/screenshot_check.py`。打包版的自动外观/多语验收脚本（原 `_verify_exe.py`、`_verify_exe_enc.py`、`_verify_exe_i18n.py`）已归档，打包后请手工启一次新 `dist/av1_batch_converter.exe` 核对界面。
+只是改文案/日志这类**不动布局**的改动，跑 `tests/manual/quiet_toggle_check.py` 就够了，不必惊动屏幕；主回归跑 `python -m unittest discover -s tests -q` 和 `tests/manual/gui_flow_check.py`。
+要重出 README 截图跑 `tools/dev/make_docs_shots.py`（6 张一次出齐）；发布前没退追踪的验收脚本已经没有了，版本资源用 `version_info.txt` 与产物属性核对。
 
 ### 截图但不打扰用户：PrintWindow + WS_EX_NOACTIVATE
 
@@ -448,22 +473,22 @@ user32.SetWindowLongW(hwnd, -20, ex | 0x08000000)   # WS_EX_NOACTIVATE
 两个容易踩的坑：
 
 - **别用 `root.winfo_id()` + `GetParent()` 找窗口**。Tk 的顶层窗口外面还套了一层，`GetParent` 拿到的是 Tk 自己的 wrapper，它没有标题栏、`GetWindowRect` 返回的是客户区尺寸。带标题栏的那个窗口只能靠 `EnumWindows` + 标题匹配找。
-- **`PostMessage(WM_LBUTTONDOWN/UP)` 点不动 Tk 控件**。消息能投递成功（返回 1），但 Tk 只处理前台窗口的鼠标消息，非前台时会被忽略。所以"点一下按钮看效果"这类验证要么把窗口切到前台（会打扰用户），要么**直接调方法**（推荐）。真要走点击路径时，只能像 `_verify_exe_i18n.py` 那样前台 + `SetCursorPos`，那就得接受鼠标会被抢走。
+- **`PostMessage(WM_LBUTTONDOWN/UP)` 点不动 Tk 控件**。消息能投递成功（返回 1），但 Tk 只处理前台窗口的鼠标消息，非前台时会被忽略。所以"点一下按钮看效果"这类验证要么把窗口切到前台（会打扰用户），要么**直接调方法**（推荐）。真要走点击路径时，只能像已归档的 `_verify_exe_i18n.py` 那样前台 + `SetCursorPos`，那就得接受鼠标会被抢走。
 
 > 窗口坐标换算：`GetWindowRect` 是含边框的整窗，`ClientToScreen(hwnd, (0,0))` 减掉 `GetWindowRect` 左上角才是客户区偏移。本机 100% 缩放下是 `(8, 31)`，客户区 900×650 对应整窗 916×689。
 
-> **为什么要有 `_enc_check.py` 的点击测试**：ttk 的 Combobox 是在 `ButtonRelease-1`
+> **为什么要有 `tests/manual/enc_check.py` 的点击测试**：ttk 的 Combobox 是在 `ButtonRelease-1`
 > 时才提交选择的（见 `ttk::combobox::Release`）。只拦截 `Button-1` 的话，按下被挡住了，
 > 松开仍然会选中灰色项 —— 必须拦 `ButtonRelease-1`。
 
-> `_verify_exe.py` 里有个坑：Pillow 的 `ImageGrab.grab(bbox=..., all_screens=True)`
+> 已归档的 `_verify_exe.py` 里有个坑：Pillow 的 `ImageGrab.grab(bbox=..., all_screens=True)`
 > 的坐标是相对**主屏**而非虚拟屏，多显示器下会裁到别的屏幕去，采出来的颜色全是桌面内容。
 > 正确做法是全屏抓一张再用 `SM_XVIRTUALSCREEN` 手动 crop。
 
 > **截图验证 exe 时最大的坑：别的窗口会抢前台。** 给打包程序做自动化截图时，只要有一次点击
 > 落在被测窗口之外，WorkBuddy 自己的窗口（`Chrome_WidgetWin_1`）就会抢到前台并**盖住被测窗口
 > 的矩形区域** —— 之后每一张 `ImageGrab` 抓到的都是 WorkBuddy 的界面，而不是被测程序。
-> 表现为「点着点着程序好像没了」，但进程其实活得好好的（`_exe_focus_diag.py` 就是用来确认
+> 表现为「点着点着程序好像没了」，但进程其实活得好好的（已归档的 `_exe_focus_diag.py` 就是用来确认
 > 这一点的）。两条对策缺一不可：
 > 1. 截图前 `SetWindowPos(hwnd, HWND_TOPMOST, ...)` 把被测窗口钉在最上层
 > 2. 每次点击前 `SetForegroundWindow` 并**断言 `GetForegroundWindow() == hwnd`**，不成立就别点
@@ -475,7 +500,7 @@ user32.SetWindowLongW(hwnd, -20, ex | 0x08000000)   # WS_EX_NOACTIVATE
 > 再把窗口钉成 topmost，用户正在用电脑时表现就是"鼠标自己飞走了"。所以：
 > - 能用**直接调用方法**（`app._toggle_language()`）验证的，就不要用合成鼠标事件
 > - 只有"点击路径本身"才是被测对象时才需要真的点（例如 Combobox 置灰项的点击拦截）
-> - 验证窗口可以 `root.withdraw()` 后跑，完全不占屏幕：见 `_quiet_toggle_check.py`
+> - 验证窗口可以 `root.withdraw()` 后跑，完全不占屏幕：见 `tests/manual/quiet_toggle_check.py`
 > - 真的必须弹窗时，先问一句用户方不方便，别默默抢
 
 > ⚠️ **PyInstaller onefile 的 `proc.terminate()` 杀不干净。** 用 `subprocess.Popen([EXE])`
@@ -496,7 +521,7 @@ user32.SetWindowLongW(hwnd, -20, ex | 0x08000000)   # WS_EX_NOACTIVATE
 ### 怎么证明"发布出去的 exe 真的在用自带那份 ffmpeg"
 
 最容易自欺欺人的地方：源码运行显示"随程序自带"、存档里也确实有 `ffmpeg.exe`，
-但 exe 真正跑起来时解析到的却是别的东西。所以 `_verify_bundled_ffmpeg.py` 的 E 部分是
+但 exe 真正跑起来时解析到的却是别的东西。所以已归档的 `_verify_bundled_ffmpeg.py` 的 E 部分是
 **直接读 exe 自己渲染出来的日志像素**：
 
 1. 从**源码**进程内跑一遍 GUI（窗口 `WS_EX_NOACTIVATE`、从不抢焦点），
@@ -528,7 +553,7 @@ ffmpeg（本机 PATH 上那份 `9.0-full_build`）放到 exe 旁边的 `ffmpeg\`
 （进程内建 Tk 窗口那步）之后，线程 **`iterations == 1` 然后就不动了，而且 `error` 是 None、
 没有任何异常**。三个启动计时因此全变成"窗口没出现"。
 
-`_diag_worker_thread.py` 把这个现象钉死了。同一个监视循环：
+已归档的 `_diag_worker_thread.py` 把这个现象钉死了。同一个监视循环：
 
 | 时机 | 结果 |
 | --- | --- |
@@ -553,7 +578,7 @@ ffmpeg（本机 PATH 上那份 `9.0-full_build`）放到 exe 旁边的 `ffmpeg\`
 
 ### ⚠️ 归档的旧 exe 窗口标题是**改名之前**的，按标题匹配会静默失配
 
-D 部分原本要和"上一版 13.2 MB 旧 exe"对比启动耗时（`_startup_timing.py` 里也有同样的写法）。
+D 部分原本要和"上一版 13.2 MB 旧 exe"对比启动耗时（已归档的 `_startup_timing.py` 里也有同样的写法）。
 但那份归档二进制是 **1.0.0 改名之前**构建的 —— 构建于 19:51，改名提交在 20:48 ——
 窗口标题还是 `AV1 NVENC Batch Converter`。后果是一串连环坑：
 
@@ -568,7 +593,7 @@ D 部分原本要和"上一版 13.2 MB 旧 exe"对比启动耗时（`_startup_ti
 - D 部分**只启动当前构建**，旧版耗时基线写在本文档里，不再现场测；
 - 判"窗口有没有出现"不要只靠标题子串，尤其是被比较的 exe 可能来自改名之前；
 - 归档 exe 时**把构建提交号一起记下来**，否则事后分不清这份备份到底是哪一版；
-- 会弹窗的验证脚本**先问用户**再跑（`_diag_old_exe_launch.py` 顶部已加警告）。
+- 会弹窗的验证脚本**先问用户**再跑（已归档的 `_diag_old_exe_launch.py` 顶部已加警告）。
 
 ---
 
@@ -633,13 +658,15 @@ PerMonitorV2（`SetProcessDpiAwarenessContext(-4)`）再退 `SetProcessDpiAwaren
 
 ### 验证
 
-- `tests/test_core.py` — 43 条 unittest（`python -m unittest discover -s tests -q`）：三语键、
-  时长解析、进度跟踪、输出命名/冲突编号、设置读写、ffmpeg 命令行、默认目录/空值回退。无窗口。
-- `_gui_flow_check.py` — 无头走真 GUI 对象（`withdraw()`）的整流程 40+ 断言：默认目录预填、坏目录报错、
+- `tests/test_core.py` — 57 条 unittest（`python -m unittest discover -s tests -q`）：三语键、
+  时长解析、进度跟踪、输出命名/冲突编号、设置读写、ffmpeg 命令行、默认目录/空值回退；
+  质量三档 × 五编码器的参数矩阵、高档/低档单调性、速度 preset 不变、分辨率滤镜（只缩不放大、等比、偶数）、
+  未知值回落、旧配置兼容。无窗口。
+- `tests/manual/gui_flow_check.py` — 无头走真 GUI 对象（`withdraw()`）的整流程 40+ 断言：默认目录预填、坏目录报错、
   假 ffmpeg 真跑全批、进度 20/40/60/80/100、Stop 杀进程+清临时文件、Delete、
   去重、拖放带空格路径、设置往返、清空字段回落默认。**用 `mainloop()` 驱动**（`root.after` 需要真正的 mainloop，
   手工 `update()` 轮询会卡住）。
 - 真实 4K 样片（`C:\Users\Administrator\Downloads\001-第1话 工作日①-4K 超清-HEVC.mp4` 截 2 秒）：
   cpu_aom 编码 9.4s 成功，progress 5 个采样（1.9→100），无 .av1part 残留，源文件没动。
-- `_dpi_check.py` / `_i18n_check.py` 适配新版：`_i18n_check.py` 里旧属性 `mod.LANG_NAMES` 早已
+- `tests/manual/dpi_check.py` / `tests/manual/i18n_check.py` 适配新版：`i18n_check.py` 里旧属性 `mod.LANG_NAMES` 早已
   不存在（HEAD 就没有），改成 `LANG_LABELS` 并加上新的 3 个可见文案。

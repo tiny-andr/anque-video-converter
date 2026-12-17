@@ -5,7 +5,8 @@ import importlib.util
 import os
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SRC = os.path.join(HERE, "av1_batch_converter.pyw")
+ROOT = os.path.dirname(os.path.dirname(HERE))
+SRC = os.path.join(ROOT, "av1_batch_converter.pyw")
 
 loader = importlib.machinery.SourceFileLoader("av1conv", SRC)
 spec = importlib.util.spec_from_loader("av1conv", loader)

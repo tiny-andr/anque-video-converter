@@ -8,7 +8,10 @@ import time
 from PIL import ImageGrab
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SRC = os.path.join(HERE, "av1_batch_converter.pyw")
+ROOT = os.path.dirname(os.path.dirname(HERE))
+TMP = os.path.join(ROOT, "tmp")
+SRC = os.path.join(ROOT, "av1_batch_converter.pyw")
+os.makedirs(TMP, exist_ok=True)
 SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN = 76, 77
 
 loader = importlib.machinery.SourceFileLoader("av1conv", SRC)
@@ -38,8 +41,8 @@ def shot(tag):
     x, y = root.winfo_rootx(), root.winfo_rooty()
     w, h = root.winfo_width(), root.winfo_height()
     crop = full.crop((x - vx, y - vy, x - vx + w, y - vy + h))
-    crop.save(os.path.join(HERE, f"_shot_{tag}.png"))
-    print(f"\n[{tag}] window {w}x{h} -> _shot_{tag}.png")
+    crop.save(os.path.join(TMP, f"_shot_{tag}.png"))
+    print(f"\n[{tag}] window {w}x{h} -> tmp/_shot_{tag}.png")
     return crop
 
 

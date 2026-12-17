@@ -17,6 +17,9 @@ Because a screenshot that silently shows the wrong language would be worse than
 no screenshot, every render is tied back to real widget text before it is saved:
 the button and label captions are read out of the live widgets and compared with
 the target language's ``STRINGS`` entries.
+
+Outputs: final README images go to ``docs/screenshot-*.png``; raw full-window
+captures go to ``tmp/_shot_docs_*_full.png`` (scratch, never tracked).
 """
 
 import ctypes
@@ -29,11 +32,14 @@ import time
 from PIL import Image
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SOURCE = os.path.join(HERE, "av1_batch_converter.pyw")
-DOCS = os.path.join(HERE, "docs")
-EXE_CAPTURE = os.path.join(HERE, "_shot_release_capture.png")
+ROOT = os.path.dirname(os.path.dirname(HERE))
+SOURCE = os.path.join(ROOT, "av1_batch_converter.pyw")
+DOCS = os.path.join(ROOT, "docs")
+TMP = os.path.join(ROOT, "tmp")
+# Optional reference left by the retired packaged-exe verifiers; absent is fine.
+EXE_CAPTURE = os.path.join(TMP, "archive", "shots", "_shot_release_capture.png")
 CLIENT_OFFSET = (8, 31)
-CLIENT_SIZE = (900, 650)
+CLIENT_SIZE = (1000, 650)
 
 # Widget attribute -> the STRINGS key whose text it must be showing.
 CAPTIONS = (
@@ -46,6 +52,8 @@ CAPTIONS = (
     ("stop_btn", "stop_conversion"),
     ("concurrent_label", "max_concurrent"),
     ("encoder_label", "encoder"),
+    ("resolution_label", "resolution"),
+    ("quality_label", "quality"),
 )
 
 # The subset whose rendered pixel width is measured back out of the screenshot.
@@ -238,6 +246,7 @@ def switch_language(app, root, mod, target):
 
 def main():
     os.makedirs(DOCS, exist_ok=True)
+    os.makedirs(TMP, exist_ok=True)
     mod = load_app_module()
     mod._enable_dpi_awareness()
 
@@ -333,8 +342,8 @@ def main():
         client_crop(dark).save(os.path.join(DOCS, "screenshot-dark-%s.png" % lang))
         client_crop(light).save(os.path.join(DOCS, "screenshot-light-%s.png" % lang))
         shots[lang] = (dark, light)
-        dark.save(os.path.join(HERE, "_shot_docs_dark_%s_full.png" % lang))
-        light.save(os.path.join(HERE, "_shot_docs_light_%s_full.png" % lang))
+        dark.save(os.path.join(TMP, "_shot_docs_dark_%s_full.png" % lang))
+        light.save(os.path.join(TMP, "_shot_docs_light_%s_full.png" % lang))
 
     # The three languages all render the same layout, so a caption swap is the
     # only reason their captures should differ -- but they must differ.
@@ -352,8 +361,17 @@ def main():
     # The packaged exe starts in the system language, so it is a fair reference
     # for that one language only. Read it before the loop changes anything.
     ref_lang = initial_lang
-    if os.path.isfile(EXE_CAPTURE) and ref_lang in shots:
-        exe = client_crop(Image.open(EXE_CAPTURE).convert("RGB"))
+    outer_size = (CLIENT_SIZE[0] + 2 * CLIENT_OFFSET[0],
+                  CLIENT_SIZE[1] + CLIENT_OFFSET[1] + 8)  # + titlebar, + bottom frame
+    capture = None
+    if os.path.isfile(EXE_CAPTURE):
+        capture = Image.open(EXE_CAPTURE).convert("RGB")
+        if capture.size != outer_size:
+            # An archived capture from a different window size / build cannot be
+            # compared pixel-for-pixel; skip it instead of reporting a false alarm.
+            capture = None
+    if capture is not None and ref_lang in shots:
+        exe = client_crop(capture)
         d = distance(signature(exe), signature(client_crop(shots[ref_lang][0])))
         check("source and exe render the %s dark theme identically" % ref_lang,
               d < 0.05, "ink distance %.3f" % d)

@@ -6,7 +6,7 @@ Checks, in order:
   3. cycling zh -> ja -> en rewrites every visible label
   4. encoder-info block is printed at startup and reprinted on encoder switch
   5. narrow window: header row still fits
-Screenshots plus ASCII brightness maps go to _shot_i18n_*.png / stdout.
+Screenshots plus ASCII brightness maps go to tmp/_shot_i18n_*.png / stdout.
 """
 import ctypes
 import importlib.machinery
@@ -17,7 +17,9 @@ import time
 from PIL import ImageGrab
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SRC = os.path.join(HERE, "av1_batch_converter.pyw")
+ROOT = os.path.dirname(os.path.dirname(HERE))
+TMP = os.path.join(ROOT, "tmp")
+SRC = os.path.join(ROOT, "av1_batch_converter.pyw")
 SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN = 76, 77
 ASCII_RAMP = " .:-=+*#%@"
 
@@ -79,8 +81,9 @@ def shot(tag):
     x, y = root.winfo_rootx(), root.winfo_rooty()
     w, h = root.winfo_width(), root.winfo_height()
     crop = full.crop((x - vx, y - vy, x - vx + w, y - vy + h))
-    crop.save(os.path.join(HERE, f"_shot_i18n_{tag}.png"))
-    print(f"\n[{tag}] window {w}x{h} -> _shot_i18n_{tag}.png")
+    os.makedirs(TMP, exist_ok=True)
+    crop.save(os.path.join(TMP, f"_shot_i18n_{tag}.png"))
+    print(f"\n[{tag}] window {w}x{h} -> tmp/_shot_i18n_{tag}.png")
     return crop
 
 

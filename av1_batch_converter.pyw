@@ -32,8 +32,11 @@ ENABLE_PER_MONITOR_DPI = True
 # Every size below is a 96-DPI design unit. sc() and font_px() translate them into
 # the pixels of the monitor the window is actually on (see apply_dpi_scaling).
 DPI_REFERENCE = 96.0
-WINDOW_SIZE = (900, 650)
-MIN_SIZE = (700, 450)
+# Wide enough for the bottom row (buttons + four settings) in every language.
+WINDOW_SIZE = (1000, 650)
+MIN_SIZE = (960, 450)
+# Left padding before each setting group on the bottom configuration row.
+SETTING_GAP = 15
 ICON_SIZE = 26
 PAD = 10
 GAP = 5
@@ -72,11 +75,22 @@ STRINGS = {
         "stop_conversion": "Stop",
         "max_concurrent": "Max concurrent:",
         "encoder": "Encoder:",
+        "resolution": "Resolution:",
+        "quality": "Quality:",
+        "resolution_source": "Source",
+        "resolution_2160p": "4K",
+        "resolution_1080p": "1080P",
+        "resolution_720p": "720P",
+        "quality_high": "High",
+        "quality_medium": "Medium",
+        "quality_low": "Low",
         "log_title": "Log",
         "tip_drag": "Tip: Drag and drop files or folders here to add them",
         "tip_theme": "Switch theme",
         "tip_language": "Switch language",
         "tip_encoder": "Pick an acceleration device; grey means unavailable",
+        "tip_resolution": "Output size: Source keeps the original; 4K / 1080P / 720P only scale down, never upscale",
+        "tip_quality": "Quality preset: High keeps more detail, Low saves space; Medium is the original setting",
         "ready": "Ready",
         "not_running": "Not running",
         "stopping": "Stopping...",
@@ -103,9 +117,14 @@ STRINGS = {
         "log_unavailable": "unavailable",
         "log_encoder_codec": "  encoder    : {codec}",
         "log_quality_args": "  quality    : {args}",
+        "log_resolution": "  resolution : {value}",
+        "log_resolution_source": "Source (original size, no scaling)",
+        "log_resolution_target": "{label} (max {w}x{h}, no upscaling) -> -vf {filter}",
         "log_common_args": "  common     : {args}",
         "log_encoder_switched": "Encoder switched to {label}",
-        "log_start": "Start conversion: {total} files, max {n} concurrent, encoder {label}",
+        "log_quality_switched": "Quality switched to {label}",
+        "log_resolution_switched": "Resolution switched to {label}",
+        "log_start": "Start conversion: {total} files, max {n} concurrent, encoder {label}, quality {quality}, resolution {resolution}",
         "log_cpu_slow": "Note: CPU encoding (SVT-AV1) is far slower than a GPU encoder.",
         "log_queued": "Queued: {path}",
         "log_stop_requested": "Stop requested, skipping remaining submissions",
@@ -185,11 +204,22 @@ STRINGS = {
         "stop_conversion": "停止",
         "max_concurrent": "最大并发:",
         "encoder": "编码器:",
+        "resolution": "分辨率:",
+        "quality": "质量:",
+        "resolution_source": "跟随源文件",
+        "resolution_2160p": "4K",
+        "resolution_1080p": "1080P",
+        "resolution_720p": "720P",
+        "quality_high": "高",
+        "quality_medium": "中",
+        "quality_low": "低",
         "log_title": "日志",
         "tip_drag": "提示：把文件或文件夹拖到这里添加",
         "tip_theme": "切换主题",
         "tip_language": "切换语言",
         "tip_encoder": "选择加速编码设备，灰色表示不可用",
+        "tip_resolution": "输出分辨率：跟随源文件保持原尺寸；4K / 1080P / 720P 只缩小，不放大",
+        "tip_quality": "质量档位：高保留更多细节，低更省空间；中为原来的档位",
         "ready": "就绪",
         "not_running": "未运行",
         "stopping": "正在停止...",
@@ -216,9 +246,14 @@ STRINGS = {
         "log_unavailable": "不可用",
         "log_encoder_codec": "  编码器    : {codec}",
         "log_quality_args": "  质量参数  : {args}",
+        "log_resolution": "  分辨率    : {value}",
+        "log_resolution_source": "跟随源文件（保持原尺寸，不缩放）",
+        "log_resolution_target": "{label}（上限 {w}x{h}，不放大）→ -vf {filter}",
         "log_common_args": "  公共参数  : {args}",
         "log_encoder_switched": "已切换编码器为 {label}",
-        "log_start": "开始转换：{total} 个文件，最大并发 {n}，编码器 {label}",
+        "log_quality_switched": "质量档位切换为 {label}",
+        "log_resolution_switched": "分辨率切换为 {label}",
+        "log_start": "开始转换：{total} 个文件，最大并发 {n}，编码器 {label}，质量 {quality}，分辨率 {resolution}",
         "log_cpu_slow": "注意：CPU 编码（SVT-AV1）比 GPU 慢得多，请耐心等待。",
         "log_queued": "已排队: {path}",
         "log_stop_requested": "已请求停止，跳过剩余任务",
@@ -298,11 +333,22 @@ STRINGS = {
         "stop_conversion": "停止",
         "max_concurrent": "最大同時実行数:",
         "encoder": "エンコーダー:",
+        "resolution": "解像度:",
+        "quality": "画質:",
+        "resolution_source": "元の解像度",
+        "resolution_2160p": "4K",
+        "resolution_1080p": "1080P",
+        "resolution_720p": "720P",
+        "quality_high": "高",
+        "quality_medium": "中",
+        "quality_low": "低",
         "log_title": "ログ",
         "tip_drag": "ヒント: ファイルやフォルダをここにドラッグして追加",
         "tip_theme": "テーマを切り替え",
         "tip_language": "言語を切り替え",
         "tip_encoder": "加速デバイスを選択（グレーは使用不可）",
+        "tip_resolution": "出力解像度: 元の解像度はそのまま、4K / 1080P / 720P は縮小のみで拡大しません",
+        "tip_quality": "画質プリセット: 高いほど高画質、低いほど省容量。中は元の設定です",
         "ready": "準備完了",
         "not_running": "実行中ではありません",
         "stopping": "停止しています...",
@@ -329,9 +375,14 @@ STRINGS = {
         "log_unavailable": "使用不可",
         "log_encoder_codec": "  エンコーダー  : {codec}",
         "log_quality_args": "  品質パラメータ: {args}",
+        "log_resolution": "  解像度        : {value}",
+        "log_resolution_source": "元の解像度（そのまま、拡縮なし）",
+        "log_resolution_target": "{label}（最大 {w}x{h}、拡大なし）→ -vf {filter}",
         "log_common_args": "  共通パラメータ: {args}",
         "log_encoder_switched": "エンコーダーを {label} に切り替えました",
-        "log_start": "変換開始: {total} ファイル、最大同時実行 {n}、エンコーダー {label}",
+        "log_quality_switched": "画質を {label} に切り替えました",
+        "log_resolution_switched": "解像度を {label} に切り替えました",
+        "log_start": "変換開始: {total} ファイル、最大同時実行 {n}、エンコーダー {label}、画質 {quality}、解像度 {resolution}",
         "log_cpu_slow": "注意: CPU エンコード（SVT-AV1）は GPU よりはるかに遅いです。",
         "log_queued": "キューに追加: {path}",
         "log_stop_requested": "停止が要求されました。残りのタスクをスキップします",
@@ -422,30 +473,54 @@ def system_language():
 # startup. Availability is probed by actually running the encoder once, because
 # "has an Intel iGPU" does not mean "can encode AV1" (only Arc / Meteor Lake+ can),
 # and a missing AMD runtime DLL looks exactly like "no AMD card".
+#
+# "args" is the medium quality tier - the original single setting, unchanged.
+# "quality_args" carries the high / low tiers. Only the quality knob moves between
+# tiers (CQ / QP / global_quality or CRF); speed presets stay put so a tier changes
+# how much detail is kept, not how long the encode takes. Each step is 6 points on
+# the encoder's own scale: high is ~2x the bitrate budget of medium, low ~half.
+# The scales are NOT interchangeable across encoders - NVENC/AMF/QSV are tuned to
+# stay close to each other, while the CPU encoders use CRF 24 / 30 / 36.
 ENCODER_BACKENDS = [
     {
         "key": "nvidia",
         "label": "NVIDIA GPU (NVENC)",
         "codec": "av1_nvenc",
         "args": ["-preset", "p7", "-rc", "vbr", "-cq", "28", "-b:v", "0", "-tune", "hq"],
+        "quality_args": {
+            "high": ["-preset", "p7", "-rc", "vbr", "-cq", "22", "-b:v", "0", "-tune", "hq"],
+            "low": ["-preset", "p7", "-rc", "vbr", "-cq", "34", "-b:v", "0", "-tune", "hq"],
+        },
     },
     {
         "key": "amd",
         "label": "AMD GPU (AMF)",
         "codec": "av1_amf",
         "args": ["-quality", "quality", "-rc", "cqp", "-qp_i", "28", "-qp_p", "28"],
+        "quality_args": {
+            "high": ["-quality", "quality", "-rc", "cqp", "-qp_i", "22", "-qp_p", "22"],
+            "low": ["-quality", "quality", "-rc", "cqp", "-qp_i", "34", "-qp_p", "34"],
+        },
     },
     {
         "key": "intel",
         "label": "Intel iGPU (QSV)",
         "codec": "av1_qsv",
         "args": ["-preset", "7", "-global_quality", "28"],
+        "quality_args": {
+            "high": ["-preset", "7", "-global_quality", "22"],
+            "low": ["-preset", "7", "-global_quality", "34"],
+        },
     },
     {
         "key": "cpu",
         "label": "CPU (SVT-AV1)",
         "codec": "libsvtav1",
         "args": ["-preset", "6", "-crf", "30"],
+        "quality_args": {
+            "high": ["-preset", "6", "-crf", "24"],
+            "low": ["-preset", "6", "-crf", "36"],
+        },
     },
     {
         # Second CPU option. The ffmpeg build shipped inside this exe is gyan.dev's
@@ -457,10 +532,37 @@ ENCODER_BACKENDS = [
         "label": "CPU (libaom AV1)",
         "codec": "libaom-av1",
         "args": ["-cpu-used", "6", "-crf", "30"],
+        "quality_args": {
+            "high": ["-cpu-used", "6", "-crf", "24"],
+            "low": ["-cpu-used", "6", "-crf", "36"],
+        },
     },
 ]
 
 BACKENDS_BY_KEY = {backend["key"]: backend for backend in ENCODER_BACKENDS}
+
+# Quality tiers, shown in this order. "medium" is the original hard-coded setting,
+# so an existing install keeps its behaviour until the user picks something else.
+QUALITY_PRESETS = (
+    {"key": "high", "label_key": "quality_high"},
+    {"key": "medium", "label_key": "quality_medium"},
+    {"key": "low", "label_key": "quality_low"},
+)
+QUALITY_BY_KEY = {preset["key"]: preset for preset in QUALITY_PRESETS}
+DEFAULT_QUALITY = "medium"
+
+# Output resolution is configured separately from quality. "source" adds no filter
+# at all (bit-for-bit same ffmpeg arguments as before). The others are upper bounds:
+# the frame is fitted inside the box, aspect ratio is preserved, dimensions stay
+# even for yuv420p, and a source smaller than the box is left at its own size.
+RESOLUTION_PRESETS = (
+    {"key": "source", "label_key": "resolution_source", "size": None},
+    {"key": "2160p", "label_key": "resolution_2160p", "size": (3840, 2160)},
+    {"key": "1080p", "label_key": "resolution_1080p", "size": (1920, 1080)},
+    {"key": "720p", "label_key": "resolution_720p", "size": (1280, 720)},
+)
+RESOLUTION_BY_KEY = {preset["key"]: preset for preset in RESOLUTION_PRESETS}
+DEFAULT_RESOLUTION = "source"
 
 # Appended after the per-backend encoder arguments.
 COMMON_ARGS = ["-g", "240", "-movflags", "+faststart", "-c:a", "aac", "-b:a", "128k"]
@@ -553,10 +655,39 @@ def detect_backends():
     return {backend["key"]: probe_backend(backend) for backend in ENCODER_BACKENDS}
 
 
-def build_ffmpeg_args(backend_key):
-    """Full encoder argument list for the given backend."""
+def quality_args(backend, quality_key=DEFAULT_QUALITY):
+    """Encoder arguments for one quality tier; unknown keys fall back to medium."""
+    if quality_key != DEFAULT_QUALITY:
+        tier = (backend.get("quality_args") or {}).get(quality_key)
+        if tier:
+            return list(tier)
+    return list(backend["args"])
+
+
+def scale_filter(resolution_key=DEFAULT_RESOLUTION):
+    """The -vf scale filter for a resolution preset, or None to keep the source."""
+    preset = RESOLUTION_BY_KEY.get(resolution_key) or RESOLUTION_BY_KEY[DEFAULT_RESOLUTION]
+    size = preset["size"]
+    if not size:
+        return None
+    width, height = size
+    # min(iw, W) / min(ih, H) caps the box at both the target and the source, so the
+    # filter can only shrink. decrease then fits the frame inside that box without
+    # distorting it; force_divisible_by=2 keeps width and height even for yuv420p.
+    return ("scale=w='min(%d,iw)':h='min(%d,ih)':"
+            "force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos"
+            % (width, height))
+
+
+def build_ffmpeg_args(backend_key, quality_key=DEFAULT_QUALITY,
+                      resolution_key=DEFAULT_RESOLUTION):
+    """Full encoder argument list for the given backend, quality tier and resolution."""
     backend = BACKENDS_BY_KEY.get(backend_key) or BACKENDS_BY_KEY["nvidia"]
-    return ["-c:v", backend["codec"], *backend["args"], *COMMON_ARGS]
+    args = ["-c:v", backend["codec"], *quality_args(backend, quality_key)]
+    vf = scale_filter(resolution_key)
+    if vf:
+        args += ["-vf", vf]
+    return [*args, *COMMON_ARGS]
 
 VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".avi", ".wmv", ".flv", ".webm", ".m4v", ".mts", ".m2ts"}
 
@@ -1164,6 +1295,14 @@ def _saved_int(settings, key, fallback, low, high):
     return max(low, min(high, value))
 
 
+def _saved_choice(settings, key, choices, fallback):
+    """A saved preset key that still exists in `choices`, else the default."""
+    value = settings.get(key)
+    if isinstance(value, str) and value in choices:
+        return value
+    return fallback
+
+
 def _saved_path(settings, key):
     """A saved directory, kept only if it still exists."""
     value = settings.get(key)
@@ -1194,10 +1333,53 @@ def build_gui(initial_paths=None):
     screen is the second one - the window would open at 100% metrics on a 150%
     display and then sit there waiting for the user to drag it. Parking it on the
     cursor's monitor means the very first layout is already the right size.
+
+    The root stays completely transparent until the UI is built, probed and
+    painted once, so the default white Tk surface is never shown; see
+    _reveal_when_painted().
     """
     root = TkinterDnD.Tk()
-    _center_on_cursor_monitor(root)
-    return ConverterGUI(root, initial_paths=initial_paths)
+    transparent = True
+    try:
+        root.attributes("-alpha", 0.0)
+    except tk.TclError:
+        transparent = False
+        root.withdraw()
+    try:
+        _center_on_cursor_monitor(root)
+        app = ConverterGUI(root, initial_paths=initial_paths)
+        _reveal_when_painted(root, transparent)
+        return app
+    except Exception:
+        # Never leave an invisible ghost behind if construction fails.
+        try:
+            if transparent:
+                root.attributes("-alpha", 1.0)
+            root.destroy()
+        except tk.TclError:
+            pass
+        raise
+
+
+def _reveal_when_painted(root, transparent):
+    """Show the finished window only after Tk has painted it at least once.
+
+    -alpha 0 keeps the root mapped (so geometry and the DPI check behave exactly
+    as before) but invisible. While it is still invisible:
+      * update_idletasks lays out and paints the built widgets;
+      * update runs the queued _sync_dpi(), which may rebuild them for the real
+        monitor DPI, and paints again.
+    Only then is the window made opaque, so the first frame the user can see is
+    already the dark (or light) themed interface, not Tk's blank default canvas.
+    """
+    root.update_idletasks()
+    root.update()
+    root.update_idletasks()
+    if transparent:
+        root.attributes("-alpha", 1.0)
+    else:
+        root.deiconify()
+    root.update_idletasks()
 
 
 def _center_on_cursor_monitor(root):
@@ -1347,6 +1529,13 @@ class ConverterGUI:
         self.encoder_availability = {}
         self._last_valid_encoder = None
         self._active_backend_key = None
+        # Settings pickers: the chosen keys live on the object (not in a widget), so
+        # a DPI rebuild keeps them. Each running batch snapshots them in _start.
+        self.quality_key = _saved_choice(saved, "quality", QUALITY_BY_KEY, DEFAULT_QUALITY)
+        self.resolution_key = _saved_choice(saved, "resolution", RESOLUTION_BY_KEY,
+                                            DEFAULT_RESOLUTION)
+        self._active_quality_key = self.quality_key
+        self._active_resolution_key = self.resolution_key
 
         # Output folder: defaults to %USERPROFILE%\Videos (shown as the full path);
         # a saved choice wins. The user can type or browse for another folder.
@@ -1514,13 +1703,13 @@ class ConverterGUI:
         self.stop_btn.pack(side=tk.LEFT, padx=sc(GAP))
 
         self.concurrent_label = ttk.Label(action_frame, text=self._t("max_concurrent"))
-        self.concurrent_label.pack(side=tk.LEFT, padx=(sc(25), sc(GAP)))
+        self.concurrent_label.pack(side=tk.LEFT, padx=(sc(SETTING_GAP), sc(GAP)))
         self.concurrent_spin = ttk.Spinbox(action_frame, from_=1, to=16,
                                            textvariable=self.concurrent_var, width=5)
         self.concurrent_spin.pack(side=tk.LEFT)
 
         self.encoder_label = ttk.Label(action_frame, text=self._t("encoder"))
-        self.encoder_label.pack(side=tk.LEFT, padx=(sc(25), sc(GAP)))
+        self.encoder_label.pack(side=tk.LEFT, padx=(sc(SETTING_GAP), sc(GAP)))
         self.encoder_var = tk.StringVar()
         self.encoder_combo = ttk.Combobox(
             action_frame, textvariable=self.encoder_var, state="readonly", width=21,
@@ -1533,6 +1722,33 @@ class ConverterGUI:
         self.encoder_combo.bind("<Button-1>", lambda e: self.root.after_idle(self._grey_unavailable_items), add="+")
         self.encoder_combo.bind("<Key-Down>", lambda e: self.root.after_idle(self._grey_unavailable_items), add="+")
         self.encoder_tooltip = Tooltip(self.encoder_combo, lambda: self._t("tip_encoder"), lambda: self.theme)
+
+        # Resolution and quality sit to the right of the encoder picker. Both show
+        # localized labels in the variable; the stable preset key is kept separately.
+        self.resolution_label = ttk.Label(action_frame, text=self._t("resolution"))
+        self.resolution_label.pack(side=tk.LEFT, padx=(sc(SETTING_GAP), sc(GAP)))
+        self.resolution_var = tk.StringVar(value=self._choice_label(RESOLUTION_BY_KEY,
+                                                                    self.resolution_key))
+        self.resolution_combo = ttk.Combobox(
+            action_frame, textvariable=self.resolution_var, state="readonly", width=12,
+            values=[self._t(p["label_key"]) for p in RESOLUTION_PRESETS],
+        )
+        self.resolution_combo.pack(side=tk.LEFT)
+        self.resolution_combo.bind("<<ComboboxSelected>>", self._on_resolution_selected)
+        self.resolution_tooltip = Tooltip(self.resolution_combo,
+                                          lambda: self._t("tip_resolution"), lambda: self.theme)
+
+        self.quality_label = ttk.Label(action_frame, text=self._t("quality"))
+        self.quality_label.pack(side=tk.LEFT, padx=(sc(SETTING_GAP), sc(GAP)))
+        self.quality_var = tk.StringVar(value=self._choice_label(QUALITY_BY_KEY, self.quality_key))
+        self.quality_combo = ttk.Combobox(
+            action_frame, textvariable=self.quality_var, state="readonly", width=8,
+            values=[self._t(p["label_key"]) for p in QUALITY_PRESETS],
+        )
+        self.quality_combo.pack(side=tk.LEFT)
+        self.quality_combo.bind("<<ComboboxSelected>>", self._on_quality_selected)
+        self.quality_tooltip = Tooltip(self.quality_combo,
+                                       lambda: self._t("tip_quality"), lambda: self.theme)
 
     def _build_theme_toggle(self, parent):
         """Small icon button in the top-right corner that flips dark / light."""
@@ -1587,6 +1803,10 @@ class ConverterGUI:
             text = STRINGS["en"].get(key, key)
         return text.format(**kwargs) if kwargs else text
 
+    def _choice_label(self, presets_by_key, key):
+        """Localized label of a saved quality / resolution key."""
+        return self._t(presets_by_key[key]["label_key"])
+
     def _set_status(self, key, **kwargs):
         """Set the status bar from a translation key so it survives language switches."""
         self._status_key = key
@@ -1612,6 +1832,15 @@ class ConverterGUI:
         self.stop_btn.config(text=self._t("stop_conversion"))
         self.concurrent_label.config(text=self._t("max_concurrent"))
         self.encoder_label.config(text=self._t("encoder"))
+        self.resolution_label.config(text=self._t("resolution"))
+        self.quality_label.config(text=self._t("quality"))
+        # Combobox values are display labels too, so rebuild them in the new language
+        # and re-select the same preset key.
+        self.resolution_combo.config(
+            values=[self._t(p["label_key"]) for p in RESOLUTION_PRESETS])
+        self.resolution_var.set(self._choice_label(RESOLUTION_BY_KEY, self.resolution_key))
+        self.quality_combo.config(values=[self._t(p["label_key"]) for p in QUALITY_PRESETS])
+        self.quality_var.set(self._choice_label(QUALITY_BY_KEY, self.quality_key))
         self.tip_label.config(text=self._t("tip_drag"))
         self.log_frame.config(text=self._t("log_title"))
         self._refresh_list_rows()
@@ -1811,6 +2040,8 @@ class ConverterGUI:
             "output_dir": self.output_var.get().strip(),
             "concurrency": self._concurrent_value(),
             "encoder": self._active_backend_key or "",
+            "quality": self.quality_key,
+            "resolution": self.resolution_key,
             "language": self.language,
             "theme": self.theme_mode,
         }
@@ -2012,7 +2243,15 @@ class ConverterGUI:
         if not backend:
             return
         self._log(self._t("log_encoder_codec", codec=backend["codec"]))
-        self._log(self._t("log_quality_args", args=" ".join(backend["args"])))
+        self._log(self._t("log_quality_args", args=" ".join(quality_args(backend, self.quality_key))))
+        preset = RESOLUTION_BY_KEY.get(self.resolution_key) or RESOLUTION_BY_KEY[DEFAULT_RESOLUTION]
+        if preset["size"]:
+            width, height = preset["size"]
+            value = self._t("log_resolution_target", label=self._choice_label(RESOLUTION_BY_KEY, preset["key"]),
+                            w=width, h=height, filter=scale_filter(preset["key"]))
+        else:
+            value = self._t("log_resolution_source")
+        self._log(self._t("log_resolution", value=value))
         self._log(self._t("log_common_args", args=" ".join(COMMON_ARGS)))
 
     def _dropdown_listbox_path(self):
@@ -2105,6 +2344,35 @@ class ConverterGUI:
         if self._last_valid_encoder:
             self.encoder_var.set(self._last_valid_encoder)
             self.root.bell()
+
+    def _on_quality_selected(self, event=None):
+        """Remember the picked quality tier for the next batch and log its arguments."""
+        label = self.quality_var.get()
+        preset = next((p for p in QUALITY_PRESETS if self._t(p["label_key"]) == label), None)
+        if preset is None:
+            # Not one of ours (should not happen in a readonly box): restore it.
+            self.quality_var.set(self._choice_label(QUALITY_BY_KEY, self.quality_key))
+            return
+        if preset["key"] == self.quality_key:
+            return
+        self.quality_key = preset["key"]
+        self._log(self._t("log_quality_switched", label=label))
+        self._log_encoder_info()
+        self._save_settings()
+
+    def _on_resolution_selected(self, event=None):
+        """Remember the picked output resolution for the next batch and log it."""
+        label = self.resolution_var.get()
+        preset = next((p for p in RESOLUTION_PRESETS if self._t(p["label_key"]) == label), None)
+        if preset is None:
+            self.resolution_var.set(self._choice_label(RESOLUTION_BY_KEY, self.resolution_key))
+            return
+        if preset["key"] == self.resolution_key:
+            return
+        self.resolution_key = preset["key"]
+        self._log(self._t("log_resolution_switched", label=label))
+        self._log_encoder_info()
+        self._save_settings()
 
     def _selected_backend_key(self):
         label = self.encoder_var.get()
@@ -2375,7 +2643,11 @@ class ConverterGUI:
                 return
 
         # Snapshot for the worker thread - reading a Tk variable off the UI thread is not safe.
+        # Quality and resolution are latched here too, so changing a picker mid-batch
+        # only affects the next batch and never mixes settings inside one run.
         self._active_backend_key = backend_key
+        self._active_quality_key = self.quality_key
+        self._active_resolution_key = self.resolution_key
         self._active_output_dir = output_dir
         self._active_concurrency = self._concurrent_value()
 
@@ -2444,13 +2716,20 @@ class ConverterGUI:
         sources = list(self._plan.keys())
         total = len(sources)
         backend_key = self._active_backend_key
+        quality_key = self._active_quality_key
+        resolution_key = self._active_resolution_key
         backend = BACKENDS_BY_KEY.get(backend_key)
         label = backend["label"] if backend else "?"
-        label_ref = {"label": label}
+        quality_label = self._choice_label(QUALITY_BY_KEY,
+                                           quality_key if quality_key in QUALITY_BY_KEY else DEFAULT_QUALITY)
+        resolution_label = self._choice_label(
+            RESOLUTION_BY_KEY,
+            resolution_key if resolution_key in RESOLUTION_BY_KEY else DEFAULT_RESOLUTION)
 
         self._ui_call(lambda: self.progress.config(maximum=total, value=0))
         self._ui_call(lambda: self._log(self._t(
-            "log_start", total=total, n=self._active_concurrency, label=label_ref["label"])))
+            "log_start", total=total, n=self._active_concurrency, label=label,
+            quality=quality_label, resolution=resolution_label)))
         self._ui_call(self._announce_output_folder)
         self._ui_call(lambda: self._refresh_list_stats())
         if backend and backend["codec"] == "libsvtav1":
@@ -2471,7 +2750,8 @@ class ConverterGUI:
         def process_one(source):
             self._ui_call(lambda s=source: self._set_row(s, status="running", pct=0, eta=None))
             self._ui_call(lambda s=source: self._log(self._t("log_queued", path=s)))
-            result = self._convert_one(source, self._plan[source], backend_key, on_progress)
+            result = self._convert_one(source, self._plan[source], backend_key, on_progress,
+                                       quality_key, resolution_key)
             done, message = result[0], result[1]
             if stop_event.is_set():
                 status = "pending"
@@ -2536,10 +2816,13 @@ class ConverterGUI:
             if not self._closing:
                 messagebox.showinfo(self._t("mb_done_title"), self._t("mb_done_msg"))
 
-    def _convert_one(self, source, final_path, backend_key, on_progress):
+    def _convert_one(self, source, final_path, backend_key, on_progress,
+                     quality_key=DEFAULT_QUALITY, resolution_key=DEFAULT_RESOLUTION):
         """Encode one file. Returns (ok, log message); never raises."""
         work_path = unique_work_path(final_path)
-        cmd = ffmpeg_command(FFMPEG_CMD, source, build_ffmpeg_args(backend_key), work_path)
+        cmd = ffmpeg_command(FFMPEG_CMD, source,
+                             build_ffmpeg_args(backend_key, quality_key, resolution_key),
+                             work_path)
         tracker = ProgressTracker()
         tracker.total = probe_duration(FFMPEG_CMD, source)
         errors = []

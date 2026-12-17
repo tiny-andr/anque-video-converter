@@ -1,6 +1,6 @@
 """Diagnose the drawn-vs-measured glyph width of each toolbar caption.
 
-Run when _make_docs_shots.py reports a width mismatch: it prints the ink extent
+Run when tools/dev/make_docs_shots.py reports a width mismatch: it prints the ink extent
 obtained at several deviation thresholds, so it is obvious whether a mismatch is
 a real layout problem or just an anti-aliased edge falling under the threshold.
 """
@@ -13,7 +13,7 @@ import time
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from PIL import Image
 
-import _make_docs_shots as M
+import make_docs_shots as M
 
 
 def ink_width(img, rect, threshold, inset=4):

@@ -8,7 +8,10 @@ import time
 from ctypes import wintypes
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SRC = os.path.join(HERE, "av1_batch_converter.pyw")
+ROOT = os.path.dirname(os.path.dirname(HERE))
+TMP = os.path.join(ROOT, "tmp")
+SRC = os.path.join(ROOT, "av1_batch_converter.pyw")
+os.makedirs(TMP, exist_ok=True)
 MODE = sys.argv[1] if len(sys.argv) > 1 else "dark"
 
 loader = importlib.machinery.SourceFileLoader("av1conv", SRC)
@@ -61,7 +64,7 @@ def capture(tag, extra_note=""):
     from PIL import ImageGrab
 
     img = ImageGrab.grab(bbox=(x - 10, y - 10, x + w + 20, y + h + 30), all_screens=True)
-    out = os.path.join(HERE, f"_shot_{tag}.png")
+    out = os.path.join(TMP, f"_shot_{tag}.png")
     img.save(out)
     print(f"\n=== {tag} {extra_note} -> {out} {img.size}")
 
@@ -117,7 +120,7 @@ if tip is not None:
     tr, tg = tip.winfo_rootx(), tip.winfo_rooty()
     tw, th = tip.winfo_width(), tip.winfo_height()
     shot = ImageGrab.grab(bbox=(tr, tg, tr + tw, tg + th), all_screens=True)
-    shot.save(os.path.join(HERE, "_shot_tooltip.png"))
+    shot.save(os.path.join(TMP, "_shot_tooltip.png"))
     pxs = shot.convert("RGB").load()
     print("  tooltip size %dx%d  inner=#%02x%02x%02x  center=#%02x%02x%02x"
           % (tw, th, *pxs[3, 3], *pxs[tw // 2, th // 2]))

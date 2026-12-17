@@ -10,7 +10,10 @@ from ctypes import wintypes
 from PIL import ImageGrab
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SRC = os.path.join(HERE, "av1_batch_converter.pyw")
+ROOT = os.path.dirname(os.path.dirname(HERE))
+TMP = os.path.join(ROOT, "tmp")
+SRC = os.path.join(ROOT, "av1_batch_converter.pyw")
+os.makedirs(TMP, exist_ok=True)
 SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN = 76, 77
 
 loader = importlib.machinery.SourceFileLoader("av1conv", SRC)
@@ -85,7 +88,7 @@ for i in range(count):
     print(f"    [{i}] fg={lb('itemcget', i, '-foreground')!r}")
 app._probe_encoders() if False else None
 
-crop, (lw, lh) = screenshot(os.path.join(HERE, "_shot_dropdown.png"))
+crop, (lw, lh) = screenshot(os.path.join(TMP, "_shot_dropdown.png"))
 px = crop.convert("RGB").load()
 
 rows_per_item = (lh - 8) / max(1, count)

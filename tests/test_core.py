@@ -324,5 +324,156 @@ class FfmpegCommandTest(unittest.TestCase):
         self.assertNotEqual(cmd[-1], r"C:\a\ep.mp4")
 
 
+class QualityPresetTest(unittest.TestCase):
+    # The single pre-1.0.2 setting. Medium must stay byte-for-byte identical.
+    ORIGINAL = {
+        "nvidia": ["-preset", "p7", "-rc", "vbr", "-cq", "28", "-b:v", "0", "-tune", "hq"],
+        "amd": ["-quality", "quality", "-rc", "cqp", "-qp_i", "28", "-qp_p", "28"],
+        "intel": ["-preset", "7", "-global_quality", "28"],
+        "cpu": ["-preset", "6", "-crf", "30"],
+        "cpu_aom": ["-cpu-used", "6", "-crf", "30"],
+    }
+    TIERS = {
+        "nvidia": {
+            "high": ["-preset", "p7", "-rc", "vbr", "-cq", "22", "-b:v", "0", "-tune", "hq"],
+            "low": ["-preset", "p7", "-rc", "vbr", "-cq", "34", "-b:v", "0", "-tune", "hq"],
+        },
+        "amd": {
+            "high": ["-quality", "quality", "-rc", "cqp", "-qp_i", "22", "-qp_p", "22"],
+            "low": ["-quality", "quality", "-rc", "cqp", "-qp_i", "34", "-qp_p", "34"],
+        },
+        "intel": {
+            "high": ["-preset", "7", "-global_quality", "22"],
+            "low": ["-preset", "7", "-global_quality", "34"],
+        },
+        "cpu": {
+            "high": ["-preset", "6", "-crf", "24"],
+            "low": ["-preset", "6", "-crf", "36"],
+        },
+        "cpu_aom": {
+            "high": ["-cpu-used", "6", "-crf", "24"],
+            "low": ["-cpu-used", "6", "-crf", "36"],
+        },
+    }
+
+    def test_medium_is_the_old_setting_unchanged(self):
+        for key, args in self.ORIGINAL.items():
+            backend = mod.BACKENDS_BY_KEY[key]
+            self.assertEqual(backend["args"], args)
+            full = mod.build_ffmpeg_args(key)
+            self.assertEqual(full, ["-c:v", backend["codec"], *args, *mod.COMMON_ARGS])
+            self.assertNotIn("-vf", full)
+
+    def test_high_and_low_arguments_per_backend(self):
+        for key, tiers in self.TIERS.items():
+            backend = mod.BACKENDS_BY_KEY[key]
+            for quality, args in tiers.items():
+                with self.subTest(backend=key, quality=quality):
+                    self.assertEqual(mod.quality_args(backend, quality), args)
+                    self.assertEqual(mod.build_ffmpeg_args(key, quality),
+                                     ["-c:v", backend["codec"], *args, *mod.COMMON_ARGS])
+
+    def test_speed_preset_and_rate_control_stay_the_same_across_tiers(self):
+        # Only the quality knob moves; the rate-control mode and speed preset do not.
+        knobs = ("-cq", "-qp_i", "-qp_p", "-global_quality", "-crf")
+        for key, backend in mod.BACKENDS_BY_KEY.items():
+            medium = mod.quality_args(backend, "medium")
+            for quality in ("high", "low"):
+                args = mod.quality_args(backend, quality)
+                self.assertEqual(len(args), len(medium))
+                diffs = [(a, b) for a, b in zip(medium, args) if a != b]
+                self.assertTrue(diffs, "%s/%s changed nothing" % (key, quality))
+                for before, after in diffs:
+                    self.assertIn(medium[medium.index(before) - 1], knobs)
+                    self.assertNotEqual(before, after)
+                    # Lower value = higher quality; the position is diff index in args.
+                for i, arg in enumerate(args):
+                    if i > 0 and args[i - 1] in knobs:
+                        m = int(medium[i])
+                        v = int(arg)
+                        self.assertEqual(v < m, quality == "high", (key, quality, args[i - 1], v, m))
+                        self.assertEqual(abs(v - m), 6, (key, quality, args[i - 1], v, m))
+
+    def test_default_tier_is_medium_and_order_is_high_medium_low(self):
+        self.assertEqual(mod.DEFAULT_QUALITY, "medium")
+        self.assertEqual([p["key"] for p in mod.QUALITY_PRESETS], ["high", "medium", "low"])
+
+    def test_unknown_quality_falls_back_to_medium(self):
+        for key in mod.BACKENDS_BY_KEY:
+            self.assertEqual(mod.build_ffmpeg_args(key, "ultra"), mod.build_ffmpeg_args(key, "medium"))
+            self.assertEqual(mod.build_ffmpeg_args(key, None), mod.build_ffmpeg_args(key, "medium"))
+
+
+class ResolutionPresetTest(unittest.TestCase):
+    def test_default_and_order(self):
+        self.assertEqual(mod.DEFAULT_RESOLUTION, "source")
+        self.assertEqual([(p["key"], p["size"]) for p in mod.RESOLUTION_PRESETS],
+                         [("source", None), ("2160p", (3840, 2160)),
+                          ("1080p", (1920, 1080)), ("720p", (1280, 720))])
+
+    def test_source_keeps_the_exact_old_arguments(self):
+        self.assertIsNone(mod.scale_filter("source"))
+        self.assertEqual(mod.build_ffmpeg_args("cpu_aom", "high", "source"),
+                         ["-c:v", "libaom-av1", "-cpu-used", "6", "-crf", "24", *mod.COMMON_ARGS])
+
+    def test_filter_caps_at_target_never_upscales_and_keeps_aspect(self):
+        # min(target, source) caps the box; fit inside preserving AR; even dimensions.
+        for key, (w, h) in (("2160p", (3840, 2160)), ("1080p", (1920, 1080)),
+                            ("720p", (1280, 720))):
+            expected = ("scale=w='min(%d,iw)':h='min(%d,ih)':"
+                        "force_original_aspect_ratio=decrease:force_divisible_by=2:"
+                        "flags=lanczos" % (w, h))
+            self.assertEqual(mod.scale_filter(key), expected)
+
+    def test_quality_and_resolution_combine(self):
+        full = mod.build_ffmpeg_args("nvidia", "low", "1080p")
+        self.assertEqual(full, [
+            "-c:v", "av1_nvenc", "-preset", "p7", "-rc", "vbr", "-cq", "34",
+            "-b:v", "0", "-tune", "hq", "-vf", mod.scale_filter("1080p"),
+            *mod.COMMON_ARGS,
+        ])
+        self.assertEqual(full.count("-vf"), 1)
+        self.assertEqual(full[-len(mod.COMMON_ARGS):], mod.COMMON_ARGS)
+
+    def test_unknown_resolution_falls_back_to_source(self):
+        for key in ("8k", "", None, "SOURCE"):
+            self.assertIsNone(mod.scale_filter(key))
+            self.assertEqual(mod.build_ffmpeg_args("amd", "high", key),
+                             mod.build_ffmpeg_args("amd", "high", "source"))
+
+
+class PresetSettingsTest(unittest.TestCase):
+    def test_missing_old_settings_get_defaults(self):
+        old = {"output_dir": r"C:\Videos", "concurrency": 1, "encoder": "cpu"}
+        self.assertEqual(mod._saved_choice(old, "quality", mod.QUALITY_BY_KEY, mod.DEFAULT_QUALITY),
+                         "medium")
+        self.assertEqual(mod._saved_choice(old, "resolution", mod.RESOLUTION_BY_KEY,
+                                           mod.DEFAULT_RESOLUTION), "source")
+
+    def test_saved_choices_survive(self):
+        saved = {"quality": "low", "resolution": "720p"}
+        self.assertEqual(mod._saved_choice(saved, "quality", mod.QUALITY_BY_KEY, mod.DEFAULT_QUALITY),
+                         "low")
+        self.assertEqual(mod._saved_choice(saved, "resolution", mod.RESOLUTION_BY_KEY,
+                                           mod.DEFAULT_RESOLUTION), "720p")
+
+    def test_junk_values_fall_back(self):
+        for junk in ("ultra", "", None, 3, ["low"], {"key": "low"}):
+            saved = {"quality": junk, "resolution": junk}
+            self.assertEqual(mod._saved_choice(saved, "quality", mod.QUALITY_BY_KEY,
+                                               mod.DEFAULT_QUALITY), "medium")
+            self.assertEqual(mod._saved_choice(saved, "resolution", mod.RESOLUTION_BY_KEY,
+                                               mod.DEFAULT_RESOLUTION), "source")
+
+    def test_every_dropdown_label_exists_in_every_language(self):
+        for table in mod.STRINGS.values():
+            for preset in (*mod.QUALITY_PRESETS, *mod.RESOLUTION_PRESETS):
+                self.assertIn(preset["label_key"], table)
+            for key in ("resolution", "quality", "tip_resolution", "tip_quality",
+                        "log_quality_switched", "log_resolution_switched", "log_resolution",
+                        "log_resolution_source", "log_resolution_target"):
+                self.assertIn(key, table)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

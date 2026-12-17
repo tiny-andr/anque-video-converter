@@ -19,7 +19,9 @@ import tempfile
 import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-sys.path.insert(0, os.path.join(HERE, "tests"))
+ROOT = os.path.dirname(os.path.dirname(HERE))
+TMP = os.path.join(ROOT, "tmp")
+sys.path.insert(0, os.path.join(ROOT, "tests"))
 import test_core  # noqa: E402  (loads the module under test)
 
 mod = test_core.mod
@@ -67,8 +69,8 @@ def check(label, condition, detail=""):
         failures.append(label)
 
 
-os.makedirs(os.path.join(HERE, "tmp"), exist_ok=True)
-work = tempfile.mkdtemp(prefix="av1_gui_", dir=os.path.join(HERE, "tmp"))
+os.makedirs(TMP, exist_ok=True)
+work = tempfile.mkdtemp(prefix="av1_gui_", dir=TMP)
 out_dir = os.path.join(work, "输出 目录")
 os.makedirs(out_dir)
 src_dir = os.path.join(work, "sources")

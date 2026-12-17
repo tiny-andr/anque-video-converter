@@ -11,6 +11,7 @@ A small Windows tool for batch-converting videos to AV1.
 - **Batch queue** — add a folder, add files, drag and drop, or load a `list.txt`
 - **Automatic accelerator detection** — NVIDIA / AMD / Intel / CPU, probed at startup
 - **Parallel conversion** — 1 to 16 files at a time
+- **Quality tiers and output resolution** — quality High / Medium / Low; output Source / 4K / 1080P / 720P (scales down only, never up)
 
 ## Requirements
 
