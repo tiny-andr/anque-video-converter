@@ -15,7 +15,7 @@ if errorlevel 1 (
 )
 
 echo.
-echo [2/3] Building AV1 Batch Converter 1.0.3 with Rust + egui ...
+echo [2/3] Building AV1 Batch Converter 1.0.4 with Rust + egui ...
 where cargo >nul 2>nul
 if errorlevel 1 (
     echo [ERROR] cargo was not found. Install Rust from https://rustup.rs first.

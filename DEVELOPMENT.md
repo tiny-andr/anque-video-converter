@@ -1,6 +1,6 @@
 # 开发说明
 
-AV1 Batch Converter 1.0.3 是纯 Rust 桌面应用：界面用 eframe/egui 0.38（glow 渲染），转码内核是独立库模块，自带 ffmpeg 负责编码。版本号在 `Cargo.toml` 中定义（当前 **1.0.3**，用户指定的新打包版本号），代码通过 `env!("CARGO_PKG_VERSION")` 读取，`build.rs` 写入 Windows 版本资源时也读取同一个 `CARGO_PKG_VERSION`，不存在第二份硬编码版本。旧 Python / tkinter 实现、PyInstaller 配置和 Python 测试已从工作树移除，只留在 git 历史里。产品事实见 [PRODUCT.md](PRODUCT.md)，视觉系统见 [DESIGN.md](DESIGN.md)。
+AV1 Batch Converter 1.0.4 是纯 Rust 桌面应用：界面用 eframe/egui 0.38（glow 渲染），转码内核是独立库模块，自带 ffmpeg 负责编码。版本号在 `Cargo.toml` 中定义（当前 **1.0.4**，用户指定的新打包版本号），代码通过 `env!("CARGO_PKG_VERSION")` 读取，`build.rs` 写入 Windows 版本资源时也读取同一个 `CARGO_PKG_VERSION`，不存在第二份硬编码版本。旧 Python / tkinter 实现、PyInstaller 配置和 Python 测试已从工作树移除，只留在 git 历史里。产品事实见 [PRODUCT.md](PRODUCT.md)，视觉系统见 [DESIGN.md](DESIGN.md)。
 
 ## 构建与测试
 
@@ -18,7 +18,7 @@ cargo test --offline
 
 - `vendor\fetch_ffmpeg.py` 下载固定版本的 gyan.dev essentials 构建并校验 SHA-256；`vendor/ffmpeg/` 被 git 忽略。二进制缺省时不能带 `--features bundled` 构建，`build.rs` 会直接报错，避免悄悄产出没有 ffmpeg 的“完整版”。
 - `build.rs` 通过 winresource 写入图标与版本资源，`FileVersion` / `ProductVersion` 取自 `CARGO_PKG_VERSION`；`assets/app.ico` 是 `python tools\make_icon.py` 生成的 16–256 px 多尺寸图标，几何与 `src/main.rs::make_icon()` 相同。运行时窗口图标由 Rust 现场绘制。
-- 发行配置启用 `opt-level=3`、thin LTO、strip；当前工作区 `dist` 中的 release exe 为 **118,262,272 字节**（约 112.8 MiB；其中内嵌 ffmpeg 约 105.5 MiB）。准确大小与 SHA-256 以 `dist\av1_batch_converter.exe` 和根目录 `update.json` 为准（见下文发布流程）。
+- 发行配置启用 `opt-level=3`、thin LTO、strip；当前工作区 `dist` 中的 1.0.4 release exe 为 **118,343,168 字节**（约 112.9 MiB；其中内嵌 ffmpeg 约 105.5 MiB），SHA-256 为 `efc9a4ffdcd117b459189e9c29198b29b5966c1e209b811ab998541e6a13d564`，与 `target\release\av1_batch_converter.exe` 和根目录 `update.json` 一致（见下文发布流程）。
 - 更新器新增的依赖：`ureq 2.12.1`（`default-features = false, features = ["tls"]`，rustls + webpki roots，不走系统 schannel）、`semver 1.0`、`sha2 0.10`、`url 2.5`。`Cargo.lock` 锁定全部传递依赖。
 - 离线构建需要 Cargo 缓存中已有依赖；首次构建去掉 `--offline`。
 
@@ -30,7 +30,7 @@ cargo test --offline
 | `src/lib.rs` | 库入口，导出可测试的核心模块 |
 | `src/presets.rs` | 五种后端、三档质量、四档分辨率的不可变定义与 `build_ffmpeg_args` / `scale_filter` / `knob_summary` |
 | `src/ffmpeg.rs` | ffmpeg 定位与解包、版本、真实试跑探测、时长探测、隐藏控制台创建进程 |
-| `src/worker.rs` | 并发批次调度、逐文件运行、进度/ETA 事件、停止时终止进程、`.av1part` 清理、原子且不覆盖的发布 |
+| `src/worker.rs` | 并发批次调度、受控 FFmpeg 子进程注册、整批进程冻结/解冻/终止、音轨一次 + 分段视频 + 无损装配、进度/ETA 事件、`.av1part` 清理与不覆盖发布 |
 | `src/progress.rs` | ffmpeg `-progress` 解析、`ProgressTracker`、时长/剩余时间/体积格式化 |
 | `src/naming.rs` | 输出扩展名、`FileNameMode`（原文件名 / `-` + 4 位随机小写字母）、同目录冲突判定、随机抽字、不覆盖计划与发布后补名、`.av1part` 工作名 |
 | `src/settings.rs` | JSON 设置读写、校验与回退、`%APPDATA%` 路径与 `AV1BC_CONFIG` 覆盖 |
@@ -44,19 +44,32 @@ cargo test --offline
 | `src/update.rs` | 静态清单解析/校验、SemVer 判断、HTTPS 获取与安全重定向、流式下载与 SHA-256、原子替换/回滚、重新启动、结果报告、旧备份清理；含 17 个本地回环 HTTP 单元测试 |
 | `src/app_update.rs` | 更新 UI 状态机、标题栏版本章与升级徽标、后台轮询、成功结果 + Release notes 弹窗、失败原因 + 重试弹窗 |
 | `update.json` | 仓库根目录的静态版本清单（schema v1），由 raw 静态 CDN 提供；不经过 GitHub API |
-| `tests/core.rs` | 从旧测试移植并扩充的 54 个集成测试；另有模块内单元测试（库内共 27 个，含列表紧凑密度、双槽高度分配与状态文案检查） |
+| `tests/core.rs` | 从旧测试移植并扩充的 65 个集成测试；另有 33 个模块内单元测试（共 98 个默认测试，含列表布局、文件名两档、受控发布与更新器） |
 
 ## 一次批处理的生命周期
 
 1. `ConverterApp::new` 读取设置、字体与主题，解析 ffmpeg，启动后台探测线程。每个后端都用 `testsrc2` 的两帧真实试跑，结果通过 channel 回到 UI；不可用项变灰，第一个可用项自动选中。
 2. 任务模型是 `queue: Vec<FileItem>`（待转换队列：只含 `RowStatus::Pending` 待转换或 `Running`）与 `completed: Vec<FileItem>`（已完成历史：只含 `Done { final_path }` 或 `Failed { detail }`，最新在前）。每个任务有稳定 `ItemId` 与锁存到自身的 `planned: Option<String>`。添加文件只写入 `queue` 并分配 id；重复项只与待转换队列去重（已完成文件再次手动添加视为有意重新转换，命名规则自动生成 `(2)` 而不覆盖）。`refresh_preview` 空闲时用 `naming::plan_outputs` 刷新待转换行的计划输出路径（仅用于失败后显示该次尝试的计划目的地；待转换与运行中行的第二行直接显示源文件完整路径，不显示计划输出名）；批量运行中跳过，避免改保存目录影响已锁存路径。支持的扩展名：mp4、mov、mkv、avi、wmv、flv、webm、m4v、mts、m2ts。
 3. `begin_batch` 只对待转换队列执行：校验编码器与输出目录，剔除已消失的源文件，锁定后端/质量/分辨率/并发，生成 `finals` 并写回每个待转换项的 `planned`，同时记录 `BatchRun::item_ids`（工作线程槽位 idx → 任务 id）。`completed` 里的任何条目——无论成功还是失败——都不在提交列表里。任何锁存值的修改只影响下一批。
-4. 协调器启动 `min(并发, 文件数)` 个工作线程，通过原子计数器领取任务。每个任务先探测源时长，再执行 `ffmpeg -hide_banner -loglevel error -nostats -progress pipe:1 -i ... -f mp4 -y <final>.av1part`。
-5. stdout 的进度行驱动 `ProgressTracker`；仅当百分比变化时发送进度事件与指数平滑 ETA。stderr 单独线程收集，失败时保留最后 40 行。
-6. 退出码为 0 才发布：先尝试同目录 `hard_link(work, final)`（原子且目标存在即失败），成功后删除工作文件；不支持硬链接的文件系统回退到不带替换标志的 `MoveFileExW`。已有最终文件永远不会被覆盖；失败或取消则删除工作文件。
-7. UI 在 `poll_worker` 里用 `batch.item_ids[idx]` 查回稳定 id，再按 id 找当前行，绝不假设队列下标等于工作槽位。`FileStarted` 把该行置为 `Running` 并打印已排队；`FileProgress` 按 id 更新该行百分比/ETA，`fractions/displayed` 仍按工作槽位保存。`FileFinished` 的 `Done` 立即把行从 `queue` 移除、写入 `Completed` 并插入 `completed[0]`；`Failed` 同样立刻移到 `completed[0]` 并保留错误详情；`Canceled` 留在 `queue` 恢复 `Pending`。因完成顺序可乱，`completed` 是最新完成在前。每帧平滑行内进度条、整体进度尺、日志与结果摘要；底栏运行中判断失败项时按 `batch.item_ids` → `find_item(id)` 跨两个列表查询。`AllFinished` 后保存设置；若还有失败且日志隐藏则自动打开。
+4. 协调器启动 `min(并发, 文件数)` 个工作线程；只有运行态才在进程表锁内领取下一个任务，暂停时工作线程在同一条件变量上等待。每个任务在输出目录私有 `.av1-batch-converter/work/<uid>/task_NNNN/` 内工作：先由受跟踪的输入扫描读取时长和音频流数量；有音轨才运行一次 AAC 整轨编码，仅视频源跳过并只映射 AV1 视频。
+5. 视频由受跟踪的编码子进程写入 `run_000/seg_*.mp4`（标准 FFmpeg segment 复用器，目标 8 秒，实际切在关键帧）；stdout `-progress pipe:1` 驱动 `ProgressTracker`、平滑 ETA；stderr 单独收集，失败保留详情。分段只用于最终装配与自然完成后的完整性边界，普通暂停不催它封口。
+6. FFmpeg 自然退出码为 0 后，只读取连续、非空且已列出的分段；受跟踪的最终装配用 concat 流复制视频，有音轨才复制音频，写 `<final>.av1part`（`+faststart`）。正常发布先 `hard_link(work, final)`，成功后删暂存；不支持硬链接才回退不带替换标志的 `MoveFileExW`。已有成片永不覆盖；失败、停止或取消清理临时文件。
+7. UI 在 `poll_worker` 里用 `batch.item_ids[idx]` 查回稳定 id，并按 id 找当前行，不假设队列下标等于工作槽位。`FileStarted` 标记 Running；`FileProgress` 更新槽位 `fractions` 与平滑 `displayed`；暂停时 UI 丢弃冻结管道里残留的进度事件、不更新位置。`FileFinished::Done` 立即把行移入 Completed；`Failed` 同样进入历史并保留详情；`Canceled` 回到 Pending。每帧平滑行内条、整体进度尺与日志；`AllFinished { stopped }` 后显示完成/停止摘要。
 
-停止通过 `BatchControl::stop()` 设置原子标志并 `TerminateProcess` 当前记录的 ffmpeg PID；工作线程加入 `Canceled` 事件，UI 把该行恢复为待转换（`RowStatus::Pending`，界面显示中性空环 + 待转换），不进入已完成。关闭窗口在运行中会先询问，确认后停止、等待协调器结束再退出。`requeue_completed(idx)` 只接受 `Failed` 条目：忙时拒绝，若同一路径已在待转换队列则拒绝，否则把该条目改回 `Pending`、清空旧 `planned` 后追加到 `queue` 末尾并触发重新计算输出名。`clear_queue` / `clear_completed` / `remove_completed` 各自只动本列表。
+
+
+`BatchControl` 持有协调器线程和共享状态。`pause()` 在同一把锁内把模式从 RUNNING 切到 PAUSED、记冻结起点，对当前登记的全部 FFmpeg PID 调 `NtSuspendProcess`；任一个失败则回滚已冻结者并保持运行态。`resume()` 对同一批 PID 调 `NtResumeProcess`，累加冻结时长、恢复模式并唤醒工作线程；不重启进程。`spawn_tracked` 在同一把锁内检查状态并注册新子进程，PAUSED 时等待，因此暂停返回后没有新编码子进程能溜出去。跟踪对象包括探测、音轨、视频、最终封装。
+
+`stop()` 置 STOP、唤醒等待者并 `TerminateProcess` 全部子进程（包括被冻结进程）。停止按钮在运行中或已暂停时都走同一路径，不弹确认；UI 记下暂停时丢弃进度的日志，工作线程加入 `Canceled`，UI 把行恢复 `Pending`，协调器清理整个私有工作区；已发布成片不动。`BatchControl` 的 `Drop` 在工作未完成时会停止并 join，正常关闭窗口（Running 或 Paused）必须先确认停止并退出，不能把冻结子进程留成孤儿。暂停状态只在内存，不写会话清单，崩溃/断电不恢复未完成进度。
+
+### 暂停机制实测（2026-12-21，自带 FFmpeg 9.1 / libaom / Windows）
+- `cargo test --test pause_resume -- --ignored --nocapture --test-threads=1`：3 项全过，合计约 30.5 秒。
+- 24 s 320×180 30 fps 有声片：编码约 2.17 s 时 `pause()` 约 **0.1 ms** 返回；随后 1.1 s 内同一 PID 的 CPU 时间增量 **0.000000 s**、工作区字节数不变、通道无进度/结束事件；`resume()` 约 **0.1 ms**，同一 PID 继续且进度不回退；最终 24.00 s、720 帧 AV1+AAC 全解码无错误。
+- 7 s 320×180 30 fps 无音轨短片：约 0.57 s 时冻结约 0.1 ms 返回，无中间封口分段仍保留在途进度；解冻后同一 PID 完成 7.00 s、210 帧、仅 AV1 视频、无 AAC，全解码无错误。
+- 暂停中丢弃控制句柄：约 13 ms 内终止并回收冻结的 FFmpeg，收到 `Canceled`、`AllFinished { stopped: true }`，无暂存或最终文件，私有工作区删除。
+- 限制：本机硬件后端探测未通过（NVENC 无可用 CUDA 设备、AMF 运行库缺失、QSV 参数不支持），上述只证明软件 libaom 路径；其他后端与 GPU 驱动在冻结后的行为未实测。冻结会保留 FFmpeg 内存/句柄/GPU 上下文，且使用非公开 Win32 稳定契约的 ntdll 调用。调研依据与风险见 `docs/pause-mechanism-research.md`。
+- 1.0.4 发行前在最新直接停止改动上复跑：`cargo test --offline` 98 项通过；三项真实编码测试合计 25.38 秒通过，其中暂停中丢弃控制句柄（与停止按钮同一终止路径）后约 24.3 ms 完成子进程回收与清理。冻结/解冻实测仍为约 0.1 ms，冻结 1.1 秒内 CPU 增量 0.000000 秒，恢复后同一进程完成完整成片。未改变编码内核，本轮未再做界面点击截图验收。
+
 
 ## 必须保持的 ffmpeg 事实
 
@@ -88,15 +101,15 @@ cargo test --offline
 ```json
 {
   "schema": 1,
-  "version": "1.0.3",
+  "version": "1.0.4",
   "channel": "stable",
-  "published_at": "2026-12-20T18:40:00Z",
+  "published_at": "2026-12-20T18:04:47Z",
   "notes": { "zh": "…", "ja": "…", "en": "…" },
   "downloads": {
     "windows-x86_64": {
-      "url": "https://github.com/tiny-andr/av1-batch-converter/releases/download/v1.0.3/av1_batch_converter.exe",
-      "sha256": "99ee880382f757cea853f859c492dab95a61cc596065630f2be1e4ba162bc91a",
-      "size": 118241280
+      "url": "https://github.com/tiny-andr/av1-batch-converter/releases/download/v1.0.4/av1_batch_converter.exe",
+      "sha256": "efc9a4ffdcd117b459189e9c29198b29b5966c1e209b811ab998541e6a13d564",
+      "size": 118343168
     }
   }
 }
@@ -112,7 +125,7 @@ cargo test --offline
 
 ### 标题栏、状态机与交互
 
-- 版本号始终来自编译时 `CURRENT_VERSION = env!("CARGO_PKG_VERSION")`：标题栏 wordmark 后是 22 px 高的 mono 版本章（`v1.0.3`，`raised` 底、`line` 描边、`muted` 字）；右侧输出设置标题同步显示。原生窗口标题仍是产品名，不带版本。
+- 版本号始终来自编译时 `CURRENT_VERSION = env!("CARGO_PKG_VERSION")`：标题栏 wordmark 后是 22 px 高的 mono 版本章（当前如 `v1.0.4`，`raised` 底、`line` 描边、`muted` 字）；右侧输出设置标题同步显示。原生窗口标题仍是产品名，不带版本。
 - `UpdatePhase`：`Checking → Idle | Available`；用户点击后 `Available → Downloading{received,total} → Installing → Restarting`；任一步失败回到 `Available` 并保留 `UpdateFailure { stage, version, detail }`。
 - 只有 `Available` 时出现可点击的琥珀色 tonal 升级胶囊（高 26 px、半圆角、`accent_tint` 底、`accent_border` 描边、`accent_text` 字、14 px 向上出托盘图标）。三种语言分别写「新版本 v… · 点击升级」「Update v… available」「新バージョン v… に更新可能」；文案包含可操作含义，不只是一个箭头。悬停/按下变亮并描琥珀边，支持 Enter/Space 和键盘焦点环，悬停说明“点击后下载、校验并安装…完成后自动重启”。
 - 下载中同一胶囊变为只读的「正在下载更新 37%」/「Downloading update 37%」/「更新をダウンロード中 37%」，底边有随进度增长的 1.8 px 琥珀发丝线；百分比始终是文字，不只依赖颜色。随后显示「正在安装更新…」「正在重启新版本…」。这些进展状态 `Sense::hover`，不响应点击，避免并发重复下载。
@@ -140,12 +153,12 @@ cargo test --offline
 
 1. **改一处版本号。** 编辑 `Cargo.toml` 的 `version`；`cargo check`/构建会同步 `Cargo.lock`、Windows 资源、标题栏、升级比较基准。`build.bat` 的提示文案也写着当前版本，随发版修改即可。
 2. **测试与打包。** `cargo test --offline` 全绿后运行 `build.bat`（或等价 `cargo build --release --offline --locked --features bundled`），得到 `dist\av1_batch_converter.exe`。
-3. **先上传不可变资产。** 把最终 exe 发布到清单 `downloads.windows-x86_64.url` 指定的静态地址。当前清单使用 GitHub Releases 的普通下载 URL（`github.com/.../releases/download/v1.0.3/av1_batch_converter.exe`），它是 CDN 静态文件而非 API；也可替换成任意 HTTPS 静态主机、对象存储或自建 nginx。上传动作由维护者手工或发布流水线完成，运行中的应用只做 GET。
+3. **先上传不可变资产。** 把最终 exe 发布到清单 `downloads.windows-x86_64.url` 指定的静态地址。当前清单使用 GitHub Releases 的普通下载 URL（`github.com/.../releases/download/v1.0.4/av1_batch_converter.exe`），它是 CDN 静态文件而非 API；也可替换成任意 HTTPS 静态主机、对象存储或自建 nginx。上传动作由维护者手工或发布流水线完成，运行中的应用只做 GET。
 4. **再更新清单。** 用**最终要分发的那一个 exe** 计算 `sha256` 与 `size`，填写新的 SemVer、`published_at` 和三语面向用户的 notes。PowerShell 7：`(Get-FileHash dist\av1_batch_converter.exe -Algorithm SHA256).Hash.ToLower()` 与 `(Get-Item dist\av1_batch_converter.exe).Length`；或 Python `hashlib.sha256(...).hexdigest()`。资产地址建议带版本号且不复用；覆盖同名 release asset 会导致已缓存旧长度/哈希的客户端校验失败。
 5. **顺序与回滚。** 先让资产可下载，再提交/推送 `update.json` 到默认分支；清单最后生效。若出错，把清单恢复到上一个可用版本即可停止向旧客户端提示新版本（已升级到更高 SemVer 的客户端不会被“降级”）。raw CDN 可能缓存数分钟；应用发送 `no-cache`，但发布后仍应预留传播时间，不把刚推送的清单当作立即可见。
 6. **不要改已发布版本的清单语义。** notes 可以按新版本追加，旧客户端看到的应是当前最新版的说明；用户从任意较旧版本直接升到最新版时显示的是最新版的 notes，而不是逐版本累积路径。
 
-当前仓库的 `update.json` 已按最终本地构建填入 `1.0.3` 的大小与 SHA-256；**公网 Release 资产与清单推送未由本次开发代办**。在维护者上传对应 release 资产并推送清单之前，公网默认地址不保证可用；`1.0.3` 自己看到的也是同版本（不提示升级），真正的在线升级从未来更高版本开始。本机验证用下面的回环镜像完成。
+当前仓库的 `update.json` 已按最终本地 1.0.4 构建填入大小与 SHA-256；**公网 Release 资产、标签与清单推送均未由本次开发代办**。必须先上传对应 release 资产，再把新清单推到默认分支；在这之前公网不会提供这个 1.0.4 更新包，不能仅推送清单，否则旧版客户端会收到无法下载的更新提示。本地 1.0.4 看到的是同版本清单，不提示升级。1.0.3 首发时的本机回环升级验证保留在下方历史记录中。
 
 ### 自建镜像、调试与测试入口
 
@@ -165,8 +178,9 @@ cargo test --offline
 - 侧栏在矮窗口内滚动，出现滚动条时自动预留右侧 16 px 槽位；滚动内容使用 ScrollArea 自己的裁剪画笔，所以不会画到顶栏或底栏上。日志抽屉滚动到最新行时顶部有 10 px 渐隐，避免截断文字生硬。
 - 保存的浅色主题会在启动后事件循环就绪时重新下发 `ViewportCommand::SetTheme`，原生标题栏也会变浅。Windows 控制台窗口通过 `CREATE_NO_WINDOW` 隐藏。
 
-## 验证记录（2026-12-20，Windows 11）
+## 验证记录（2026-12-20，Windows 11；1.0.4 见下方首条）
 
+- **1.0.4 版本提升与发行构建（2026-12-21）：** `Cargo.toml` / `Cargo.lock` 更新为 1.0.4，`build.bat` 提示与更新器当前版本断言同步；`cargo test --offline --locked` **98 项通过**，编译器无警告。`cargo build --release --offline --locked --features bundled` 用时 **25.22 秒**成功，生成并暂存 `target\release\av1_batch_converter.exe` / `dist\av1_batch_converter.exe`：**118,343,168 字节，SHA-256 `efc9a4ffdcd117b459189e9c29198b29b5966c1e209b811ab998541e6a13d564`**，PowerShell 读回两者 `FileVersion = ProductVersion = 1.0.4`。`dist\` 同时带 MIT、FFmpeg GPLv3 许可与构建说明；`update.json` 的三语说明、大小、哈希与版本已按同一个最终 exe 填写。本次只做本地构建与提交，未上传 Release 资产、未打标签、未推送，也未重新启动该 release 做界面或在线更新端到端；冻结引擎的真实编码测试结果见上方「暂停机制实测」。
 - 最终代码 `cargo test --offline`：**76 个测试全部通过**（库内单元测试 22：命名 2 + 发布路径 3 + 更新器 17；集成测试 `tests/core.rs` 54），编译器无警告。更新器测试真实走回环 TCP/HTTP 与磁盘哈希/改名，包含失败回滚，不以 mock 代替文件系统操作。
 - 在开发机上真实试跑：NVIDIA NVENC 与 AMD AMF 不可用（本机没有对应可用硬件/驱动），Intel QSV 可用并被自动选中，捆绑的 gyan.dev essentials 不含 libsvtav1 故 SVT 不可用，CPU libaom AV1 可用。其他 GPU 厂商的编码参数由单元测试逐字节核对，未在对应硬件上实跑。
 - 用真实素材 `alpha.mkv`、`bravo.mov`、`charlie.mp4`、`delta.webm` 验证了成功批次、CPU libaom 的真实中途百分比与 ETA、运行中切换到高档显示“下一批生效”、Intel QSV + 高档 + 720P 实际产出 1280×720 AV1/AAC MP4。

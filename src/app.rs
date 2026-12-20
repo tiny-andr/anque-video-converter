@@ -16,7 +16,6 @@ use crate::i18n::{tf, tr, Lang};
 use crate::presets::{audio_kbps, backend_by_key, build_ffmpeg_args, common_tail, knob_summary, scale_filter, Backend, FileNameMode, Quality, Resolution, ENCODER_BACKENDS};
 use crate::theme::{self, Palette, ThemeKind};
 use crate::update::{self, ReleaseManifest, UpdateReport, UpdateStage, UpdaterEvent};
-use crate::session::{self, SavedState};
 use crate::worker::{BatchControl, BatchJob, FailKind, FileOutcome, WorkerEvent};
 use crate::{explorer, ffmpeg, icons, naming, progress, settings, worker};
 
@@ -48,11 +47,10 @@ enum RowStatus {
     Pending,
     /// Claimed by a worker in the running batch. `finalizing` means encoding
     /// reached the end and FFmpeg is assembling/publishing the final MP4; it is
-    /// still live work, never green until published.
+    /// still live work, never green until published. While the batch is paused
+    /// these rows are drawn neutral and frozen, but keep their live fields so
+    /// resuming needs no synthetic state transition.
     Running { pct: Option<f64>, eta: Option<f64>, finalizing: bool },
-    /// Whole-batch pause stopped this file at a real closed-segment boundary.
-    /// It is unfinished work and stays in the pending trough, neutral and still.
-    Paused { pct: Option<f64> },
     /// Finished successfully and kept in the completed list.
     Done { final_path: String },
     /// Finished unsuccessfully and kept in the completed list.
@@ -176,7 +174,6 @@ fn local_clock() -> String {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum BatchPhase {
     Running,
-    Pausing,
     Paused,
 }
 
@@ -257,8 +254,6 @@ enum Action {
     Stop,
     Pause,
     Resume,
-    ConfirmDiscardPaused,
-    CloseDialogPauseExit,
     ToggleTheme,
     SetLang(Lang),
     /// Open the log window, or raise/focus it when it is already open.
@@ -436,11 +431,7 @@ pub struct ConverterApp {
     next_batch_id: u64,
     completion: Option<Completion>,
     exit_after_stop: bool,
-    exit_after_pause: bool,
     close_dialog: bool,
-    /// Destructive confirmation shown when Stop is pressed on an already
-    /// paused batch with saved progress.
-    discard_paused_dialog: bool,
 
     log: Vec<LogLine>,
     /// Whether the separate native log window should be shown. Closing that
@@ -520,9 +511,7 @@ impl ConverterApp {
             next_batch_id: 1,
             completion: None,
             exit_after_stop: false,
-            exit_after_pause: false,
             close_dialog: false,
-            discard_paused_dialog: false,
             log: Vec::new(),
             log_window_open: false,
             log_focus_pending: false,
@@ -546,7 +535,8 @@ impl ConverterApp {
         app.start_probing();
         app.start_update_check();
         update::cleanup_old_binaries();
-        app.restore_paused_session();
+        // Paused encoders live only in memory. There is deliberately no
+        // session restore: an unfinished batch does not survive quitting.
         if !initial_paths.is_empty() {
             app.handle_initial_paths(initial_paths);
         }
@@ -1163,7 +1153,7 @@ impl ConverterApp {
             sources: sources.clone(),
             finals: finals.clone(),
         };
-        let (control, rx) = worker::spawn_batch(job, None);
+        let (control, rx) = worker::spawn_batch(job);
         self.worker_rx = Some(rx);
         self.batch = Some(BatchRun {
             id: batch_id,
@@ -1228,276 +1218,90 @@ impl ConverterApp {
         }
     }
 
-fn saved_task_pct(task: &crate::session::SavedTask) -> Option<f64> {
-        let total = task.duration?;
-        if total > 0.0 && task.checkpoint.boundary > 0.0 {
-            Some((task.checkpoint.boundary / total * 100.0).clamp(0.0, 100.0))
-        } else {
-            None
-        }
-    }
-
-    /// Load an unfinished batch left by Pause-and-exit or a crash. It always
-    /// comes back as Paused; nothing starts encoding until the user resumes.
-    fn restore_paused_session(&mut self) {
-        let Some(path) = session::manifest_path() else { return };
-        let saved = match session::load(&path) {
-            Ok(Some(s)) => s,
-            Ok(None) => return,
-            Err(err) => {
-                self.set_notice(NoticeKind::Error, self.t("restore_failed_title").into(), err);
-                return;
-            }
-        };
-        let Some(backend) = backend_by_key(&saved.backend_key) else {
-            self.set_notice(NoticeKind::Error, self.t("restore_failed_title").into(), self.t("restore_failed_body").into());
-            return;
-        };
-        let (Some(quality), Some(resolution)) = (Quality::from_key(&saved.quality), Resolution::from_key(&saved.resolution)) else {
-            self.set_notice(NoticeKind::Error, self.t("restore_failed_title").into(), self.t("restore_failed_body").into());
-            return;
-        };
-        let saved_name_mode = FileNameMode::from_key(&saved.name_mode).unwrap_or(FileNameMode::Original);
-        let n = saved.tasks.len();
-        if n == 0 {
-            return;
-        }
-        let mut ids = vec![0 as ItemId; n];
-        let mut fractions = vec![0.0f64; n];
-        let mut queue = Vec::new();
-        let mut completed = Vec::new();
-        let mut succeeded = 0usize;
-        let mut failed = 0usize;
-        let mut pending_count = 0usize;
-        for task in &saved.tasks {
-            if task.slot >= n {
-                continue;
-            }
-            let id = self.next_item_id;
-            self.next_item_id += 1;
-            let mut item = FileItem::from_path(id, task.source.clone());
-            item.planned = Some(task.final_path.clone());
-            ids[task.slot] = id;
-            match task.state {
-                SavedState::Done => {
-                    item.status = RowStatus::Done { final_path: task.final_path.clone() };
-                    completed.insert(0, item);
-                    fractions[task.slot] = 1.0;
-                    succeeded += 1;
-                }
-                SavedState::Failed => {
-                    let detail = task.detail.clone().filter(|d| !d.trim().is_empty()).unwrap_or_else(|| task.source.clone());
-                    item.status = RowStatus::Failed { detail };
-                    completed.insert(0, item);
-                    failed += 1;
-                }
-                SavedState::Pending | SavedState::Active => {
-                    if let Some(pct) = Self::saved_task_pct(task) {
-                        fractions[task.slot] = (pct / 100.0).clamp(0.0, 1.0);
-                        item.status = RowStatus::Paused { pct: Some(pct) };
-                    } else {
-                        item.status = RowStatus::Pending;
-                    }
-                    queue.push(item);
-                    pending_count += 1;
-                }
-            }
-        }
-        if pending_count == 0 {
-            // A fully finished manifest is stale (normal completion removes
-            // it). Do not invent a paused batch with nothing left to resume.
-            session::remove(&path);
-            return;
-        }
-        let finished = succeeded + failed;
-        self.queue = queue;
-        self.completed = completed;
-        self.selected.clear();
-        self.focus_idx = None;
-        self.anchor_idx = None;
-        self.preview_dirty = false;
-        let batch_id = self.next_batch_id;
-        self.next_batch_id += 1;
-        let displayed = fractions.clone();
-        self.batch = Some(BatchRun {
-            id: batch_id,
-            control: None,
-            active_elapsed: saved.active_ms as f64 / 1000.0,
-            active_since: None,
-            phase: BatchPhase::Paused,
-            backend_key: backend.key,
-            quality,
-            resolution,
-            file_name_mode: saved_name_mode,
-            item_ids: ids,
-            total: n,
-            finished,
-            succeeded,
-            failed,
-            fractions,
-            displayed,
-            stopping: false,
-        });
-        self.worker_rx = None;
-        self.completion = None;
-        self.exit_after_stop = false;
-        self.exit_after_pause = false;
-        self.close_dialog = false;
-        self.discard_paused_dialog = false;
-        self.set_status(self.t("paused").into());
-        self.notice = Some(Notice {
-            kind: NoticeKind::Info,
-            title: self.t("restored_notice_title").into(),
-            body: tf(
-                self.lang,
-                "restored_notice_msg",
-                &[("pending", &pending_count.to_string()), ("done", &succeeded.to_string())],
-            ),
-        });
-        let line = tf(self.lang, "log_session_restored", &[("pending", &pending_count.to_string()), ("done", &succeeded.to_string())]);
-        self.log(line, LogTone::Accent);
-    }
-
-    /// Whole-batch pause. No new files are claimed; every active encoder is
-    /// asked to flush through FFmpeg's own graceful `q`.
+    /// Whole-batch pause: freeze the live FFmpeg children in place. No
+    /// graceful exit, checkpoint flush or restarted encoder is involved.
     fn pause_batch(&mut self, ctx: &egui::Context) {
         let Some(batch) = &mut self.batch else { return };
         if batch.phase != BatchPhase::Running || batch.stopping {
             return;
         }
-        if let Some(control) = &batch.control {
-            control.pause();
+        let result = match &batch.control {
+            Some(control) => control.pause(),
+            None => Err("no live encoder control".to_string()),
+        };
+        match result {
+            Ok(()) => {
+                batch.pause_timer();
+                batch.phase = BatchPhase::Paused;
+                // Freeze at what the user currently sees. Any progress lines
+                // already in the pipe are ignored while paused; new ones after
+                // resume update the target again and smoothing catches up.
+                for i in 0..batch.displayed.len() {
+                    batch.fractions[i] = batch.displayed[i];
+                }
+                let frozen = batch.control.as_ref().map(|c| c.active_pids().len()).unwrap_or(0).to_string();
+                let line = tf(self.lang, "log_pause_complete", &[("n", &frozen)]);
+                self.log(line, LogTone::Normal);
+                self.log(self.t("log_pause_memory_note").to_string(), LogTone::Dim);
+                self.set_status(self.t("paused").into());
+                self.notice = None;
+            }
+            Err(err) => {
+                let line = tf(self.lang, "log_pause_failed", &[("err", &err)]);
+                self.log(line.clone(), LogTone::Bad);
+                self.set_notice(NoticeKind::Error, self.t("pause_failed_title").into(), line);
+            }
         }
-        batch.phase = BatchPhase::Pausing;
-        let line = tf(self.lang, "log_pause_requested", &[]);
-        self.set_status(self.t("pausing").into());
-        self.log(line, LogTone::Dim);
         ctx.request_repaint();
     }
 
-    /// Stop from the transport. Already-paused batches must be confirmed
-    /// because stopping there discards saved progress.
+    /// Stop from the transport. It is always immediate: running or paused
+    /// work is discarded at once, with no confirmation dialog.
     fn request_stop(&mut self, ctx: &egui::Context) {
-        let Some(batch) = &self.batch else { return };
-        if batch.phase == BatchPhase::Paused && !batch.stopping {
-            self.discard_paused_dialog = true;
-            ctx.request_repaint();
-            return;
-        }
         self.stop_batch(ctx);
     }
 
     fn stop_batch(&mut self, ctx: &egui::Context) {
         let Some(batch) = &mut self.batch else { return };
+        let was_paused = batch.phase == BatchPhase::Paused;
         if let Some(control) = &batch.control {
             control.stop();
         }
         batch.stopping = true;
-        let line = tf(self.lang, "log_stop_requested", &[]);
+        let line = tf(self.lang, if was_paused { "log_paused_discarded" } else { "log_stop_requested" }, &[]);
         self.set_status(self.t("stopping").into());
         self.log(line, LogTone::Dim);
         ctx.request_repaint();
     }
 
-    /// Resume the paused whole batch from its validated disk manifest.
+    /// Unfreeze the exact encoder processes that pause suspended. No disk
+    /// manifest, no respawn and no progress reset.
     fn resume_batch(&mut self, ctx: &egui::Context) {
-        let ffmpeg_cmd = self.ffmpeg_cmd.clone();
-        let Some(phase) = self.batch.as_ref().map(|b| b.phase) else { return };
-        if phase != BatchPhase::Paused {
+        let Some(run) = &mut self.batch else { return };
+        if run.phase != BatchPhase::Paused || run.stopping {
             return;
         }
-        let Some(path) = session::manifest_path() else {
-            self.set_notice(NoticeKind::Error, self.t("restore_failed_title").into(), self.t("resume_missing_body").into());
-            return;
+        let result = match &run.control {
+            Some(control) => control.resume(),
+            None => Err("no live encoder control".to_string()),
         };
-        let saved = match session::load(&path) {
-            Ok(Some(s)) => s,
-            Ok(None) => {
-                self.set_notice(NoticeKind::Error, self.t("restore_failed_title").into(), self.t("resume_missing_body").into());
-                return;
+        match result {
+            Ok(()) => {
+                run.phase = BatchPhase::Running;
+                run.stopping = false;
+                run.resume_timer();
+                self.notice = None;
+                self.completion = None;
+                self.set_status(self.t("processing_status").into());
+                let line = tf(self.lang, "log_resume_requested", &[]);
+                self.log(line, LogTone::Accent);
             }
             Err(err) => {
-                self.set_notice(NoticeKind::Error, self.t("restore_failed_title").into(), err);
-                return;
-            }
-        };
-        let job = {
-            let Some(run) = self.batch.as_ref() else { return };
-            BatchJob {
-                batch_id: run.id,
-                ffmpeg: ffmpeg_cmd,
-                backend_key: run.backend_key.to_string(),
-                quality: run.quality,
-                resolution: run.resolution,
-                file_name_mode: run.file_name_mode,
-                concurrency: saved.concurrency,
-                output_dir: saved.output_dir.clone(),
-                sources: saved.tasks.iter().map(|t| t.source.clone()).collect(),
-                finals: saved.tasks.iter().map(|t| t.final_path.clone()).collect(),
-            }
-        };
-        let (control, rx) = worker::spawn_batch(job, Some(saved));
-        if let Some(run) = &mut self.batch {
-            run.control = Some(control);
-            run.phase = BatchPhase::Running;
-            run.stopping = false;
-            run.resume_timer();
-        }
-        self.worker_rx = Some(rx);
-        self.notice = None;
-        self.completion = None;
-        self.set_status(self.t("processing_status").into());
-        let line = tf(self.lang, "log_resume_requested", &[]);
-        self.log(line, LogTone::Accent);
-        ctx.request_repaint();
-    }
-
-    /// Confirmed discard from a paused batch: no process is running, so drop
-    /// the saved workspace and return unfinished rows to a neutral pending
-    /// state, keeping completed history intact.
-    fn confirm_discard_paused(&mut self, ctx: &egui::Context) {
-        self.discard_paused_dialog = false;
-        let Some(run) = self.batch.take() else { return };
-        if run.phase != BatchPhase::Paused {
-            self.batch = Some(run);
-            return;
-        }
-        if let Ok(Some(saved)) = session::load(&session::manifest_path().unwrap_or_default()) {
-            for task in &saved.tasks {
-                if matches!(task.state, SavedState::Pending | SavedState::Active) {
-                    session::remove_work_dir(Path::new(&task.work_dir), &saved.output_dir);
-                }
-            }
-            let _ = std::fs::remove_dir_all(session::work_root(&saved.output_dir, &saved.uid));
-            let base = session::hidden_work_base(&saved.output_dir);
-            let _ = std::fs::remove_dir(base.join("work"));
-            let _ = std::fs::remove_dir(base);
-        }
-        self.notice = None;
-        if let Some(path) = session::manifest_path() {
-            session::remove(&path);
-        }
-        for &id in &run.item_ids {
-            if let Some(file) = self.queue.iter_mut().find(|f| f.id == id) {
-                file.status = RowStatus::Pending;
-                file.expanded = false;
+                let line = tf(self.lang, "log_resume_failed", &[("err", &err)]);
+                self.log(line.clone(), LogTone::Bad);
+                self.set_notice(NoticeKind::Error, self.t("resume_failed_title").into(), line);
             }
         }
-        let elapsed = run.active_elapsed();
-        self.completion = Some(Completion {
-            stopped: true,
-            done: run.succeeded,
-            failed: run.failed,
-            total: run.total,
-            elapsed,
-        });
-        self.worker_rx = None;
-        self.exit_after_stop = false;
-        self.exit_after_pause = false;
-        self.set_status(self.t("stopped_by_user").into());
-        let line = tf(self.lang, "log_paused_discarded", &[]);
-        self.log(line, LogTone::Dim);
-        self.save_now();
         ctx.request_repaint();
     }
 
@@ -1530,6 +1334,12 @@ fn saved_task_pct(task: &crate::session::SavedTask) -> Option<f64> {
                     if batch.id != batch_id || idx >= batch.fractions.len() {
                         continue;
                     }
+                    // A frozen child can leave a few already-written progress
+                    // lines in the pipe. Discard them while paused so the
+                    // displayed position stays exactly where the user paused.
+                    if batch.phase == BatchPhase::Paused {
+                        continue;
+                    }
                     let Some(&id) = batch.item_ids.get(idx) else { continue };
                     if let Some(p) = pct {
                         batch.fractions[idx] = (p / 100.0).clamp(0.0, 1.0);
@@ -1547,6 +1357,12 @@ fn saved_task_pct(task: &crate::session::SavedTask) -> Option<f64> {
                 WorkerEvent::FileFinalizing { batch_id, idx } => {
                     let Some(batch) = &mut self.batch else { continue };
                     if batch.id != batch_id || idx >= batch.fractions.len() {
+                        continue;
+                    }
+                    // If video finished just as pause was pressed, the worker
+                    // waits at the assembly gate. Show that transition only
+                    // after resume, not as live work behind a paused badge.
+                    if batch.phase == BatchPhase::Paused {
                         continue;
                     }
                     let Some(&id) = batch.item_ids.get(idx) else { continue };
@@ -1634,68 +1450,10 @@ fn saved_task_pct(task: &crate::session::SavedTask) -> Option<f64> {
                             let line = tf(lang, "log_canceled", &[("path", &source)]);
                             self.log(line, LogTone::Dim);
                         }
-                        FileOutcome::Paused { boundary, pct } => {
-                            let saved_fraction = pct.unwrap_or(0.0) / 100.0;
-                            batch.fractions[idx] = saved_fraction.clamp(0.0, 1.0);
-                            batch.displayed[idx] = batch.fractions[idx];
-                            let mut saved_line = None;
-                            {
-                                let file = &mut self.queue[pos];
-                                if let (Some(p), true) = (pct, boundary > 0.0) {
-                                    file.status = RowStatus::Paused { pct: Some(p) };
-                                    let when = progress::format_seconds(boundary);
-                                    saved_line = Some(tf(lang, "log_checkpoint_saved", &[("path", &source), ("time", &when), ("pct", &format!("{}", p.floor() as i64))]));
-                                } else {
-                                    file.status = RowStatus::Pending;
-                                }
-                                file.expanded = false;
-                            }
-                            if let Some(line) = saved_line {
-                                self.log(line, LogTone::Dim);
-                            }
                         }
-                    }
                 }
-                WorkerEvent::AllFinished { batch_id, stopped, paused } => {
+                WorkerEvent::AllFinished { batch_id, stopped } => {
                     if self.batch.as_ref().map(|b| b.id) != Some(batch_id) {
-                        continue;
-                    }
-                    if paused && !stopped {
-                        let mut close_after = false;
-                        if let Some(run) = &mut self.batch {
-                            run.pause_timer();
-                            run.phase = BatchPhase::Paused;
-                            run.stopping = false;
-                            run.control.take();
-                            run.active_since = None;
-                            for i in 0..run.displayed.len() {
-                                run.displayed[i] = run.fractions[i];
-                            }
-                            let elapsed_ms = (run.active_elapsed() * 1000.0) as u64;
-                            // Remember active (non-paused) elapsed time for UI restore.
-                            if let Some(path) = session::manifest_path() {
-                                if let Ok(Some(mut saved)) = session::load(&path) {
-                                    saved.active_ms = elapsed_ms;
-                                    let _ = session::save(&path, &saved);
-                                }
-                            }
-                            let pending = self.queue.iter().filter(|f| matches!(f.status, RowStatus::Paused { .. } | RowStatus::Pending)).count();
-                            let line = tf(lang, "log_pause_complete", &[("n", &pending.to_string())]);
-                            self.log(line, LogTone::Normal);
-                            self.set_status(self.t("paused").into());
-                            self.notice = None;
-                            self.completion = None;
-                            self.worker_rx = None;
-                            self.save_now();
-                            if self.exit_after_pause {
-                                close_after = true;
-                            }
-                        }
-                        if close_after {
-                            self.exit_after_pause = false;
-                            ctx.send_viewport_cmd(ViewportCommand::Close);
-                        }
-                        ctx.request_repaint();
                         continue;
                     }
                     if let Some(mut run) = self.batch.take() {
@@ -1718,9 +1476,8 @@ fn saved_task_pct(task: &crate::session::SavedTask) -> Option<f64> {
                     self.worker_rx = None;
                     self.save_now();
                     ctx.request_repaint();
-                    if self.exit_after_stop || self.exit_after_pause {
+                    if self.exit_after_stop {
                         self.exit_after_stop = false;
-                        self.exit_after_pause = false;
                         ctx.send_viewport_cmd(ViewportCommand::Close);
                     }
                 }
@@ -1750,17 +1507,6 @@ fn saved_task_pct(task: &crate::session::SavedTask) -> Option<f64> {
             Action::Stop => self.request_stop(ctx),
             Action::Pause => self.pause_batch(ctx),
             Action::Resume => self.resume_batch(ctx),
-            Action::ConfirmDiscardPaused => self.confirm_discard_paused(ctx),
-            Action::CloseDialogPauseExit => {
-                self.close_dialog = false;
-                self.save_now();
-                if self.batch.is_some() {
-                    self.exit_after_pause = true;
-                    self.pause_batch(ctx);
-                } else {
-                    ctx.send_viewport_cmd(ViewportCommand::Close);
-                }
-            }
             Action::ToggleTheme => {
                 self.theme = self.theme.toggled();
                 self.pal = theme::palette(self.theme);
@@ -2130,24 +1876,20 @@ impl ConverterApp {
             }
         }
 
-        // Native close button: ask before abandoning a running batch.
+        // Native close button: unfinished work lives in encoder memory, paused
+        // or not. Closing must explicitly stop and discard it, never silently
+        // orphan frozen FFmpeg children or claim the progress was saved.
         let close_requested = ctx.input(|i| i.viewport().close_requested());
         if close_requested {
             if self.update_phase == UpdatePhase::Restarting {
                 // The replacement has already been launched; let this process go.
                 self.save_now();
-            } else if let Some(batch) = &self.batch {
-                if batch.phase == BatchPhase::Paused {
-                    // Saved already: closing keeps the disk manifest for next
-                    // launch. No progress can be lost here.
-                    self.save_now();
+            } else if self.is_busy() {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                if self.close_dialog {
+                    self.apply_action(Action::CloseDialogQuit, ctx);
                 } else {
-                    ctx.send_viewport_cmd(ViewportCommand::CancelClose);
-                    if self.close_dialog {
-                        self.apply_action(Action::CloseDialogQuit, ctx);
-                    } else {
-                        self.close_dialog = true;
-                    }
+                    self.close_dialog = true;
                 }
             } else if self.is_updating() {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
@@ -2163,6 +1905,8 @@ impl ConverterApp {
 
         // Smooth the per-file progress so bars glide between ffmpeg reports.
         if let Some(batch) = &mut self.batch {
+            // Frozen rows stay exactly where they were; smoothing resumes
+            // from that position only after the user clicks Resume.
             if batch.phase != BatchPhase::Paused {
                 for i in 0..batch.displayed.len() {
                     let target = batch.fractions[i].clamp(0.0, 1.0);
@@ -2224,9 +1968,6 @@ impl ConverterApp {
         if self.close_dialog {
             self.draw_close_dialog(ctx);
         }
-        if self.discard_paused_dialog {
-            self.draw_discard_paused_dialog(ctx);
-        }
         self.draw_update_dialogs(ctx);
 
         for action in actions {
@@ -2262,11 +2003,18 @@ impl ConverterApp {
             }
         }
 
-        // Keep the clock moving for the states that animate.
-        let animating = self.batch.as_ref().map(|b| b.phase != BatchPhase::Paused).unwrap_or(false);
-        let needs_clock = animating || !self.probing_done || self.queue.is_empty() || self.close_dialog || self.discard_paused_dialog || self.update_needs_poll();
+        // Keep the clock moving for the states that animate, and keep polling
+        // worker events while stopping. While paused nothing animates; a slow
+        // poll still picks up a file that finished naturally just before the
+        // freeze so its Completed transition cannot wait for mouse movement.
+        let batch_phase = self.batch.as_ref().map(|b| (b.phase, b.stopping));
+        let animating = matches!(batch_phase, Some((BatchPhase::Running, _)) | Some((BatchPhase::Paused, true)));
+        let poll_paused = matches!(batch_phase, Some((BatchPhase::Paused, false)));
+        let needs_clock = animating || !self.probing_done || self.queue.is_empty() || self.close_dialog || self.update_needs_poll();
         if needs_clock {
             ctx.request_repaint_after(Duration::from_millis(50));
+        } else if poll_paused {
+            ctx.request_repaint_after(Duration::from_millis(250));
         } else if self.copied_at.is_some() {
             ctx.request_repaint_after(Duration::from_millis(120));
         }
@@ -2454,11 +2202,6 @@ impl ConverterApp {
                         }
                         show_secondary_stop = true;
                     }
-                    BatchPhase::Pausing => {
-                        let (_, clicked) = self.button(ui, btn_rect, Id::new("btn_transport"), tr(lang, "pausing"), Some(Icon::Pause), BtnKind::Primary, false, btn_font, 12);
-                        let _ = clicked;
-                        show_secondary_stop = true;
-                    }
                     BatchPhase::Paused => {
                         let (_, clicked) = self.button(ui, btn_rect, Id::new("btn_transport"), tr(lang, "resume_conversion"), Some(Icon::Play), BtnKind::Primary, true, btn_font.clone(), 12);
                         if clicked {
@@ -2504,8 +2247,6 @@ impl ConverterApp {
             let paused = phase == BatchPhase::Paused && !batch.stopping;
             let title = if batch.stopping {
                 tr(lang, "stopping").to_string()
-            } else if phase == BatchPhase::Pausing {
-                tr(lang, "saving_progress").to_string()
             } else if paused {
                 tr(lang, "paused").to_string()
             } else {
@@ -2526,8 +2267,8 @@ impl ConverterApp {
             painter.text(pos2(mid_right, top + 23.0), Align2::RIGHT_CENTER, detail, detail_font, p.faint);
 
             // Failed files are excluded from both sides of the ratio. While
-            // running the displayed fractions glide; when paused they have
-            // already been snapped to real closed-segment boundaries.
+            // running the displayed fractions glide; when paused they freeze
+            // at the live encoder position shown at the moment of the click.
             let work_total = batch.total.saturating_sub(batch.failed).max(1) as f64;
             let work_done: f64 = batch
                 .displayed
@@ -2552,12 +2293,12 @@ impl ConverterApp {
                 let elapsed = batch.active_elapsed();
                 if paused {
                     painter.text(pos2(rr.right(), rr.top() + 11.0), Align2::RIGHT_CENTER, tr(lang, "saved_progress"), theme::font(11.5), p.muted);
-                    let saved = format!("{}%", (frac * 100.0).floor() as i64);
-                    painter.text(pos2(rr.right(), rr.top() + 38.0), Align2::RIGHT_CENTER, saved, theme::font_display(28.0), p.text);
+                    let shown = format!("{}%", (frac * 100.0).floor() as i64);
+                    painter.text(pos2(rr.right(), rr.top() + 38.0), Align2::RIGHT_CENTER, shown, theme::font_display(28.0), p.text);
                 } else {
                     let eta = if frac > 0.01 { Some((elapsed / frac as f64 - elapsed).max(0.0)) } else { None };
                     painter.text(pos2(rr.right(), rr.top() + 11.0), Align2::RIGHT_CENTER, tr(lang, "time_left"), theme::font(11.5), p.muted);
-                    let value = if batch.stopping || phase == BatchPhase::Pausing || frac >= 0.999 { "--".to_string() } else { progress::format_seconds_opt(eta) };
+                    let value = if batch.stopping || frac >= 0.999 { "--".to_string() } else { progress::format_seconds_opt(eta) };
                     painter.text(pos2(rr.right(), rr.top() + 38.0), Align2::RIGHT_CENTER, value, theme::font_display(28.0), p.accent_text);
                 }
             }
@@ -2689,72 +2430,26 @@ impl ConverterApp {
         let p = self.pal.clone();
         let title = self.t("close_pause_title").to_string();
         let msg = self.t("close_pause_msg").to_string();
-        let pause_quit = self.t("close_confirm_pause_quit").to_string();
-        let stay = self.t("close_confirm_cancel").to_string();
+        let paused = self.batch.as_ref().map(|b| b.phase == BatchPhase::Paused).unwrap_or(false);
+        let stay = self.t(if paused { "keep_paused" } else { "close_confirm_cancel" }).to_string();
         let stop_quit = self.t("close_confirm_quit").to_string();
-        let mut result: Option<u8> = None;
-        egui::Window::new(RichText::new(title).font(theme::font_semibold(16.0)).color(p.text))
-            .collapsible(false)
-            .resizable(false)
-            .movable(false)
-            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .fixed_size([420.0, 190.0])
-            .show(ctx, |ui| {
-                ui.add_space(6.0);
-                ui.label(RichText::new(msg).font(theme::font(13.0)).color(p.muted));
-                ui.add_space(16.0);
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(egui::Button::new(RichText::new(pause_quit).font(theme::font_semibold(13.0)).color(p.on_accent)).fill(p.accent).stroke(Stroke::NONE)).clicked() {
-                        result = Some(0);
-                    }
-                    ui.add_space(6.0);
-                    if ui.add(egui::Button::new(RichText::new(stay).font(theme::font_semibold(13.0)).color(p.text)).fill(p.raised).stroke(Stroke::new(1.0, p.line_strong))).clicked() {
-                        result = Some(1);
-                    }
-                    ui.add_space(6.0);
-                    if ui.add(egui::Button::new(RichText::new(stop_quit).font(theme::font_semibold(13.0)).color(p.danger)).fill(p.danger_tint).stroke(Stroke::new(1.0, p.danger_border))).clicked() {
-                        result = Some(2);
-                    }
-                });
-            });
-        match result {
-            Some(0) => self.apply_action(Action::CloseDialogPauseExit, ctx),
-            Some(1) => self.apply_action(Action::CloseDialogCancel, ctx),
-            Some(2) => self.apply_action(Action::CloseDialogQuit, ctx),
-            _ => {}
-        }
-    }
-
-    /// Destructive confirmation for Stop while already paused. Nothing is
-    /// killed here (there are no processes); confirming deletes checkpoints.
-    fn draw_discard_paused_dialog(&mut self, ctx: &egui::Context) {
-        let p = self.pal.clone();
-        let title = self.t("discard_paused_title").to_string();
-        let pending = self
-            .batch
-            .as_ref()
-            .map(|b| b.item_ids.iter().filter(|id| self.queue.iter().any(|f| f.id == **id && matches!(f.status, RowStatus::Paused { .. } | RowStatus::Pending))).count())
-            .unwrap_or(0);
-        let msg = tf(self.lang, "discard_paused_msg", &[("n", &pending.to_string())]);
-        let confirm = self.t("discard_paused_confirm").to_string();
-        let keep = self.t("discard_paused_cancel").to_string();
         let mut result: Option<bool> = None;
         egui::Window::new(RichText::new(title).font(theme::font_semibold(16.0)).color(p.text))
             .collapsible(false)
             .resizable(false)
             .movable(false)
             .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            .fixed_size([390.0, 190.0])
+            .fixed_size([420.0, 170.0])
             .show(ctx, |ui| {
                 ui.add_space(6.0);
                 ui.label(RichText::new(msg).font(theme::font(13.0)).color(p.muted));
                 ui.add_space(16.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(egui::Button::new(RichText::new(confirm).font(theme::font_semibold(13.0)).color(p.danger)).fill(p.danger_tint).stroke(Stroke::new(1.0, p.danger_border))).clicked() {
+                    if ui.add(egui::Button::new(RichText::new(stop_quit).font(theme::font_semibold(13.0)).color(p.danger)).fill(p.danger_tint).stroke(Stroke::new(1.0, p.danger_border))).clicked() {
                         result = Some(true);
                     }
                     ui.add_space(6.0);
-                    if ui.add(egui::Button::new(RichText::new(keep).font(theme::font_semibold(13.0)).color(p.text)).fill(p.raised).stroke(Stroke::new(1.0, p.line_strong))).clicked() {
+                    if ui.add(egui::Button::new(RichText::new(stay).font(theme::font_semibold(13.0)).color(p.text)).fill(p.raised).stroke(Stroke::new(1.0, p.line_strong))).clicked() {
                         result = Some(false);
                     }
                 });
@@ -2763,12 +2458,13 @@ impl ConverterApp {
             result = Some(false);
         }
         match result {
-            Some(true) => self.apply_action(Action::ConfirmDiscardPaused, ctx),
-            Some(false) => self.discard_paused_dialog = false,
+            Some(true) => self.apply_action(Action::CloseDialogQuit, ctx),
+            Some(false) => self.apply_action(Action::CloseDialogCancel, ctx),
             None => {}
         }
     }
-}
+
+    }
 
 fn draw_dashed_round_rect(painter: &egui::Painter, rect: Rect, radius: f32, dash: f32, gap: f32, stroke: Stroke) {
     let r = radius.min(rect.width() / 2.0).min(rect.height() / 2.0);

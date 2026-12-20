@@ -1,18 +1,18 @@
 {
   "schema": 1,
-  "version": "1.0.3",
+  "version": "1.0.4",
   "channel": "stable",
-  "published_at": "2026-12-20T18:40:00Z",
+  "published_at": "2026-12-20T18:04:47Z",
   "notes": {
-    "zh": "• 全新原生界面：左侧转换队列、右侧输出设置、底部一个主操作，支持深色与浅色主题。\n• 支持三档质量与 4K / 1080P / 720P 输出分辨率，画面只缩小不放大。\n• 标题栏显示当前版本号；发现新版本时可直接点击升级，完成后自动重启并显示结果与更新说明。\n• 更新通过静态版本清单分发，不调用 GitHub API，也不需要账号。",
-    "ja": "• ネイティブの新しい画面：左に変換キュー、右に出力設定、下にメイン操作をひとつ。ダーク／ライトテーマに対応。\n• 3 段階の画質と 4K / 1080P / 720P の出力解像度。縮小のみで拡大はしません。\n• タイトルバーに現在のバージョンを表示。新しいバージョンがあるときはバッジをクリックするだけで更新でき、再起動後に結果と更新内容が表示されます。\n• 更新は静的なバージョン情報ファイルから配信され、GitHub API やアカウントは不要です。",
-    "en": "• A new native interface: conversion queue on the left, output settings on the right, one primary action at the bottom. Dark and light themes included.\n• Three quality tiers and 4K / 1080P / 720P output resolutions that scale down without upscaling.\n• The title bar now shows the current version. When a newer release is available, click the badge to upgrade; the app restarts and shows the result with these release notes.\n• Updates are delivered through a static version manifest — no GitHub API calls and no account required."
+    "zh": "• 全新的暂停方式：整批立即冻结，继续时原地接着转，不回退、不重新编码。暂停进度只在软件保持开启时有效，关闭、崩溃或断电会丢弃未完成部分。\n• 停止按钮始终立即生效，包括已暂停时也不弹确认：丢弃未完成进度并清理临时文件，已经完成的成片保留。\n• 支持没有音频流的仅视频源，直接输出只含 AV1 视频的 MP4。日志移到带时间戳的独立窗口，可选中任意文本复制。\n• 输出文件名可选「原文件名」或「加 4 位字母随机后缀」；输出到源文件所在文件夹时自动使用随机后缀保护原片，已有文件永不覆盖。",
+    "ja": "• 一時停止を一新：バッチ全体をその場で凍結し、再開時は同じプロセスで表示中の進捗から続けます。巻き戻しや再エンコードはありません。一時停止中の進捗はアプリを開いている間だけ有効で、終了・クラッシュ・電源断で未完了分は失われます。\n• 停止は常に確認なしで直ちに実行されます。一時停止中も未完了の進捗を破棄して一時ファイルを片付け、公開済みのファイルは残します。\n• 音声ストリームのない映像のみのソースに対応し、AV1 映像だけの MP4 を出力します。ログはタイムスタンプ付きの独立したウィンドウに移り、任意のテキストを選択してコピーできます。\n• 出力ファイル名は「元のファイル名」または「ランダムな英小文字 4 文字の接尾辞付き」を選べます。ソースと同じフォルダーへ出力するときは接尾辞付きに切り替えて元ファイルを守り、既存ファイルを上書きしません。",
+    "en": "• A new pause model: freeze the whole batch in place and resume the same encoder processes from the displayed progress, with no rollback or re-encoding. Paused progress lasts only while the app stays open; quitting, a crash or power loss discards unfinished work.\n• Stop is always immediate and never asks for confirmation, even while paused: unfinished progress is discarded and temporary files are cleaned up, while published files stay.\n• Video-only sources without an audio stream are supported and produce an AV1-only MP4. Logs move to a separate window with timestamps and selectable text.\n• Output names now offer Original name or a random four-letter suffix. Output into a source's own folder automatically uses a suffix to protect the original, and existing files are never overwritten."
   },
   "downloads": {
     "windows-x86_64": {
-      "url": "https://github.com/tiny-andr/av1-batch-converter/releases/download/v1.0.3/av1_batch_converter.exe",
-      "sha256": "99ee880382f757cea853f859c492dab95a61cc596065630f2be1e4ba162bc91a",
-      "size": 118241280
+      "url": "https://github.com/tiny-andr/av1-batch-converter/releases/download/v1.0.4/av1_batch_converter.exe",
+      "sha256": "efc9a4ffdcd117b459189e9c29198b29b5966c1e209b811ab998541e6a13d564",
+      "size": 118343168
     }
   }
 }

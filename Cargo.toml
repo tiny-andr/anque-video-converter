@@ -1,6 +1,6 @@
 [package]
 name = "av1-batch-converter"
-version = "1.0.3"
+version = "1.0.4"
 edition = "2021"
 rust-version = "1.85"
 description = "Batch-convert videos to AV1 with hardware acceleration, bundled ffmpeg, and a native Rust + egui interface."
@@ -28,7 +28,6 @@ eframe = { version = "0.38.1", default-features = false, features = [
     "clipboard",
     "system_fonts",
 ] }
-serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 getrandom = "0.2"
 semver = "1.0"

@@ -207,11 +207,11 @@ pub fn ffmpeg_command(ffmpeg: &str, source: &str, backend_args: &[String], work_
     cmd
 }
 
-/// Target duration of one closed intermediate video segment. Actual cuts land
-/// on encoder keyframes (the fixed `-g 240` and scene cuts), so this is a
-/// checkpoint cadence rather than a hard time limit. A normal pause also saves
-/// the short tail that `q` flushes.
-pub const CHECKPOINT_SEGMENT_SECS: &str = "8";
+/// Target duration of one intermediate video segment for final assembly.
+/// Actual cuts land on encoder keyframes (the fixed `-g 240` and scene cuts),
+/// so this is a target rather than a hard limit. In-session pause freezes the
+/// running encoder and does not depend on any segment having closed.
+pub const SEGMENT_TARGET_SECS: &str = "8";
 
 /// One uninterrupted AAC pass for the whole source. Audio is deliberately not
 /// segmented: repeated AAC priming at joins produces small gaps and bad
@@ -232,10 +232,11 @@ pub fn audio_command(ffmpeg: &str, source: &str, quality: crate::presets::Qualit
     cmd
 }
 
-/// Arguments for one resumable video-only run. `start` is the global output
-/// boundary of the previous run (None for the first run); as an input option
+/// Arguments for one video-only segmented run. `start` is an optional output
+/// boundary (None for a full encode from the first frame); as an input option
 /// `-ss` is accurate when transcoding, so FFmpeg decodes and discards up to
-/// that point and the new run starts at local timestamp zero.
+/// that point and the run starts at local timestamp zero. Normal batch pause
+/// does not use `start`: it unfreezes the original process instead.
 ///
 /// The output goes through the standard segment muxer. `-y` only ever targets
 /// files inside our private work folder; the final published name is never in
@@ -271,7 +272,7 @@ pub fn video_run_command(
         "-f".into(),
         "segment".into(),
         "-segment_time".into(),
-        CHECKPOINT_SEGMENT_SECS.into(),
+        SEGMENT_TARGET_SECS.into(),
         "-reset_timestamps".into(),
         "1".into(),
         "-segment_format".into(),
@@ -324,8 +325,8 @@ pub fn finalize_command(ffmpeg: &str, concat_list: &str, audio_path: Option<&str
 }
 
 /// Parse ffmpeg segment muxer CSV rows: `name,start_seconds,end_seconds`.
-/// Malformed or non-finite rows are ignored; the caller still checks the file
-/// on disk before trusting a row as a checkpoint.
+/// Malformed or non-finite rows are ignored; the worker still checks the file
+/// on disk and takes only a contiguous non-empty prefix for final assembly.
 pub fn parse_segment_list(text: &str) -> Vec<(String, f64, f64)> {
     let mut rows = Vec::new();
     for line in text.lines() {

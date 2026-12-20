@@ -1,30 +1,32 @@
-//! The batch engine: resumable, whole-batch audio + segmented video encodes.
+//! The batch engine: whole-batch, in-session pause by freezing FFmpeg children.
 //!
-//! Each task encodes AAC once, then one or more continuous video runs. A run
-//! writes standard MP4 segments through FFmpeg's segment muxer. Pausing writes
-//! `q` to the encoders' stdin so FFmpeg flushes and closes the current segment;
-//! resuming starts a new run at the last closed boundary. Final assembly uses
-//! FFmpeg's concat demuxer with stream copy and the existing atomic publisher.
+//! Each task encodes AAC once, then video through FFmpeg's standard segment
+//! muxer, and finally stream-copies the segments plus audio into the public
+//! MP4. Pause does not ask FFmpeg to flush or close anything: it suspends the
+//! live encoder processes and every worker waits before it may start another
+//! child. Resume unfreezes those same processes, so encoder state, buffered
+//! frames and progress stay intact. Stop terminates the children and discards
+//! unfinished work. Pause state is intentionally memory-only; quitting or a
+//! crash loses unfinished work.
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::ffmpeg::{
-    audio_command, command_with_no_window, ffmpeg_version, finalize_command, parse_segment_list,
-    probe_media, video_run_command,
+    audio_command, command_with_no_window, finalize_command, parse_media_banner, parse_segment_list,
+    video_run_command, MediaInfo,
 };
 use crate::naming;
 use crate::presets::{build_video_args, FileNameMode, Quality, Resolution};
 use crate::progress::ProgressTracker;
-use crate::session::{self, PartRecord, PersistedSession, RunRecord, SavedState, SavedTask, TaskCheckpoint};
 
 /// Settings latched when a batch starts; changing pickers mid-batch only
 /// affects the next batch.
@@ -62,9 +64,6 @@ pub enum FileOutcome {
     Done { final_path: String },
     Failed { kind: FailKind, detail: String },
     Canceled,
-    /// Whole-batch pause reached this file. `pct` is the honest saved share of
-    /// its media duration; None/zero means no usable video checkpoint exists.
-    Paused { boundary: f64, pct: Option<f64> },
 }
 
 #[derive(Clone, Debug)]
@@ -75,115 +74,273 @@ pub enum WorkerEvent {
     /// is not done until it is published and a `Done` outcome arrives.
     FileFinalizing { batch_id: u64, idx: usize },
     FileFinished { batch_id: u64, idx: usize, outcome: FileOutcome },
-    AllFinished { batch_id: u64, stopped: bool, paused: bool },
+    AllFinished { batch_id: u64, stopped: bool },
 }
 
+// ------------------------------------------------------- OS process freezing
+
 #[cfg(windows)]
-fn terminate_pid(pid: u32) {
+mod process_control {
     use std::ffi::c_void;
+    use std::io;
+
     #[link(name = "kernel32")]
     extern "system" {
         fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
         fn TerminateProcess(handle: *mut c_void, code: u32) -> i32;
+        fn GetExitCodeProcess(handle: *mut c_void, code: *mut u32) -> i32;
         fn CloseHandle(handle: *mut c_void) -> i32;
     }
+
+    // NtSuspendProcess/NtResumeProcess are ntdll's process-wide suspend pair.
+    // They are not a documented Win32 contract; they are the same mechanism
+    // used by open-source FFmpeg front-ends for in-session pause/resume.
+    #[link(name = "ntdll")]
+    extern "system" {
+        fn NtSuspendProcess(process: *mut c_void) -> i32;
+        fn NtResumeProcess(process: *mut c_void) -> i32;
+    }
+
     const PROCESS_TERMINATE: u32 = 0x0001;
-    unsafe {
-        let handle = OpenProcess(PROCESS_TERMINATE, 0, pid);
-        if !handle.is_null() {
-            TerminateProcess(handle, 1);
-            CloseHandle(handle);
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const PROCESS_SUSPEND_RESUME: u32 = 0x0800;
+    const STILL_ACTIVE: u32 = 259;
+
+    struct Handle(*mut c_void);
+    impl Drop for Handle {
+        fn drop(&mut self) {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+
+    fn open(pid: u32, access: u32) -> io::Result<Handle> {
+        let raw = unsafe { OpenProcess(access, 0, pid) };
+        if raw.is_null() {
+            Err(io::Error::last_os_error())
+        } else {
+            Ok(Handle(raw))
+        }
+    }
+
+    fn apply(pid: u32, resume: bool) -> Result<(), String> {
+        let handle = open(pid, PROCESS_SUSPEND_RESUME).map_err(|e| format!("OpenProcess({pid}): {e}"))?;
+        let status = unsafe { if resume { NtResumeProcess(handle.0) } else { NtSuspendProcess(handle.0) } };
+        if status >= 0 {
+            Ok(())
+        } else {
+            Err(format!("{} failed with NTSTATUS 0x{:08X}", if resume { "NtResumeProcess" } else { "NtSuspendProcess" }, status as u32))
+        }
+    }
+
+    pub fn suspend(pid: u32) -> Result<(), String> {
+        apply(pid, false)
+    }
+
+    pub fn resume(pid: u32) -> Result<(), String> {
+        apply(pid, true)
+    }
+
+    pub fn is_alive(pid: u32) -> bool {
+        let Ok(handle) = open(pid, PROCESS_QUERY_LIMITED_INFORMATION) else { return false };
+        let mut code = 0u32;
+        let ok = unsafe { GetExitCodeProcess(handle.0, &mut code) };
+        ok != 0 && code == STILL_ACTIVE
+    }
+
+    pub fn terminate(pid: u32) {
+        if let Ok(handle) = open(pid, PROCESS_TERMINATE) {
+            unsafe {
+                TerminateProcess(handle.0, 1);
+            }
         }
     }
 }
 
 #[cfg(not(windows))]
-fn terminate_pid(_pid: u32) {}
-
-const MODE_RUNNING: u8 = 0;
-const MODE_PAUSE: u8 = 1;
-const MODE_STOP: u8 = 2;
-
-const PROTOCOL_PREFIXES: &[&str] = &[
-    "frame=", "fps=", "stream_", "bitrate=", "total_size=", "out_time", "speed=", "progress=",
-    "dup_frames", "drop_frames", "packet=", "header_tags=", "trailer_tags=",
-];
-
-struct ActiveChild {
-    stdin: Option<ChildStdin>,
-    /// True for audio/video encoding children that honour a graceful `q`.
-    /// Final assembly is allowed to finish during a normal pause.
-    encode: bool,
+mod process_control {
+    // The shipping application is a native Windows build. Keep the engine
+    // compiling elsewhere, but never claim a pause that did not happen.
+    pub fn suspend(_pid: u32) -> Result<(), String> {
+        Err("process suspension is only implemented on Windows".into())
+    }
+    pub fn resume(_pid: u32) -> Result<(), String> {
+        Err("process suspension is only implemented on Windows".into())
+    }
+    pub fn is_alive(_pid: u32) -> bool {
+        false
+    }
+    pub fn terminate(_pid: u32) {}
 }
 
-struct EngineState {
-    session: PersistedSession,
+const MODE_RUNNING: u8 = 0;
+const MODE_PAUSED: u8 = 1;
+const MODE_STOP: u8 = 2;
+
+struct ActiveChild {
+    suspended: bool,
+}
+
+#[derive(Default)]
+struct ActiveSet {
+    children: HashMap<u32, ActiveChild>,
+    /// Total time this batch has spent frozen, excluding an ongoing pause.
+    frozen_total: Duration,
+    frozen_since: Option<Instant>,
+}
+
+impl ActiveSet {
+    fn frozen_now(&self) -> Duration {
+        self.frozen_total + self.frozen_since.map(|t| t.elapsed()).unwrap_or_default()
+    }
 }
 
 struct Shared {
     job: BatchJob,
     video_args: Vec<String>,
     mode: AtomicU8,
-    active: Mutex<HashMap<u32, ActiveChild>>,
-    state: Mutex<EngineState>,
+    /// Serializes every mode transition against child creation/registration.
+    /// While it is held, a child cannot slip between spawn and suspension.
+    active: Mutex<ActiveSet>,
+    /// Workers wait here while paused or while deciding whether to claim work.
+    gate: Condvar,
     order: Vec<usize>,
     next: AtomicUsize,
-    completed: AtomicUsize,
-    nonterminal: usize,
     work_root: PathBuf,
-    manifest: Option<PathBuf>,
     tx: Sender<WorkerEvent>,
 }
 
-/// Handle the UI keeps so it can pause or stop a running batch. Dropping it
-/// does not stop the workers; Stop/Pause are explicit, as before.
+/// Handle the UI keeps for the lifetime of a running or paused batch.
+/// Dropping it while work is unfinished stops all children and joins the
+/// coordinator, so closing the app cannot intentionally orphan a frozen
+/// encoder. Stop does not wait; completion is reported by `AllFinished`.
 pub struct BatchControl {
     shared: Arc<Shared>,
     join: Option<JoinHandle<()>>,
 }
 
-fn pause_grace() -> Duration {
-    let ms = std::env::var("AV1BC_PAUSE_GRACE_MS").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(12_000);
-    Duration::from_millis(ms.clamp(50, 120_000))
+fn lock_active(shared: &Arc<Shared>) -> MutexGuard<'_, ActiveSet> {
+    shared.active.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 impl BatchControl {
-    /// Ask the whole batch to pause at safe boundaries. No new tasks are
-    /// claimed. Every active audio/video encoder receives FFmpeg's graceful
-    /// `q`; final assembly is allowed to complete. A watchdog force-stops only
-    /// if graceful flushing hangs, and the engine then keeps the last closed
-    /// segment prefix.
-    pub fn pause(&self) {
-        if self
-            .shared
-            .mode
-            .compare_exchange(MODE_RUNNING, MODE_PAUSE, Ordering::SeqCst, Ordering::SeqCst)
-            .is_err()
-        {
-            return;
+    /// Freeze every live FFmpeg child and prevent workers from starting more.
+    /// Returns only after the suspend calls for the current batch have returned.
+    pub fn pause(&self) -> Result<(), String> {
+        let mut active = lock_active(&self.shared);
+        if self.shared.mode.load(Ordering::SeqCst) != MODE_RUNNING {
+            return Err("the batch is not running".into());
         }
-        send_q_to_all(&self.shared);
-        let shared = Arc::clone(&self.shared);
-        let grace = pause_grace();
-        std::thread::spawn(move || {
-            std::thread::sleep(grace);
-            if shared.mode.load(Ordering::SeqCst) == MODE_PAUSE {
-                terminate_active(&shared, |_| true);
+        // Holding `active` makes this transition atomic with respect to
+        // spawn_tracked: either that child is already in the map, or it will
+        // observe PAUSED and wait before spawning.
+        self.shared.mode.store(MODE_PAUSED, Ordering::SeqCst);
+        let mut suspended_now: Vec<u32> = Vec::new();
+        let mut failure: Option<String> = None;
+        for (pid, child) in active.children.iter_mut() {
+            if child.suspended {
+                continue;
             }
-        });
+            match process_control::suspend(*pid) {
+                Ok(()) => {
+                    child.suspended = true;
+                    suspended_now.push(*pid);
+                }
+                // The encoder may have exited naturally just before the click;
+                // its already-finished result is handled normally by its worker.
+                Err(_) if !process_control::is_alive(*pid) => {}
+                Err(err) => {
+                    failure = Some(err);
+                    break;
+                }
+            }
+        }
+        if let Some(err) = failure {
+            // All-or-nothing: never leave a half-frozen batch labelled Paused.
+            for pid in suspended_now {
+                if let Some(child) = active.children.get_mut(&pid) {
+                    let _ = process_control::resume(pid);
+                    child.suspended = false;
+                }
+            }
+            self.shared.mode.store(MODE_RUNNING, Ordering::SeqCst);
+            self.shared.gate.notify_all();
+            return Err(err);
+        }
+        active.frozen_since = Some(Instant::now());
+        Ok(())
     }
 
-    /// Stop immediately: kill every child, discard unfinished work.
+    /// Unfreeze the exact processes that `pause` suspended. No encoder is
+    /// restarted and no progress is recomputed.
+    pub fn resume(&self) -> Result<(), String> {
+        let mut active = lock_active(&self.shared);
+        if self.shared.mode.load(Ordering::SeqCst) != MODE_PAUSED {
+            return Err("the batch is not paused".into());
+        }
+        let mut resumed_now: Vec<u32> = Vec::new();
+        for (pid, child) in active.children.iter_mut() {
+            if !child.suspended {
+                continue;
+            }
+            match process_control::resume(*pid) {
+                Ok(()) => {
+                    child.suspended = false;
+                    resumed_now.push(*pid);
+                }
+                Err(_) if !process_control::is_alive(*pid) => {
+                    // It exited while frozen (for example it had already
+                    // finished flushing before the freeze): let its worker
+                    // deliver the normal terminal outcome.
+                    child.suspended = false;
+                }
+                Err(err) => {
+                    for pid in resumed_now {
+                        if let Some(child) = active.children.get_mut(&pid) {
+                            let _ = process_control::suspend(pid);
+                            child.suspended = true;
+                        }
+                    }
+                    return Err(err);
+                }
+            }
+        }
+        if let Some(since) = active.frozen_since.take() {
+            active.frozen_total += since.elapsed();
+        }
+        self.shared.mode.store(MODE_RUNNING, Ordering::SeqCst);
+        self.shared.gate.notify_all();
+        Ok(())
+    }
+
+    /// Stop immediately: terminate every child (including frozen ones) and
+    /// discard unfinished work. Already published outputs are never touched.
     pub fn stop(&self) {
+        let mut active = lock_active(&self.shared);
         self.shared.mode.store(MODE_STOP, Ordering::SeqCst);
-        terminate_active(&self.shared, |_| true);
+        self.shared.gate.notify_all();
+        let pids: Vec<u32> = active.children.keys().copied().collect();
+        for pid in pids {
+            process_control::terminate(pid);
+        }
+        // Workers still unregister normally after wait()/reader EOF.
+        let _ = &mut active;
     }
 
     pub fn is_stop_requested(&self) -> bool {
         self.shared.mode.load(Ordering::SeqCst) == MODE_STOP
     }
 
-    /// Wait for the coordinator to finish (used when quitting).
+    /// PIDs of the FFmpeg children currently owned by this batch. Stable
+    /// across pause/resume; empty after natural completion or stop cleanup.
+    pub fn active_pids(&self) -> Vec<u32> {
+        let mut pids: Vec<u32> = lock_active(&self.shared).children.keys().copied().collect();
+        pids.sort_unstable();
+        pids
+    }
+
+    /// Wait for the coordinator to finish. Does not itself request a stop.
     pub fn join(mut self) {
         if let Some(handle) = self.join.take() {
             let _ = handle.join();
@@ -191,56 +348,44 @@ impl BatchControl {
     }
 }
 
-fn send_q_to_all(shared: &Arc<Shared>) {
-    if let Ok(mut active) = shared.active.lock() {
-        for child in active.values_mut() {
-            if child.encode {
-                if let Some(stdin) = child.stdin.as_mut() {
-                    let _ = stdin.write_all(b"q\n");
-                    let _ = stdin.flush();
-                }
-            }
+impl Drop for BatchControl {
+    fn drop(&mut self) {
+        if let Some(handle) = self.join.take() {
+            self.stop();
+            let _ = handle.join();
         }
     }
 }
 
-fn send_q_one(shared: &Arc<Shared>, pid: u32) {
-    if let Ok(mut active) = shared.active.lock() {
-        if let Some(child) = active.get_mut(&pid) {
-            if child.encode {
-                if let Some(stdin) = child.stdin.as_mut() {
-                    let _ = stdin.write_all(b"q\n");
-                    let _ = stdin.flush();
-                }
+/// Spawn a tracked FFmpeg child. Waiting and spawning happen under the same
+/// lock pause uses, so after `pause()` returns no new encoding child can start
+/// until `resume()` releases the gate.
+fn spawn_tracked(shared: &Arc<Shared>, cmd: &mut Command) -> std::io::Result<Option<Child>> {
+    let mut active = lock_active(shared);
+    loop {
+        match shared.mode.load(Ordering::SeqCst) {
+            MODE_STOP => return Ok(None),
+            MODE_PAUSED => {
+                active = shared.gate.wait(active).unwrap_or_else(|e| e.into_inner());
             }
+            _ => break,
         }
     }
-}
-
-fn terminate_active(shared: &Arc<Shared>, which: impl Fn(&ActiveChild) -> bool) {
-    let pids: Vec<u32> = shared
-        .active
-        .lock()
-        .map(|map| map.iter().filter(|(_, c)| which(c)).map(|(pid, _)| *pid).collect())
-        .unwrap_or_default();
-    for pid in pids {
-        terminate_pid(pid);
-    }
-}
-
-fn register_child(shared: &Arc<Shared>, pid: u32, stdin: Option<ChildStdin>, encode: bool) {
-    if let Ok(mut active) = shared.active.lock() {
-        active.insert(pid, ActiveChild { stdin, encode });
-    }
-    if encode && shared.mode.load(Ordering::SeqCst) == MODE_PAUSE {
-        send_q_one(shared, pid);
-    }
+    let child = cmd.spawn()?;
+    active.children.insert(child.id(), ActiveChild { suspended: false });
+    Ok(Some(child))
 }
 
 fn unregister_child(shared: &Arc<Shared>, pid: u32) {
-    if let Ok(mut active) = shared.active.lock() {
-        active.remove(&pid);
-    }
+    lock_active(shared).children.remove(&pid);
+}
+
+/// Active wall time since `started`, with this batch's frozen intervals
+/// subtracted. Used for encoder-side ETA so a long pause does not count as
+/// extremely slow encoding.
+fn active_secs_since(shared: &Arc<Shared>, started: Instant, frozen_at_start: Duration) -> f64 {
+    let frozen_now = lock_active(shared).frozen_now();
+    started.elapsed().saturating_sub(frozen_now.saturating_sub(frozen_at_start)).as_secs_f64()
 }
 
 fn now_uid() -> String {
@@ -248,119 +393,50 @@ fn now_uid() -> String {
     format!("{:x}-{:x}", nanos, std::process::id())
 }
 
-fn manifest_override() -> Option<PathBuf> {
-    if let Some(custom) = std::env::var_os("AV1BC_SESSION") {
-        if !custom.is_empty() {
-            return Some(PathBuf::from(custom));
-        }
-    }
-    session::manifest_path()
+/// Private scratch tree beside the outputs, on the same volume as the final
+/// hard-link publication. `uid` keeps concurrently launched batches apart.
+fn work_root(output_dir: &str, uid: &str) -> PathBuf {
+    hidden_work_base(output_dir).join("work").join(uid)
 }
 
-fn fresh_session(job: &BatchJob, version: String) -> PersistedSession {
-    let uid = now_uid();
-    let root = session::work_root(&job.output_dir, &uid);
-    let mut tasks = Vec::with_capacity(job.sources.len());
-    for (slot, source) in job.sources.iter().enumerate() {
-        let final_path = job.finals[slot].clone();
-        let work_path = naming::unique_work_path(Path::new(&final_path)).to_string_lossy().into_owned();
-        let (source_len, source_mtime_ms) = fs::metadata(source).map(|m| (m.len(), session::mtime_ms(&m))).unwrap_or((0, 0));
-        tasks.push(SavedTask {
-            slot,
-            source: source.clone(),
-            final_path,
-            work_path,
-            work_dir: root.join(format!("task_{slot:04}")).to_string_lossy().into_owned(),
-            source_len,
-            source_mtime_ms,
-            duration: None,
-            state: SavedState::Pending,
-            checkpoint: TaskCheckpoint::default(),
-            detail: None,
-        });
-    }
-    PersistedSession {
-        schema: session::SCHEMA,
-        uid,
-        backend_key: job.backend_key.clone(),
-        quality: job.quality.key().to_string(),
-        resolution: job.resolution.key().to_string(),
-        name_mode: job.file_name_mode.key().to_string(),
-        concurrency: job.concurrency,
-        output_dir: job.output_dir.clone(),
-        ffmpeg_version: version,
-        active_ms: 0,
-        tasks,
-    }
+fn hidden_work_base(output_dir: &str) -> PathBuf {
+    Path::new(output_dir).join(".av1-batch-converter")
 }
 
-fn persist(shared: &Arc<Shared>) {
-    let Some(path) = &shared.manifest else { return };
-    let snapshot = match shared.state.lock() {
-        Ok(state) => state.session.clone(),
-        Err(_) => return,
-    };
-    let _ = session::save(path, &snapshot);
+struct Task {
+    slot: usize,
+    source: String,
+    final_path: String,
+    work_path: String,
+    work_dir: PathBuf,
 }
 
-fn task_slot(shared: &Arc<Shared>, slot: usize) -> SavedTask {
-    shared
-        .state
-        .lock()
-        .ok()
-        .and_then(|s| s.session.tasks.iter().find(|t| t.slot == slot).cloned())
-        .expect("batch slot exists")
+fn task_for(shared: &Arc<Shared>, slot: usize) -> Task {
+    let final_path = shared.job.finals[slot].clone();
+    let work_path = naming::unique_work_path(Path::new(&final_path)).to_string_lossy().into_owned();
+    let work_dir = shared.work_root.join(format!("task_{slot:04}"));
+    Task { slot, source: shared.job.sources[slot].clone(), final_path, work_path, work_dir }
 }
 
-fn update_task(shared: &Arc<Shared>, slot: usize, f: impl FnOnce(&mut SavedTask)) {
-    if let Ok(mut state) = shared.state.lock() {
-        if let Some(task) = state.session.tasks.iter_mut().find(|t| t.slot == slot) {
-            f(task);
-        }
-    }
-}
-
-/// Start a fresh batch, or resume one loaded from a paused/crashed session.
+/// Start a fresh in-memory batch. Pause/resume never cross a process restart.
 /// The returned receiver yields events until `AllFinished`.
-pub fn spawn_batch(mut job: BatchJob, resume: Option<PersistedSession>) -> (BatchControl, Receiver<WorkerEvent>) {
+pub fn spawn_batch(job: BatchJob) -> (BatchControl, Receiver<WorkerEvent>) {
     let (tx, rx) = mpsc::channel();
     let video_args = build_video_args(&job.backend_key, job.quality, job.resolution);
-    let manifest = manifest_override();
-    let session = match resume {
-        Some(saved) => {
-            // The manifest is authoritative for a paused batch: a setting
-            // changed in the sidebar while paused applies to the next batch.
-            job.file_name_mode = FileNameMode::from_key(&saved.name_mode).unwrap_or(job.file_name_mode);
-            saved
-        }
-        None => {
-            let version = ffmpeg_version(&job.ffmpeg);
-            fresh_session(&job, version)
-        }
-    };
-    let work_root = session::work_root(&session.output_dir, &session.uid);
-    let order: Vec<usize> = session
-        .tasks
-        .iter()
-        .filter(|t| matches!(t.state, SavedState::Pending | SavedState::Active))
-        .map(|t| t.slot)
-        .collect();
-    let nonterminal = order.len();
+    let uid = now_uid();
+    let work_root = work_root(&job.output_dir, &uid);
+    let order: Vec<usize> = (0..job.sources.len()).collect();
     let shared = Arc::new(Shared {
         job,
         video_args,
         mode: AtomicU8::new(MODE_RUNNING),
-        active: Mutex::new(HashMap::new()),
-        state: Mutex::new(EngineState { session }),
+        active: Mutex::new(ActiveSet::default()),
+        gate: Condvar::new(),
         order,
         next: AtomicUsize::new(0),
-        completed: AtomicUsize::new(0),
-        nonterminal,
         work_root,
-        manifest,
         tx,
     });
-    persist(&shared);
     let coordinator_shared = Arc::clone(&shared);
     let join = std::thread::spawn(move || {
         let shared = coordinator_shared;
@@ -374,39 +450,42 @@ pub fn spawn_batch(mut job: BatchJob, resume: Option<PersistedSession>) -> (Batc
         for handle in handles {
             let _ = handle.join();
         }
-        let mode = shared.mode.load(Ordering::SeqCst);
-        let stopped = mode == MODE_STOP;
-        let paused = mode == MODE_PAUSE && shared.completed.load(Ordering::SeqCst) < shared.nonterminal;
-        if stopped || !paused {
-            let _ = fs::remove_dir_all(&shared.work_root);
-            let base = Path::new(&shared.job.output_dir).join(".av1-batch-converter");
-            let _ = fs::remove_dir(base.join("work"));
-            let _ = fs::remove_dir(base);
-            if let Some(path) = &shared.manifest {
-                session::remove(path);
-            }
-        } else {
-            persist(&shared);
-        }
-        let _ = shared.tx.send(WorkerEvent::AllFinished {
-            batch_id: shared.job.batch_id,
-            stopped,
-            paused,
-        });
+        // Every worker has joined, so no child needs the workspace any more.
+        // Only our private work root and the .av1part files it names are
+        // removed; published outputs and user files are untouched.
+        let _ = fs::remove_dir_all(&shared.work_root);
+        let base = hidden_work_base(&shared.job.output_dir);
+        let _ = fs::remove_dir(base.join("work"));
+        let _ = fs::remove_dir(base);
+        let stopped = shared.mode.load(Ordering::SeqCst) == MODE_STOP;
+        let _ = shared.tx.send(WorkerEvent::AllFinished { batch_id: shared.job.batch_id, stopped });
     });
     (BatchControl { shared: Arc::clone(&shared), join: Some(join) }, rx)
 }
 
-fn worker_loop(shared: Arc<Shared>) {
+/// Claim the next task only while running. While paused every idle worker
+/// sleeps on the same gate the active encoders are frozen behind.
+fn claim_next(shared: &Arc<Shared>) -> Option<usize> {
+    let mut active = lock_active(shared);
     loop {
-        if shared.mode.load(Ordering::SeqCst) != MODE_RUNNING {
-            break;
+        match shared.mode.load(Ordering::SeqCst) {
+            MODE_STOP => return None,
+            MODE_PAUSED => {
+                active = shared.gate.wait(active).unwrap_or_else(|e| e.into_inner());
+            }
+            _ => {
+                let pos = shared.next.fetch_add(1, Ordering::SeqCst);
+                if pos >= shared.order.len() {
+                    return None;
+                }
+                return Some(shared.order[pos]);
+            }
         }
-        let pos = shared.next.fetch_add(1, Ordering::SeqCst);
-        if pos >= shared.order.len() {
-            break;
-        }
-        let slot = shared.order[pos];
+    }
+}
+
+fn worker_loop(shared: Arc<Shared>) {
+    while let Some(slot) = claim_next(&shared) {
         run_one(&shared, slot);
     }
 }
@@ -490,43 +569,37 @@ fn emit_finished(shared: &Arc<Shared>, slot: usize, outcome: FileOutcome) {
     let _ = shared.tx.send(WorkerEvent::FileFinished { batch_id: shared.job.batch_id, idx: slot, outcome });
 }
 
-fn mark_terminal(shared: &Arc<Shared>, slot: usize, state: SavedState, detail: Option<String>) {
-    update_task(shared, slot, |t| {
-        t.state = state;
-        t.detail = detail;
-    });
-    shared.completed.fetch_add(1, Ordering::SeqCst);
-    persist(shared);
-}
-
-fn cleanup_task_files(task: &SavedTask, output_dir: &str) {
+fn cleanup_task_files(task: &Task) {
     let _ = fs::remove_file(&task.work_path);
-    session::remove_work_dir(Path::new(&task.work_dir), output_dir);
+    let _ = fs::remove_dir_all(&task.work_dir);
 }
 
-fn fail_task(shared: &Arc<Shared>, task: &SavedTask, kind: FailKind, detail: String, row_detail: String) {
-    cleanup_task_files(task, &shared.job.output_dir);
-    mark_terminal(shared, task.slot, SavedState::Failed, Some(row_detail));
+fn fail_task(shared: &Arc<Shared>, task: &Task, kind: FailKind, detail: String) {
+    cleanup_task_files(task);
     emit_finished(shared, task.slot, FileOutcome::Failed { kind, detail });
 }
 
-fn paused_outcome(checkpoint: &TaskCheckpoint, total: Option<f64>) -> FileOutcome {
-    let pct = match total {
-        Some(t) if t > 0.0 && checkpoint.boundary > 0.0 => Some((checkpoint.boundary / t * 100.0).clamp(0.0, 100.0)),
-        _ => None,
-    };
-    FileOutcome::Paused { boundary: checkpoint.boundary, pct }
+fn canceled(shared: &Arc<Shared>, task: &Task) {
+    cleanup_task_files(task);
+    emit_finished(shared, task.slot, FileOutcome::Canceled);
 }
 
-fn emit_paused(shared: &Arc<Shared>, slot: usize, checkpoint: &TaskCheckpoint, total: Option<f64>) {
-    let saved_state = if checkpoint.boundary > 0.0 || checkpoint.audio_done { SavedState::Active } else { SavedState::Pending };
-    update_task(shared, slot, |t| {
-        t.checkpoint = checkpoint.clone();
-        t.state = saved_state;
-        t.duration = total.or(t.duration);
-    });
-    persist(shared);
-    emit_finished(shared, slot, paused_outcome(checkpoint, total));
+/// Tracked version of the short input scan so even this FFmpeg child is frozen
+/// with the rest. Returns None only when it could not be started or the batch
+/// was stopped before it could start.
+fn probe_tracked(shared: &Arc<Shared>, source: &str) -> Option<MediaInfo> {
+    let mut cmd = command_with_no_window(&shared.job.ffmpeg);
+    cmd.args(["-hide_banner", "-i", source]);
+    cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+    let mut child = spawn_tracked(shared, &mut cmd).ok()??;
+    let pid = child.id();
+    let mut lines = Vec::new();
+    if let Some(stderr) = child.stderr.take() {
+        lines = BufReader::new(stderr).lines().map_while(Result::ok).collect();
+    }
+    let _ = child.wait();
+    unregister_child(shared, pid);
+    Some(parse_media_banner(lines))
 }
 
 fn video_complete(total: Option<f64>, boundary: f64) -> bool {
@@ -536,397 +609,249 @@ fn video_complete(total: Option<f64>, boundary: f64) -> bool {
     }
 }
 
-/// Verify the saved checkpoint prefix. A missing, changed or truncated part
-/// invalidates it and everything after it; the returned checkpoint is what the
-/// encoder may safely continue from. Never trust file names in the manifest
-/// without checking they stay beneath this task's work folder.
-fn validated_checkpoint(task: &SavedTask) -> TaskCheckpoint {
-    let work_dir = Path::new(&task.work_dir);
-    let mut out = task.checkpoint.clone();
-    let audio_path = work_dir.join("audio.m4a");
-    if out.audio_absent {
-        // A confirmed video-only source never owns an audio.m4a. Do not let an
-        // unrelated leftover file turn the absent marker into an audio pass.
-        out.audio_done = false;
-        out.audio_bytes = 0;
-        let _ = fs::remove_file(&audio_path);
-    } else {
-        let audio_ok = out.audio_done
-            && out.audio_bytes > 0
-            && fs::metadata(&audio_path).map(|m| m.is_file() && m.len() == out.audio_bytes).unwrap_or(false);
-        if !audio_ok {
-            out.audio_done = false;
-            out.audio_bytes = 0;
-            let _ = fs::remove_file(&audio_path);
-        }
-    }
-    let mut kept: Vec<RunRecord> = Vec::new();
-    let mut boundary = 0.0f64;
-    for run in &out.runs {
-        if (run.global_start - boundary).abs() > 0.002 || run.parts.is_empty() || run.local_end <= 0.0 {
-            break;
-        }
-        let mut ok = true;
-        let mut prev_end = 0.0f64;
-        for part in &run.parts {
-            let rel = Path::new(&part.name);
-            let safe = !rel.is_absolute()
-                && rel.components().all(|c| matches!(c, std::path::Component::Normal(_)))
-                && !part.name.contains('\\');
-            let full = work_dir.join(rel);
-            let valid = safe
-                && (part.start - prev_end).abs() < 0.002
-                && part.end >= part.start
-                && fs::metadata(&full)
-                    .map(|m| m.is_file() && m.len() == part.bytes && m.len() > 0 && session::mtime_ms(&m) == part.mtime_ms)
-                    .unwrap_or(false);
-            if !valid {
-                ok = false;
-                break;
-            }
-            prev_end = part.end;
-        }
-        if !ok || (prev_end - run.local_end).abs() > 0.002 {
-            break;
-        }
-        boundary = run.global_start + run.local_end;
-        kept.push(run.clone());
-    }
-    out.runs = kept;
-    out.boundary = boundary;
-    out
+struct ClosedPart {
+    name: String,
+    end_time: f64,
 }
 
-/// Encode one file: verify/resume checkpoint, AAC once if needed, loop video
-/// runs until natural EOF or pause, then assemble and publish.
+/// Read only a contiguous, non-empty prefix of the closed segment list.
+fn closed_parts(list_path: &Path, run_dir: &Path, run_name: &str) -> Vec<ClosedPart> {
+    let Ok(text) = fs::read_to_string(list_path) else { return Vec::new() };
+    let mut parts = Vec::new();
+    let mut prev_end = 0.0f64;
+    for (name, start_t, end_t) in parse_segment_list(&text) {
+        if (start_t - prev_end).abs() > 0.002 || end_t <= start_t {
+            break;
+        }
+        let rel = Path::new(&name);
+        let safe = !rel.is_absolute()
+            && rel.components().all(|c| matches!(c, std::path::Component::Normal(_)))
+            && !name.contains('\\');
+        let full = run_dir.join(&name);
+        let Ok(meta) = fs::metadata(&full) else { break };
+        if !safe || !meta.is_file() || meta.len() == 0 {
+            break;
+        }
+        parts.push(ClosedPart { name: format!("{run_name}/{name}"), end_time: end_t });
+        prev_end = end_t;
+    }
+    parts
+}
+
+/// Encode one file: probe, AAC once if present, video, lossless assembly and
+/// publish. A frozen child simply stops producing output; its blocking reader
+/// and wait calls resume where they were, so there is no special paused path.
 fn run_one(shared: &Arc<Shared>, slot: usize) {
     let batch_id = shared.job.batch_id;
-    let task = task_slot(shared, slot);
+    let task = task_for(shared, slot);
     let _ = shared.tx.send(WorkerEvent::FileStarted { batch_id, idx: slot });
     if shared.mode.load(Ordering::SeqCst) == MODE_STOP {
-        emit_finished(shared, slot, FileOutcome::Canceled);
+        canceled(shared, &task);
         return;
     }
-    if shared.mode.load(Ordering::SeqCst) == MODE_PAUSE {
-        emit_paused(shared, slot, &task.checkpoint, task.duration);
+    if let Err(err) = fs::create_dir_all(&task.work_dir) {
+        let msg = format!("cannot create work folder {}: {err}", task.work_dir.display());
+        fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
         return;
     }
+    let audio_path = task.work_dir.join("audio.m4a");
 
-    // The source and the FFmpeg build must be the same ones the saved parts
-    // came from. Fresh tasks have no parts and pass trivially.
-    let has_saved_parts = !task.checkpoint.runs.is_empty() || task.checkpoint.audio_done;
-    if has_saved_parts {
-        let live_version = ffmpeg_version(&shared.job.ffmpeg);
-        let meta_ok = fs::metadata(&task.source)
-            .map(|m| m.is_file() && m.len() == task.source_len && session::mtime_ms(&m) == task.source_mtime_ms)
-            .unwrap_or(false);
-        if !meta_ok {
-            let msg = "source file is missing or changed since this batch started".to_string();
-            fail_task(shared, &task, FailKind::Exit(1), msg.clone(), msg);
-            return;
-        }
-        if live_version != shared.state.lock().map(|s| s.session.ffmpeg_version.clone()).unwrap_or_default() {
-            let msg = "FFmpeg changed since this batch started; saved segments cannot be joined safely".to_string();
-            fail_task(shared, &task, FailKind::Exit(1), msg.clone(), msg);
-            return;
-        }
-    }
-
-    let work_dir = PathBuf::from(&task.work_dir);
-    if let Err(err) = fs::create_dir_all(&work_dir) {
-        let msg = format!("cannot create work folder {}: {err}", work_dir.display());
-        fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg.clone(), msg);
+    // One input scan supplies both duration and whether an audio pass is
+    // needed. Video-only sources are valid and skip AAC completely.
+    let info = probe_tracked(shared, &task.source);
+    if shared.mode.load(Ordering::SeqCst) == MODE_STOP {
+        canceled(shared, &task);
         return;
     }
-    let audio_path = work_dir.join("audio.m4a");
-    let mut ckpt = validated_checkpoint(&task);
-
-    // One input scan supplies both the duration and whether an audio pass is
-    // needed at all. Sources with only a video stream are valid: asking FFmpeg
-    // to encode AAC from them fails with "Output file does not contain any
-    // stream", which used to reject silent clips before video encoding began.
-    let info = probe_media(&shared.job.ffmpeg, &task.source);
-    let total = task.duration.or_else(|| info.as_ref().and_then(|m| m.duration));
-    if !ckpt.audio_done {
-        if let Some(media) = &info {
-            ckpt.audio_absent = media.audio_streams == 0;
-        }
-    } else {
-        ckpt.audio_absent = false;
-    }
-    update_task(shared, slot, |t| {
-        t.duration = total;
-        t.state = SavedState::Active;
-        t.checkpoint = ckpt.clone();
-    });
-    persist(shared);
+    let total = info.as_ref().and_then(|m| m.duration);
+    let audio_absent = info.as_ref().map(|m| m.audio_streams == 0).unwrap_or(false);
 
     // ---------------------------------------------------------- audio once
-    if !ckpt.audio_absent && !ckpt.audio_done {
-        if shared.mode.load(Ordering::SeqCst) != MODE_RUNNING {
-            if shared.mode.load(Ordering::SeqCst) == MODE_STOP {
-                emit_finished(shared, slot, FileOutcome::Canceled);
-            } else {
-                emit_paused(shared, slot, &ckpt, total);
-            }
-            return;
-        }
+    if !audio_absent {
         let args = audio_command(&shared.job.ffmpeg, &task.source, shared.job.quality, &audio_path.to_string_lossy());
         let mut cmd = command_with_no_window(&args[0]);
         cmd.args(&args[1..]);
-        cmd.current_dir(&work_dir);
-        cmd.stdin(Stdio::piped()).stdout(Stdio::null()).stderr(Stdio::piped());
-        let mut child: Child = match cmd.spawn() {
-            Ok(c) => c,
+        cmd.current_dir(&task.work_dir);
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
+        let mut child = match spawn_tracked(shared, &mut cmd) {
+            Ok(Some(c)) => c,
+            Ok(None) => {
+                canceled(shared, &task);
+                return;
+            }
             Err(err) => {
-                let kind = if err.kind() == std::io::ErrorKind::NotFound {
-                    FailKind::SpawnMissing
-                } else {
-                    FailKind::SpawnOther(err.to_string())
-                };
-                fail_task(shared, &task, kind, String::new(), err.to_string());
+                let kind = if err.kind() == std::io::ErrorKind::NotFound { FailKind::SpawnMissing } else { FailKind::SpawnOther(err.to_string()) };
+                fail_task(shared, &task, kind, err.to_string());
                 return;
             }
         };
         let pid = child.id();
-        register_child(shared, pid, child.stdin.take(), true);
         let stderr_pipe = child.stderr.take();
         let err_thread = std::thread::spawn(move || stderr_pipe.map(read_all_lines).unwrap_or_default());
         let status = child.wait();
         unregister_child(shared, pid);
         let errs = err_thread.join().unwrap_or_default();
-        let mode = shared.mode.load(Ordering::SeqCst);
-        if mode == MODE_STOP {
-            let _ = fs::remove_file(&audio_path);
-            emit_finished(shared, slot, FileOutcome::Canceled);
+        if shared.mode.load(Ordering::SeqCst) == MODE_STOP {
+            canceled(shared, &task);
             return;
         }
         let code = status.ok().and_then(|s| s.code()).unwrap_or(-1);
         let audio_ok = fs::metadata(&audio_path).map(|m| m.len() > 0).unwrap_or(false);
-        if code == 0 && audio_ok {
-            let len = fs::metadata(&audio_path).map(|m| m.len()).unwrap_or(0);
-            ckpt.audio_done = true;
-            ckpt.audio_bytes = len;
-            update_task(shared, slot, |t| {
-                t.checkpoint = ckpt.clone();
-                t.state = SavedState::Active;
-            });
-            persist(shared);
-        } else if mode == MODE_PAUSE || code == 0 {
-            let _ = fs::remove_file(&audio_path);
-            emit_paused(shared, slot, &ckpt, total);
-            return;
-        } else {
-            let _ = fs::remove_file(&audio_path);
+        if code != 0 || !audio_ok {
             let detail = errs.join("\n").trim().to_string();
-            fail_task(shared, &task, FailKind::Exit(code), detail.clone(), detail);
+            let detail = if detail.is_empty() { format!("audio pass exited with code {code}") } else { detail };
+            fail_task(shared, &task, FailKind::Exit(code), detail);
             return;
         }
     }
 
-    // ------------------------------------------------------- resumable video
-    loop {
-        if shared.mode.load(Ordering::SeqCst) == MODE_STOP {
-            emit_finished(shared, slot, FileOutcome::Canceled);
+    // --------------------------------------------------------------- video
+    let run_name = "run_000";
+    let run_dir = task.work_dir.join(run_name);
+    if let Err(err) = fs::create_dir_all(&run_dir) {
+        let msg = format!("cannot create segment folder {}: {err}", run_dir.display());
+        fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
+        return;
+    }
+    let list_path = run_dir.join("list.csv");
+    let args = video_run_command(
+        &shared.job.ffmpeg,
+        &task.source,
+        &shared.video_args,
+        None,
+        &run_dir.to_string_lossy(),
+        &list_path.to_string_lossy(),
+    );
+    let mut cmd = command_with_no_window(&args[0]);
+    cmd.args(&args[1..]);
+    cmd.current_dir(&task.work_dir);
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = match spawn_tracked(shared, &mut cmd) {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            canceled(shared, &task);
             return;
         }
-        if video_complete(total, ckpt.boundary) && ckpt.boundary > 0.0 {
-            break;
-        }
-        if shared.mode.load(Ordering::SeqCst) == MODE_PAUSE {
-            emit_paused(shared, slot, &ckpt, total);
+        Err(err) => {
+            let kind = if err.kind() == std::io::ErrorKind::NotFound { FailKind::SpawnMissing } else { FailKind::SpawnOther(err.to_string()) };
+            fail_task(shared, &task, kind, err.to_string());
             return;
         }
-        let run_index = ckpt.next_run_index();
-        let run_name = format!("run_{run_index:03}");
-        let run_dir = work_dir.join(&run_name);
-        let _ = fs::remove_dir_all(&run_dir);
-        if let Err(err) = fs::create_dir_all(&run_dir) {
-            let msg = format!("cannot create segment folder: {err}");
-            fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg.clone(), msg);
-            return;
-        }
-        let list_path = run_dir.join("list.csv");
-        let start = if ckpt.boundary > 0.0 { Some(ckpt.boundary) } else { None };
-        let args = video_run_command(
-            &shared.job.ffmpeg,
-            &task.source,
-            &shared.video_args,
-            start,
-            &run_dir.to_string_lossy(),
-            &list_path.to_string_lossy(),
-        );
-        let mut cmd = command_with_no_window(&args[0]);
-        cmd.args(&args[1..]);
-        cmd.current_dir(&work_dir);
-        cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped());
-        let mut child: Child = match cmd.spawn() {
-            Ok(c) => c,
-            Err(err) => {
-                let kind = if err.kind() == std::io::ErrorKind::NotFound {
-                    FailKind::SpawnMissing
-                } else {
-                    FailKind::SpawnOther(err.to_string())
-                };
-                fail_task(shared, &task, kind, String::new(), err.to_string());
-                return;
-            }
-        };
-        let pid = child.id();
-        register_child(shared, pid, child.stdin.take(), true);
-        let stderr_pipe = child.stderr.take();
-        let stderr_thread = std::thread::spawn(move || stderr_pipe.map(read_all_lines).unwrap_or_default());
+    };
+    let pid = child.id();
+    let stderr_pipe = child.stderr.take();
+    let stderr_thread = std::thread::spawn(move || stderr_pipe.map(read_all_lines).unwrap_or_default());
 
-        let mut tracker = ProgressTracker::with_total(None);
-        let mut errors: Vec<String> = Vec::new();
-        let mut last_key: Option<i64> = None;
-        let mut smooth_eta: Option<f64> = None;
-        let started = Instant::now();
-        let boundary_start = ckpt.boundary;
-        if let Some(stdout) = child.stdout.take() {
-            let mut reader = BufReader::new(stdout);
-            let mut raw = Vec::new();
-            loop {
-                raw.clear();
-                match reader.read_until(b'\n', &mut raw) {
-                    Ok(0) => break,
-                    Ok(_) => {
-                        let text = String::from_utf8_lossy(&raw);
-                        let line = text.trim_end_matches(['\r', '\n']);
-                        let (_, local) = tracker.feed(line);
-                        if local > 0.0 || line.starts_with("out_time") {
-                            let global_pos = boundary_start + local;
-                            let pct = match total {
-                                Some(t) if t > 0.0 => Some((global_pos / t * 100.0).clamp(0.0, 100.0)),
+    let mut tracker = ProgressTracker::with_total(None);
+    let mut errors: Vec<String> = Vec::new();
+    let mut last_key: Option<i64> = None;
+    let mut smooth_eta: Option<f64> = None;
+    let started = Instant::now();
+    let frozen_at_start = lock_active(shared).frozen_now();
+    if let Some(stdout) = child.stdout.take() {
+        let mut reader = BufReader::new(stdout);
+        let mut raw = Vec::new();
+        loop {
+            raw.clear();
+            match reader.read_until(b'\n', &mut raw) {
+                Ok(0) => break,
+                Ok(_) => {
+                    let text = String::from_utf8_lossy(&raw);
+                    let line = text.trim_end_matches(['\r', '\n']);
+                    let (_, position) = tracker.feed(line);
+                    if position > 0.0 || line.starts_with("out_time") {
+                        let pct = match total {
+                            Some(t) if t > 0.0 => Some((position / t * 100.0).clamp(0.0, 100.0)),
+                            _ => None,
+                        };
+                        let key = (position * 10.0).round() as i64;
+                        if last_key != Some(key) {
+                            last_key = Some(key);
+                            let eta = match total {
+                                Some(t) if t > 0.0 && position > 0.0 => {
+                                    // Elapsed excludes frozen time so resuming does
+                                    // not make the remaining estimate explode.
+                                    let elapsed = active_secs_since(shared, started, frozen_at_start);
+                                    if elapsed > 0.05 {
+                                        let speed = position / elapsed;
+                                        let raw_eta = (t - position).max(0.0) / speed.max(1e-9);
+                                        let value = match smooth_eta {
+                                            Some(prev) if elapsed > 2.0 => prev * 0.65 + raw_eta * 0.35,
+                                            _ => raw_eta,
+                                        };
+                                        smooth_eta = Some(value);
+                                        Some(value)
+                                    } else {
+                                        None
+                                    }
+                                }
                                 _ => None,
                             };
-                            let key = (global_pos * 10.0).round() as i64;
-                            if last_key != Some(key) {
-                                last_key = Some(key);
-                                let eta = match total {
-                                    Some(t) if t > 0.0 && local > 0.0 => {
-                                        let elapsed = started.elapsed().as_secs_f64();
-                                        if elapsed > 0.05 {
-                                            let speed = local / elapsed;
-                                            let raw_eta = (t - global_pos).max(0.0) / speed.max(1e-9);
-                                            let value = match smooth_eta {
-                                                Some(prev) if elapsed > 2.0 => prev * 0.65 + raw_eta * 0.35,
-                                                _ => raw_eta,
-                                            };
-                                            smooth_eta = Some(value);
-                                            Some(value)
-                                        } else {
-                                            None
-                                        }
-                                    }
-                                    _ => None,
-                                };
-                                let _ = shared.tx.send(WorkerEvent::FileProgress {
-                                    batch_id,
-                                    idx: slot,
-                                    pct,
-                                    eta,
-                                    position: global_pos,
-                                });
-                            }
-                        } else if !line.is_empty()
-                            && !line.contains("Duration:")
-                            && !PROTOCOL_PREFIXES.iter().any(|p| line.starts_with(p))
-                        {
-                            errors.push(line.to_string());
+                            let _ = shared.tx.send(WorkerEvent::FileProgress {
+                                batch_id,
+                                idx: slot,
+                                pct,
+                                eta,
+                                position,
+                            });
                         }
+                    } else if !line.is_empty()
+                        && !line.contains("Duration:")
+                        && !PROTOCOL_PREFIXES.iter().any(|p| line.starts_with(p))
+                    {
+                        errors.push(line.to_string());
                     }
-                    Err(_) => break,
                 }
+                Err(_) => break,
             }
         }
-        let status = child.wait();
-        unregister_child(shared, pid);
-        let stderr_lines = stderr_thread.join().unwrap_or_default();
-        for line in &stderr_lines {
-            if !line.trim().is_empty() {
-                errors.push(line.clone());
-            }
-        }
-        let mode = shared.mode.load(Ordering::SeqCst);
-        let code = status.ok().and_then(|s| s.code()).unwrap_or(-1);
-
-        // Trust only a contiguous prefix of closed, non-empty segment files.
-        let mut parts: Vec<PartRecord> = Vec::new();
-        if let Ok(text) = fs::read_to_string(&list_path) {
-            let mut prev_end = 0.0f64;
-            for (name, start_t, end_t) in parse_segment_list(&text) {
-                if (start_t - prev_end).abs() > 0.002 || end_t <= start_t {
-                    break;
-                }
-                let full = run_dir.join(&name);
-                let Ok(meta) = fs::metadata(&full) else { break };
-                if !meta.is_file() || meta.len() == 0 {
-                    break;
-                }
-                parts.push(PartRecord {
-                    name: format!("{run_name}/{name}"),
-                    start: start_t,
-                    end: end_t,
-                    bytes: meta.len(),
-                    mtime_ms: session::mtime_ms(&meta),
-                });
-                prev_end = end_t;
-            }
-        }
-        let had_parts = !parts.is_empty();
-        if had_parts {
-            let local_end = parts.last().map(|p| p.end).unwrap_or(0.0);
-            ckpt.runs.push(RunRecord { index: run_index, global_start: boundary_start, local_end, parts });
-            ckpt.boundary = boundary_start + local_end;
-            update_task(shared, slot, |t| {
-                t.checkpoint = ckpt.clone();
-                t.state = SavedState::Active;
-            });
-            persist(shared);
-        }
-        if mode == MODE_STOP {
-            emit_finished(shared, slot, FileOutcome::Canceled);
-            return;
-        }
-        if mode == MODE_PAUSE {
-            if code == 0 && video_complete(total, ckpt.boundary) {
-                // It flushed all the way to the end: finishing is harmless and
-                // final assembly is explicitly allowed during a pause.
-                break;
-            }
-            emit_paused(shared, slot, &ckpt, total);
-            return;
-        }
-        if code != 0 {
-            let detail = errors.join("\n").trim().to_string();
-            fail_task(shared, &task, FailKind::Exit(code), detail.clone(), detail);
-            return;
-        }
-        if !had_parts {
-            let msg = "ffmpeg finished without producing a usable video segment".to_string();
-            fail_task(shared, &task, FailKind::Exit(code), msg.clone(), msg);
-            return;
-        }
-        // Exit code 0 without a pause request means natural EOF, regardless of
-        // whether the container duration was one rounding tick longer.
-        break;
     }
-
+    let status = child.wait();
+    unregister_child(shared, pid);
+    let stderr_lines = stderr_thread.join().unwrap_or_default();
+    for line in &stderr_lines {
+        if !line.trim().is_empty() {
+            errors.push(line.clone());
+        }
+    }
+    if shared.mode.load(Ordering::SeqCst) == MODE_STOP {
+        canceled(shared, &task);
+        return;
+    }
+    let code = status.ok().and_then(|s| s.code()).unwrap_or(-1);
+    if code != 0 {
+        let detail = errors.join("\n").trim().to_string();
+        fail_task(shared, &task, FailKind::Exit(code), detail);
+        return;
+    }
+    let parts = closed_parts(&list_path, &run_dir, run_name);
+    if parts.is_empty() {
+        let msg = "ffmpeg finished without producing a usable video segment".to_string();
+        fail_task(shared, &task, FailKind::Exit(code), msg);
+        return;
+    }
+    // Use the end of the validated contiguous prefix, never a later entry
+    // that `closed_parts` rejected.
+    let boundary: f64 = parts.last().map(|p| p.end_time).unwrap_or(0.0);
+    if !video_complete(total, boundary) && total.is_some() {
+        let msg = format!("encoded video ended early at {boundary:.3}s of {}s", total.unwrap_or(0.0));
+        fail_task(shared, &task, FailKind::Exit(code), msg);
+        return;
+    }
     // --------------------------------------------------- final assembly/publish
     let _ = shared.tx.send(WorkerEvent::FileFinalizing { batch_id, idx: slot });
     let mut concat = String::from("ffconcat version 1.0\n");
-    for part in ckpt.parts() {
-        concat.push_str(&format!("file '{}'\n", part.1.name));
+    for part in &parts {
+        concat.push_str(&format!("file '{}'\n", part.name));
     }
-    let concat_path = work_dir.join("video.ffconcat");
+    let concat_path = task.work_dir.join("video.ffconcat");
     if let Err(err) = fs::write(&concat_path, concat) {
         let msg = format!("cannot write concat list: {err}");
-        fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg.clone(), msg);
+        fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
         return;
     }
     let _ = fs::remove_file(&task.work_path);
-    let audio_for_output = if ckpt.audio_absent { None } else { Some(audio_path.to_string_lossy()) };
+    let audio_for_output = if audio_absent { None } else { Some(audio_path.to_string_lossy().into_owned()) };
     let args = finalize_command(
         &shared.job.ffmpeg,
         &concat_path.to_string_lossy(),
@@ -935,46 +860,41 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
     );
     let mut cmd = command_with_no_window(&args[0]);
     cmd.args(&args[1..]);
-    cmd.current_dir(&work_dir);
+    cmd.current_dir(&task.work_dir);
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
-    let mut child: Child = match cmd.spawn() {
-        Ok(c) => c,
+    let mut child = match spawn_tracked(shared, &mut cmd) {
+        Ok(Some(c)) => c,
+        Ok(None) => {
+            canceled(shared, &task);
+            return;
+        }
         Err(err) => {
-            let kind = if err.kind() == std::io::ErrorKind::NotFound {
-                FailKind::SpawnMissing
-            } else {
-                FailKind::SpawnOther(err.to_string())
-            };
-            fail_task(shared, &task, kind, String::new(), err.to_string());
+            let kind = if err.kind() == std::io::ErrorKind::NotFound { FailKind::SpawnMissing } else { FailKind::SpawnOther(err.to_string()) };
+            fail_task(shared, &task, kind, err.to_string());
             return;
         }
     };
     let pid = child.id();
-    register_child(shared, pid, None, false);
     let stderr_pipe = child.stderr.take();
     let err_thread = std::thread::spawn(move || stderr_pipe.map(read_all_lines).unwrap_or_default());
     let status = child.wait();
     unregister_child(shared, pid);
     let errs = err_thread.join().unwrap_or_default();
     if shared.mode.load(Ordering::SeqCst) == MODE_STOP {
-        let _ = fs::remove_file(&task.work_path);
-        emit_finished(shared, slot, FileOutcome::Canceled);
+        canceled(shared, &task);
         return;
     }
     let code = status.ok().and_then(|s| s.code()).unwrap_or(-1);
     let assembled_ok = code == 0 && fs::metadata(&task.work_path).map(|m| m.len() > 0).unwrap_or(false);
     if !assembled_ok {
         let detail = errs.join("\n").trim().to_string();
-        fail_task(shared, &task, FailKind::Exit(code), detail.clone(), detail);
+        fail_task(shared, &task, FailKind::Exit(code), detail);
         return;
     }
 
-    // Never overwrite. If the planned name was created by someone else while
-    // this task was encoding or paused, choose another free destination
-    // instead of throwing away finished work: Original mode numbers (2), (3)…;
-    // RandomSuffix mode keeps the base name and rolls a fresh letter suffix.
-    // Hard-link publication stays atomic, so even losing a race on the next
-    // candidate only causes another free-name lookup.
+    // Never overwrite. If the planned name was created by someone else,
+    // choose another free destination: Original numbers (2), (3)…;
+    // RandomSuffix rerolls four letters. Hard-link publication stays atomic.
     let mut actual_final = task.final_path.clone();
     let mut published = publish_finished(Path::new(&task.work_path), Path::new(&actual_final));
     let mut retries = 0usize;
@@ -992,28 +912,24 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
     }
     match published {
         Ok(()) => {
-            update_task(shared, slot, |t| {
-                t.final_path = actual_final.clone();
-                t.checkpoint = ckpt.clone();
-                t.state = SavedState::Done;
-                t.detail = None;
-            });
-            shared.completed.fetch_add(1, Ordering::SeqCst);
-            session::remove_work_dir(&work_dir, &shared.job.output_dir);
-            persist(shared);
+            let _ = fs::remove_dir_all(&task.work_dir);
             emit_finished(shared, slot, FileOutcome::Done { final_path: actual_final });
         }
         Err(err) => {
             let msg = err.to_string();
-            fail_task(shared, &task, FailKind::Replace(msg.clone()), String::new(), msg);
+            fail_task(shared, &task, FailKind::Replace(msg.clone()), msg);
         }
     }
 }
 
+const PROTOCOL_PREFIXES: &[&str] = &[
+    "frame=", "fps=", "stream_", "bitrate=", "total_size=", "out_time", "speed=", "progress=",
+    "dup_frames", "drop_frames", "packet=", "header_tags=", "trailer_tags=",
+];
+
 #[cfg(test)]
 mod tests {
-    use super::{publish_finished, validated_checkpoint};
-    use crate::session::{self, PartRecord, RunRecord, SavedState, SavedTask, TaskCheckpoint};
+    use super::publish_finished;
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -1066,83 +982,6 @@ mod tests {
         fs::write(&work, b"video").unwrap();
         publish_finished(&work, &fin).unwrap();
         assert_eq!(fs::read(&fin).unwrap(), b"video");
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    fn saved_task_with_part(dir: &std::path::Path, tamper: bool) -> SavedTask {
-        let run_dir = dir.join("run_000");
-        fs::create_dir_all(&run_dir).unwrap();
-        let part = run_dir.join("seg_00000.mp4");
-        fs::write(&part, b"video-bytes").unwrap();
-        let meta = fs::metadata(&part).unwrap();
-        let mtime = session::mtime_ms(&meta);
-        if tamper {
-            fs::write(&part, b"corrupted").unwrap();
-        }
-        SavedTask {
-            slot: 0,
-            source: String::new(),
-            final_path: String::new(),
-            work_path: String::new(),
-            work_dir: dir.to_string_lossy().into_owned(),
-            source_len: 0,
-            source_mtime_ms: 0,
-            duration: Some(10.0),
-            state: SavedState::Active,
-            checkpoint: TaskCheckpoint {
-                audio_done: false,
-                audio_absent: false,
-                audio_bytes: 0,
-                boundary: 4.0,
-                runs: vec![RunRecord {
-                    index: 0,
-                    global_start: 0.0,
-                    local_end: 4.0,
-                    parts: vec![PartRecord { name: "run_000/seg_00000.mp4".into(), start: 0.0, end: 4.0, bytes: meta.len(), mtime_ms: mtime }],
-                }],
-            },
-            detail: None,
-        }
-    }
-
-    #[test]
-    fn valid_checkpoint_survives_restart() {
-        let dir = scratch("ckpt-ok");
-        let task = saved_task_with_part(&dir, false);
-        let ckpt = validated_checkpoint(&task);
-        assert_eq!(ckpt.boundary, 4.0);
-        assert_eq!(ckpt.runs.len(), 1);
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn silent_checkpoint_survives_without_an_audio_file_or_an_absent_marker_is_not_invented() {
-        let dir = scratch("ckpt-silent");
-        let mut task = saved_task_with_part(&dir, false);
-        task.checkpoint.audio_absent = true;
-        task.checkpoint.audio_done = true;
-        let ckpt = validated_checkpoint(&task);
-        assert!(ckpt.audio_absent && !ckpt.audio_done, "absent marker stays authoritative");
-        assert_eq!(ckpt.boundary, 4.0, "video parts remain resumable");
-
-        let mut audio_task = saved_task_with_part(&dir, false);
-        audio_task.checkpoint.audio_done = true;
-        audio_task.checkpoint.audio_bytes = 10;
-        let ckpt = validated_checkpoint(&audio_task);
-        assert!(!ckpt.audio_absent && !ckpt.audio_done, "legacy manifests still require their audio track");
-        let _ = fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn changed_or_missing_parts_are_not_trusted() {
-        let dir = scratch("ckpt-bad");
-        let task = saved_task_with_part(&dir, true);
-        let ckpt = validated_checkpoint(&task);
-        assert_eq!(ckpt.boundary, 0.0);
-        assert!(ckpt.runs.is_empty());
-        fs::remove_dir_all(dir.join("run_000")).unwrap();
-        let ckpt = validated_checkpoint(&task);
-        assert_eq!(ckpt.boundary, 0.0);
         let _ = fs::remove_dir_all(dir);
     }
 }

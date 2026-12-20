@@ -504,10 +504,15 @@ impl ConverterApp {
                         painter.rect_filled(bg_rect, CornerRadius::same(9), p.row_hover);
                     }
 
-                    // Status-dependent badge colour.
+                    // Status-dependent badge colour. A claimed row is live amber only
+                    // while the batch runs; freezing the encoder turns it neutral
+                    // without touching the row's underlying Running state.
                     let status_snapshot = self.queue[idx].status.clone();
+                    let paused_row = matches!(status_snapshot, RowStatus::Running { .. })
+                        && self.batch.as_ref().map(|b| b.phase == BatchPhase::Paused).unwrap_or(false);
                     let (badge_fill, badge_border, badge_fg) = match &status_snapshot {
-                        RowStatus::Pending | RowStatus::Paused { .. } => (p.raised, p.line, p.muted),
+                        _ if paused_row => (p.raised, p.line, p.muted),
+                        RowStatus::Pending => (p.raised, p.line, p.muted),
                         RowStatus::Running { .. } => (p.accent_tint, p.accent_border, p.accent_text),
                         RowStatus::Done { .. } => (p.success_tint, p.success_border, p.success),
                         RowStatus::Failed { .. } => (p.danger_tint, p.danger_border, p.danger),
@@ -552,49 +557,16 @@ impl ConverterApp {
                             painter.text(pos2(rx_right, cy), Align2::RIGHT_CENTER, label, font, p.muted);
                             painter.circle_stroke(pos2(rx_right - lw - 9.0, cy), 3.5, Stroke::new(1.25, p.faint));
                         }
-                        RowStatus::Running { pct, eta, finalizing } => {
+                        RowStatus::Running { .. } if paused_row => {
+                            // Frozen in place, not saved to disk and not running:
+                            // no amber, animation or ETA. Show the position the
+                            // user saw when pause took effect, in neutral tones.
                             let displayed = self
                                 .batch
                                 .as_ref()
                                 .and_then(|b| b.item_ids.iter().position(|id| *id == self.queue[idx].id).and_then(|slot| b.displayed.get(slot).copied()))
                                 .unwrap_or(0.0) as f32;
-                            let frac = if pct.is_some() { displayed.clamp(0.0, 1.0) } else { 0.0 };
-                            let pct_text = format!("{}%", (frac * 100.0).floor() as i64);
-                            let saving = self
-                                .batch
-                                .as_ref()
-                                .map(|b| b.phase == BatchPhase::Pausing && !b.stopping && !*finalizing)
-                                .unwrap_or(false);
-                            let eta_text = if *finalizing {
-                                tr(lang, "finalizing_mp4").to_string()
-                            } else if saving {
-                                tr(lang, "saving_short").to_string()
-                            } else {
-                                match eta {
-                                    Some(e) => tf(lang, "eta_left", &[("eta", &progress::format_seconds(*e))]),
-                                    None => tr(lang, "measuring").to_string(),
-                                }
-                            };
-                            let pct_font = theme::font_display(15.5);
-                            let pct_w = painter.layout_no_wrap(pct_text.clone(), pct_font.clone(), Color32::WHITE).size().x;
-                            painter.text(pos2(rx0, rect.top() + 16.0), Align2::LEFT_CENTER, pct_text, pct_font, p.accent_text);
-                            let eta_font = theme::font(11.0);
-                            let eta_shown = self.elide(&painter, &eta_text, &eta_font, right_w - pct_w - 10.0);
-                            painter.text(pos2(rx_right, rect.top() + 16.5), Align2::RIGHT_CENTER, eta_shown, eta_font, p.muted);
-                            let track = Rect::from_min_size(pos2(rx0, rect.top() + 30.0), vec2(right_w, 4.0));
-                            let rr = CornerRadius::same(2);
-                            painter.rect_filled(track, rr, if p.dark { p.well } else { p.line });
-                            if frac > 0.0 {
-                                let fw = (track.width() * frac).min(track.width());
-                                let fill = Rect::from_min_size(track.min, vec2(fw, track.height()));
-                                painter.rect_filled(fill, rr, p.accent);
-                            }
-                        }
-                        RowStatus::Paused { pct } => {
-                            // Saved, not running: no live amber, no animation and
-                            // no ETA. Paper-coloured numeral + neutral glyph/text
-                            // and a static taupe fill at the exact saved boundary.
-                            let frac = pct.map(|v| (v / 100.0).clamp(0.0, 1.0)).unwrap_or(0.0) as f32;
+                            let frac = displayed.clamp(0.0, 1.0);
                             let pct_text = format!("{}%", (frac * 100.0).floor() as i64);
                             let pct_font = theme::font_display(15.5);
                             let pct_w = painter.layout_no_wrap(pct_text.clone(), pct_font.clone(), Color32::WHITE).size().x;
@@ -615,6 +587,37 @@ impl ConverterApp {
                                 let fw = (track.width() * frac).min(track.width());
                                 let fill = Rect::from_min_size(track.min, vec2(fw, track.height()));
                                 painter.rect_filled(fill, rr, p.muted);
+                            }
+                        }
+                        RowStatus::Running { pct, eta, finalizing } => {
+                            let displayed = self
+                                .batch
+                                .as_ref()
+                                .and_then(|b| b.item_ids.iter().position(|id| *id == self.queue[idx].id).and_then(|slot| b.displayed.get(slot).copied()))
+                                .unwrap_or(0.0) as f32;
+                            let frac = if pct.is_some() { displayed.clamp(0.0, 1.0) } else { 0.0 };
+                            let pct_text = format!("{}%", (frac * 100.0).floor() as i64);
+                            let eta_text = if *finalizing {
+                                tr(lang, "finalizing_mp4").to_string()
+                            } else {
+                                match eta {
+                                    Some(e) => tf(lang, "eta_left", &[("eta", &progress::format_seconds(*e))]),
+                                    None => tr(lang, "measuring").to_string(),
+                                }
+                            };
+                            let pct_font = theme::font_display(15.5);
+                            let pct_w = painter.layout_no_wrap(pct_text.clone(), pct_font.clone(), Color32::WHITE).size().x;
+                            painter.text(pos2(rx0, rect.top() + 16.0), Align2::LEFT_CENTER, pct_text, pct_font, p.accent_text);
+                            let eta_font = theme::font(11.0);
+                            let eta_shown = self.elide(&painter, &eta_text, &eta_font, right_w - pct_w - 10.0);
+                            painter.text(pos2(rx_right, rect.top() + 16.5), Align2::RIGHT_CENTER, eta_shown, eta_font, p.muted);
+                            let track = Rect::from_min_size(pos2(rx0, rect.top() + 30.0), vec2(right_w, 4.0));
+                            let rr = CornerRadius::same(2);
+                            painter.rect_filled(track, rr, if p.dark { p.well } else { p.line });
+                            if frac > 0.0 {
+                                let fw = (track.width() * frac).min(track.width());
+                                let fill = Rect::from_min_size(track.min, vec2(fw, track.height()));
+                                painter.rect_filled(fill, rr, p.accent);
                             }
                         }
                         // Finished rows live in the completed list below.
@@ -645,19 +648,20 @@ impl ConverterApp {
                         self.focus_idx = Some(idx);
                     }
 
-                    let row_resp = match &status_snapshot {
-                        RowStatus::Paused { pct: Some(p) } => {
-                            let tip = tf(lang, "paused_tooltip", &[("pct", &format!("{}", p.floor() as i64))]);
-                            let full = if name_truncated || path_truncated { format!("{tip}\n{source_path}") } else { tip };
-                            row_resp.on_hover_text(full)
-                        }
-                        _ => {
-                            if name_truncated || path_truncated {
-                                row_resp.on_hover_text(source_path.clone())
-                            } else {
-                                row_resp
-                            }
-                        }
+                    let row_resp = if paused_row {
+                        let displayed = self
+                            .batch
+                            .as_ref()
+                            .and_then(|b| b.item_ids.iter().position(|id| *id == self.queue[idx].id).and_then(|slot| b.displayed.get(slot).copied()))
+                            .unwrap_or(0.0) as f32;
+                        let pct = (displayed.clamp(0.0, 1.0) * 100.0).floor() as i64;
+                        let tip = tf(lang, "paused_tooltip", &[("pct", &pct.to_string())]);
+                        let full = if name_truncated || path_truncated { format!("{tip}\n{source_path}") } else { tip };
+                        row_resp.on_hover_text(full)
+                    } else if name_truncated || path_truncated {
+                        row_resp.on_hover_text(source_path.clone())
+                    } else {
+                        row_resp
                     };
 
                     // Right-click menu: everything the pending queue answers to.
