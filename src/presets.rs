@@ -1,11 +1,10 @@
 //! Encoder backends, quality tiers and output resolution presets.
 //!
-//! Every ffmpeg argument here is byte-for-byte the same as the Python 1.0.2
-//! implementation. `tests/core.rs` locks them down.
+//! Video arguments are byte-for-byte the same as the Python 1.0.2
+//! implementation. `tests/core.rs` locks them down. AAC audio follows the
+//! quality tier; 1.0.2 fixed it at 128k, which is still the Medium value.
 
-pub const COMMON_ARGS: &[&str] = &[
-    "-g", "240", "-movflags", "+faststart", "-c:a", "aac", "-b:a", "128k",
-];
+pub const COMMON_ARGS: &[&str] = &["-g", "240", "-movflags", "+faststart"];
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Quality {
@@ -176,6 +175,29 @@ pub fn backend_by_key(key: &str) -> Option<&'static Backend> {
     ENCODER_BACKENDS.iter().find(|b| b.key == key)
 }
 
+/// AAC audio bitrate in kbps for one quality tier. Audio follows the tier:
+/// High gets a clearer track, Low a lighter one; Medium keeps the original 128.
+pub fn audio_kbps(quality: Quality) -> &'static str {
+    match quality {
+        Quality::High => "192",
+        Quality::Medium => "128",
+        Quality::Low => "96",
+    }
+}
+
+/// Full ffmpeg tail shared by every backend at one quality tier: the common
+/// GOP/container flags followed by AAC audio at the tier's bitrate.
+pub fn common_tail(quality: Quality) -> Vec<String> {
+    let mut tail: Vec<String> = COMMON_ARGS.iter().map(|s| s.to_string()).collect();
+    tail.extend([
+        "-c:a".to_string(),
+        "aac".to_string(),
+        "-b:a".to_string(),
+        format!("{}k", audio_kbps(quality)),
+    ]);
+    tail
+}
+
 /// Encoder arguments for one quality tier; unknown keys fall back to medium.
 pub fn quality_args(backend: &Backend, quality: Quality) -> &'static [&'static str] {
     match quality {
@@ -206,7 +228,7 @@ pub fn build_ffmpeg_args(backend_key: &str, quality: Quality, resolution: Resolu
         args.push("-vf".into());
         args.push(vf);
     }
-    args.extend(COMMON_ARGS.iter().map(|s| s.to_string()));
+    args.extend(common_tail(quality));
     args
 }
 

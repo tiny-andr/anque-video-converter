@@ -13,7 +13,7 @@ use eframe::egui::{
 
 use crate::ffmpeg::FfmpegSource;
 use crate::i18n::{tf, tr, Lang};
-use crate::presets::{backend_by_key, build_ffmpeg_args, knob_summary, scale_filter, Backend, Quality, Resolution, COMMON_ARGS, ENCODER_BACKENDS};
+use crate::presets::{audio_kbps, backend_by_key, build_ffmpeg_args, common_tail, knob_summary, scale_filter, Backend, Quality, Resolution, ENCODER_BACKENDS};
 use crate::theme::{self, Palette, ThemeKind};
 use crate::update::{self, ReleaseManifest, UpdateReport, UpdateStage, UpdaterEvent};
 use crate::worker::{BatchControl, BatchJob, FailKind, FileOutcome, WorkerEvent};
@@ -563,11 +563,13 @@ impl ConverterApp {
         let lang = self.lang;
         let codec = tf(lang, "log_encoder_codec", &[("codec", backend.codec)]);
         let qargs = build_ffmpeg_args(backend.key, self.quality, Resolution::Source);
-        // Only the encoder-specific arguments, not the common tail.
+        // The tier's whole tail: common flags plus the AAC audio flags.
+        let tail = common_tail(self.quality);
+        // Only the encoder-specific arguments, not the tail.
         let specific: Vec<String> = qargs
             .iter()
             .skip(2)
-            .take(qargs.len().saturating_sub(2 + COMMON_ARGS.len()))
+            .take(qargs.len().saturating_sub(2 + tail.len()))
             .cloned()
             .collect();
         let qtext = specific.join(" ");
@@ -586,7 +588,7 @@ impl ConverterApp {
             None => tf(lang, "log_resolution_source", &[]),
         };
         let rline = tf(lang, "log_resolution", &[("value", &value)]);
-        let cline = tf(lang, "log_common_args", &[("args", &COMMON_ARGS.join(" "))]);
+        let cline = tf(lang, "log_common_args", &[("args", &tail.join(" "))]);
         for line in [codec, qline, rline, cline] {
             self.log(line, LogTone::Normal);
         }

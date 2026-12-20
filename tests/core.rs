@@ -479,6 +479,39 @@ fn strings(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| s.to_string()).collect()
 }
 
+/// The full tail after the video/scale arguments: common flags, then AAC at
+/// the tier's bitrate. Written out literally so the tests pin the real values.
+fn tail(quality: Quality) -> Vec<String> {
+    let bitrate = match quality {
+        Quality::High => "192k",
+        Quality::Medium => "128k",
+        Quality::Low => "96k",
+    };
+    strings(&["-g", "240", "-movflags", "+faststart", "-c:a", "aac", "-b:a", bitrate])
+}
+
+#[test]
+fn aac_bitrate_follows_the_quality_tier() {
+    assert_eq!(audio_kbps(Quality::High), "192");
+    assert_eq!(audio_kbps(Quality::Medium), "128");
+    assert_eq!(audio_kbps(Quality::Low), "96");
+    for backend in ENCODER_BACKENDS {
+        for quality in Quality::ALL {
+            let full = build_ffmpeg_args(backend.key, quality, Resolution::Source);
+            assert!(full.ends_with(&tail(quality)), "{} {quality:?}: {full:?}", backend.key);
+            // Audio is encoded once with ffmpeg's built-in AAC encoder at one
+            // bitrate; nothing overrides it earlier in the argument list.
+            assert_eq!(full.iter().filter(|a| *a == "-c:a").count(), 1);
+            assert_eq!(full.iter().filter(|a| *a == "-b:a").count(), 1);
+        }
+    }
+    // Only Medium keeps the 1.0.2 audio bitrate.
+    assert_eq!(tail(Quality::Medium), strings(COMMON_ARGS).into_iter().chain(strings(&["-c:a", "aac", "-b:a", "128k"])).collect::<Vec<_>>());
+    assert_eq!(common_tail(Quality::High), tail(Quality::High));
+    assert_eq!(common_tail(Quality::Medium), tail(Quality::Medium));
+    assert_eq!(common_tail(Quality::Low), tail(Quality::Low));
+}
+
 #[test]
 fn medium_is_the_old_setting_unchanged() {
     let original: &[(&str, &[&str])] = &[
@@ -493,7 +526,7 @@ fn medium_is_the_old_setting_unchanged() {
         assert_eq!(quality_args(backend, Quality::Medium), *args);
         let mut expected = vec!["-c:v".to_string(), backend.codec.to_string()];
         expected.extend(strings(args));
-        expected.extend(strings(COMMON_ARGS));
+        expected.extend(tail(Quality::Medium));
         let full = build_ffmpeg_args(key, Quality::Medium, Resolution::Source);
         assert_eq!(full, expected);
         assert!(!full.contains(&"-vf".to_string()));
@@ -519,14 +552,14 @@ fn high_and_low_arguments_per_backend() {
             assert_eq!(quality_args(backend, quality), args, "{key} {quality:?}");
             let mut expected = vec!["-c:v".to_string(), backend.codec.to_string()];
             expected.extend(strings(args));
-            expected.extend(strings(COMMON_ARGS));
+            expected.extend(tail(quality));
             assert_eq!(build_ffmpeg_args(key, quality, Resolution::Source), expected);
         }
     }
 }
 
 #[test]
-fn only_the_quality_knob_moves_between_tiers() {
+fn only_the_video_quality_knob_moves_between_tiers() {
     let knobs = ["-cq", "-qp_i", "-qp_p", "-global_quality", "-crf"];
     for backend in ENCODER_BACKENDS {
         let medium = quality_args(backend, Quality::Medium);
@@ -563,7 +596,7 @@ fn unknown_quality_falls_back_to_medium() {
         assert_eq!(build_ffmpeg_args(backend.key, Quality::Medium, Resolution::Source), {
             let mut expected = vec!["-c:v".to_string(), backend.codec.to_string()];
             expected.extend(strings(quality_args(backend, Quality::Medium)));
-            expected.extend(strings(COMMON_ARGS));
+            expected.extend(tail(Quality::Medium));
             expected
         });
     }
@@ -588,10 +621,10 @@ fn default_and_order_of_resolutions() {
 }
 
 #[test]
-fn source_keeps_the_exact_old_arguments() {
+fn source_keeps_the_exact_arguments_without_a_filter() {
     assert_eq!(scale_filter(Resolution::Source), None);
     let mut expected = strings(&["-c:v", "libaom-av1", "-cpu-used", "6", "-crf", "24"]);
-    expected.extend(strings(COMMON_ARGS));
+    expected.extend(tail(Quality::High));
     assert_eq!(build_ffmpeg_args("cpu_aom", Quality::High, Resolution::Source), expected);
 }
 
@@ -610,10 +643,10 @@ fn quality_and_resolution_combine() {
     let full = build_ffmpeg_args("nvidia", Quality::Low, Resolution::Fhd1080);
     let mut expected = strings(&["-c:v", "av1_nvenc", "-preset", "p7", "-rc", "vbr", "-cq", "34", "-b:v", "0", "-tune", "hq", "-vf"]);
     expected.push(scale_filter(Resolution::Fhd1080).unwrap());
-    expected.extend(strings(COMMON_ARGS));
+    expected.extend(tail(Quality::Low));
     assert_eq!(full, expected);
     assert_eq!(full.iter().filter(|a| *a == "-vf").count(), 1);
-    assert!(full.ends_with(&strings(COMMON_ARGS)));
+    assert!(full.ends_with(&tail(Quality::Low)));
 }
 
 #[test]

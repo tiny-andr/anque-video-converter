@@ -42,7 +42,7 @@ The destination defaults to `%USERPROFILE%\Videos`; type or choose another folde
 - Every encode is written to a nearby `<final>.av1part` file first. Only a complete encode is published to its final name, and publishing never replaces an existing file.
 - A failure or **Stop** removes the partial file. Canceled and not-yet-started items stay in the pending queue with the neutral **Pending** mark; failed attempts move to Completed as **Failed** (the error is kept there for inspection and retry). Successful rows in Completed are never submitted again by Start.
 - Settings are applied as a snapshot when **Start** is pressed. Changing encoder, quality, or resolution during a batch is allowed and is labelled **Next batch**; the running batch keeps its original parameters. The output folder planned for a new batch is latched when it starts; editing the destination mid-run applies to files added afterwards.
-- Fixed media settings: AV1 video, AAC audio at 128 kbps, MP4 container with fast start. Existing settings from older versions are read from `%APPDATA%\av1_batch_converter.json`.
+- Media settings: AV1 video, AAC audio whose bitrate follows the quality tier (High 192 kbps, Medium 128 kbps, Low 96 kbps), MP4 container with fast start. Existing settings from older versions are read from `%APPDATA%\av1_batch_converter.json`.
 
 ## Version and updates
 

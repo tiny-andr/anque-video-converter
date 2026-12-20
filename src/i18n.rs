@@ -212,7 +212,7 @@ strings! {
     "drop_overlay_title" => { en: "Release to add to the queue", zh: "松开鼠标，加入队列", ja: "ドロップしてキューに追加" },
     "drop_overlay_sub" => { en: "Video files, folders and list.txt are accepted", zh: "支持视频文件、文件夹和 list.txt", ja: "動画ファイル、フォルダ、list.txt に対応" },
     "target_format" => { en: "Target format", zh: "目标格式", ja: "出力フォーマット" },
-    "target_codec_desc" => { en: "AV1 video · AAC 128 kbps audio · MP4 container", zh: "AV1 视频 · AAC 128 kbps 音频 · MP4 容器", ja: "AV1 ビデオ · AAC 128 kbps 音声 · MP4 コンテナ" },
+    "target_codec_desc" => { en: "AV1 video · AAC {kbps} kbps audio · MP4 container", zh: "AV1 视频 · AAC {kbps} kbps 音频 · MP4 容器", ja: "AV1 ビデオ · AAC {kbps} kbps 音声 · MP4 コンテナ" },
     "format_av1_blurb" => { en: "Next-generation codec, roughly half the size of H.264 at the same quality.", zh: "新一代编码，同画质下体积约为 H.264 的一半。", ja: "次世代コーデック。同じ画質なら H.264 の約半分のサイズ。" },
     "encoder_section" => { en: "Acceleration", zh: "编码加速", ja: "エンコード支援" },
     "probing" => { en: "Checking encoders…", zh: "正在检测编码器…", ja: "エンコーダーを確認中…" },

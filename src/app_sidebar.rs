@@ -67,7 +67,8 @@ impl ConverterApp {
                 icons::arrow_right(&painter, arrow, p.label_dim, 1.8);
                 painter.text(pos2(arrow.right() + 9.0, y + 28.0), Align2::LEFT_CENTER, "MP4", theme::font_display(17.0), p.label_dim);
                 let desc_font = theme::font(11.0);
-                let desc = self.elide(&painter, tr(lang, "target_codec_desc"), &desc_font, w - 32.0);
+                let desc = tf(lang, "target_codec_desc", &[("kbps", audio_kbps(self.quality))]);
+                let desc = self.elide(&painter, &desc, &desc_font, w - 32.0);
                 painter.text(pos2(x + 16.0, y + 53.0), Align2::LEFT_CENTER, desc, desc_font, p.label_dim);
                 y += 68.0 + 16.0;
 
