@@ -58,6 +58,13 @@ pub fn play(p: &Painter, r: Rect, color: Color32, _w: f32) {
     p.add(egui::Shape::convex_polygon(pts, color, Stroke::NONE));
 }
 
+/// Two rounded upright bars: a quiet pause mark matching the transport icons.
+pub fn pause(p: &Painter, r: Rect, color: Color32, _w: f32) {
+    let radius = (r.width() * 0.065).max(1.0) as u8;
+    bar(p, r, 0.22, 0.18, 0.40, 0.82, color, radius as f32);
+    bar(p, r, 0.60, 0.18, 0.78, 0.82, color, radius as f32);
+}
+
 pub fn stop(p: &Painter, r: Rect, color: Color32, _w: f32) {
     let radius = (r.width() * 0.14).max(1.5) as u8;
     let square = Rect::from_center_size(r.center(), Vec2::splat(r.width() * 0.56));

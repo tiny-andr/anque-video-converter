@@ -16,7 +16,7 @@ A focused Windows desktop app that batch-converts videos to AV1. Version 1.0.3 i
 - **Output resolution presets.** Source keeps the frame untouched. 4K, 1080P, and 720P only scale down, preserve the aspect ratio, and keep dimensions even; they never upscale a smaller source.
 - **Parallel conversion.** One to sixteen files at a time. Each running file gets its own percentage, smooth time estimate, and progress bar.
 - **A batch ruler.** The footer shows overall progress, the parameters latched at Start, the elapsed time, and a large time-left readout. Press **Stop** to end the batch immediately.
-- **Inline diagnosis.** A failed file becomes a red row in the Completed list; click **Failed** to expand its ffmpeg error in place. The log drawer also opens automatically on failure and can be copied, cleared or hidden.
+- **Inline diagnosis and a separate log window.** A failed file becomes a red row in the Completed list; click **Failed** to expand its ffmpeg error in place, and the header's log button shows an error dot. **Show log** opens a separate native window with timestamped entries. Drag to select any text and press Ctrl+C to copy just that selection, or use **Copy all logs** for the whole log. Closing the window never stops the batch or discards history.
 - **Workspace conveniences.** In the pending queue: Ctrl/Shift multi-select, Ctrl+A, Delete, arrow/Home/End navigation, right-click actions and double-click to reveal a source. In Completed: click **Completed** on a successful row (or right-click → **Show output file**) to reveal the output in Explorer, expand a failure to read its error, or retry a failed row from its context menu.
 - **Three languages, two themes.** 简体中文 / 日本語 / English and a warm dark theme with a light alternative. Both follow the saved choice; language follows Windows on first launch.
 - **Visible version, one-click upgrade.** The title bar always shows the current version. A static version manifest is read in the background at launch; when a newer release exists, an amber “Update v… available” pill appears. Click it to download, verify and install; the app restarts and shows the upgrade result with release notes in the active language. If anything fails, the current version stays in place and you can retry.
@@ -33,12 +33,16 @@ ffmpeg is resolved in this order: `ffmpeg\ffmpeg.exe` beside the app → the emb
 
 The destination defaults to `%USERPROFILE%\Videos`; type or choose another folder in **Save to**, and the choice is remembered. Originals are never renamed, changed, or deleted.
 
-| Source | Output name |
-| --- | --- |
-| Anything other than `.mp4` (`.mkv`, `.mov`, `.webm`, …) | `<name>.mp4` |
-| A `.mp4` source | `<name>.av1.mp4` |
-| Name already taken | `<name> (2).mp4`, then `(3)`, … |
+**File name** in Output settings offers two modes. Original name is the default and no longer inserts `.av1`: the source's main name is kept and the extension becomes `.mp4` (`ep.mp4` → `ep.mp4`, `ep.mkv` → `ep.mp4`). The other mode adds a hyphen and four random lowercase English letters from `a`–`z` only.
 
+| Mode | Output name |
+| --- | --- |
+| Original name | `<name>.mp4` |
+| 4-letter random suffix | `<name>-abcd.mp4` (each letter independently random, never digits or symbols) |
+| Original name already taken | `<name> (2).mp4`, then `(3)`, … |
+| Random suffix already taken | Draw four fresh letters again; never overwrite and never turn it into `(2)` |
+
+- **Same-folder protection.** If the output folder is the same folder as the source of any unfinished task in the queue (pending, running or paused — completed history does not count), the whole batch is forced to the 4-letter random suffix mode. Original name is greyed out and cannot be clicked; hover it to see why. Moving the output folder elsewhere, or finishing/removing those queued tasks, makes Original name selectable again, but the selection does **not** switch back by itself — click Original name if you want it. Folder comparison on Windows ignores letter case, slash direction and a trailing separator.
 - Every encode is written to a nearby `<final>.av1part` file first. Only a complete encode is published to its final name, and publishing never replaces an existing file.
 - A failure or **Stop** removes the partial file. Canceled and not-yet-started items stay in the pending queue with the neutral **Pending** mark; failed attempts move to Completed as **Failed** (the error is kept there for inspection and retry). Successful rows in Completed are never submitted again by Start.
 - Settings are applied as a snapshot when **Start** is pressed. Changing encoder, quality, or resolution during a batch is allowed and is labelled **Next batch**; the running batch keeps its original parameters. The output folder planned for a new batch is latched when it starts; editing the destination mid-run applies to files added afterwards.

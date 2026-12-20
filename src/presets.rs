@@ -43,6 +43,43 @@ impl Quality {
     }
 }
 
+/// How finished files are named inside the chosen output folder. Original is
+/// the plain `<source base>.mp4`; RandomSuffix appends a hyphen and four
+/// lowercase letters. The effective mode can be forced to RandomSuffix while
+/// the output folder is also the source folder of an unfinished task.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileNameMode {
+    Original,
+    RandomSuffix,
+}
+
+impl FileNameMode {
+    pub const ALL: [FileNameMode; 2] = [FileNameMode::Original, FileNameMode::RandomSuffix];
+    pub const DEFAULT: FileNameMode = FileNameMode::Original;
+
+    pub fn key(self) -> &'static str {
+        match self {
+            FileNameMode::Original => "original",
+            FileNameMode::RandomSuffix => "random_suffix",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "original" => Some(FileNameMode::Original),
+            "random_suffix" => Some(FileNameMode::RandomSuffix),
+            _ => None,
+        }
+    }
+
+    pub fn label_key(self) -> &'static str {
+        match self {
+            FileNameMode::Original => "file_name_original",
+            FileNameMode::RandomSuffix => "file_name_random_suffix",
+        }
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Resolution {
     Source,
@@ -230,6 +267,34 @@ pub fn build_ffmpeg_args(backend_key: &str, quality: Quality, resolution: Resolu
     }
     args.extend(common_tail(quality));
     args
+}
+
+/// Video-only arguments for a resumable encode run. Same codec, rate-control
+/// arguments and resize filter as [`build_ffmpeg_args`], plus the fixed GOP
+/// length. Audio is encoded once separately; `faststart` belongs to the final
+/// remux, so neither appears in an intermediate video segment.
+pub fn build_video_args(backend_key: &str, quality: Quality, resolution: Resolution) -> Vec<String> {
+    let backend = backend_by_key(backend_key).unwrap_or(&ENCODER_BACKENDS[0]);
+    let mut args: Vec<String> = vec!["-c:v".into(), backend.codec.into()];
+    args.extend(quality_args(backend, quality).iter().map(|s| s.to_string()));
+    if let Some(vf) = scale_filter(resolution) {
+        args.push("-vf".into());
+        args.push(vf);
+    }
+    args.extend(["-g".into(), "240".into()]);
+    args
+}
+
+/// Arguments for the one uninterrupted AAC pass. The bitrate follows the
+/// quality tier through [`audio_kbps`], the same value as the classic tail.
+pub fn audio_encode_args(quality: Quality) -> Vec<String> {
+    vec![
+        "-vn".into(),
+        "-c:a".into(),
+        "aac".into(),
+        "-b:a".into(),
+        format!("{}k", audio_kbps(quality)),
+    ]
 }
 
 /// The rate-control knob for one tier, as a short human label for the UI.

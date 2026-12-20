@@ -1,4 +1,4 @@
-// Included in app.rs: the pending queue, the completed list, empty state and log drawer.
+// Included in app.rs: the pending queue, the completed list, empty state and the floating log window.
 
 /// Height of the slim section bar above the completed list.
 const COMPLETED_HEADER_H: f32 = 28.0;
@@ -261,12 +261,10 @@ impl ConverterApp {
             y += banner_h + 12.0;
         }
 
-        // Bottom region: pending queue and completed list, plus the log drawer when open.
+        // The queue column belongs to the queue and history alone. The log is
+        // a separate native window, so neither trough ever loses height to it.
         let bottom = area.bottom() - 12.0;
-        let avail_h = (bottom - y).max(80.0);
-        let log_h = if self.show_log { (avail_h * 0.32).clamp(108.0, 184.0) } else { 0.0 };
-        let lists_bottom = if self.show_log { bottom - log_h - 12.0 } else { bottom };
-        let region_bottom = lists_bottom.max(y + 60.0);
+        let region_bottom = bottom.max(y + 60.0);
         let region_h = (region_bottom - y).max(60.0);
         let inner_w = (w - 2.0).max(10.0);
 
@@ -299,11 +297,6 @@ impl ConverterApp {
             painter.text(completed_rect.center(), Align2::CENTER_CENTER, tr(lang, "completed_empty"), theme::font(12.0), p.faint);
         } else {
             self.draw_completed_rows(ui, ctx, completed_rect, actions);
-        }
-
-        if self.show_log {
-            let log_rect = Rect::from_min_max(pos2(x0, lists_bottom + 12.0), pos2(right, bottom));
-            self.draw_log(ui, ctx, log_rect, actions);
         }
     }
 
@@ -514,7 +507,7 @@ impl ConverterApp {
                     // Status-dependent badge colour.
                     let status_snapshot = self.queue[idx].status.clone();
                     let (badge_fill, badge_border, badge_fg) = match &status_snapshot {
-                        RowStatus::Pending => (p.raised, p.line, p.muted),
+                        RowStatus::Pending | RowStatus::Paused { .. } => (p.raised, p.line, p.muted),
                         RowStatus::Running { .. } => (p.accent_tint, p.accent_border, p.accent_text),
                         RowStatus::Done { .. } => (p.success_tint, p.success_border, p.success),
                         RowStatus::Failed { .. } => (p.danger_tint, p.danger_border, p.danger),
@@ -559,7 +552,7 @@ impl ConverterApp {
                             painter.text(pos2(rx_right, cy), Align2::RIGHT_CENTER, label, font, p.muted);
                             painter.circle_stroke(pos2(rx_right - lw - 9.0, cy), 3.5, Stroke::new(1.25, p.faint));
                         }
-                        RowStatus::Running { pct, eta } => {
+                        RowStatus::Running { pct, eta, finalizing } => {
                             let displayed = self
                                 .batch
                                 .as_ref()
@@ -567,9 +560,20 @@ impl ConverterApp {
                                 .unwrap_or(0.0) as f32;
                             let frac = if pct.is_some() { displayed.clamp(0.0, 1.0) } else { 0.0 };
                             let pct_text = format!("{}%", (frac * 100.0).floor() as i64);
-                            let eta_text = match eta {
-                                Some(e) => tf(lang, "eta_left", &[("eta", &progress::format_seconds(*e))]),
-                                None => tr(lang, "measuring").to_string(),
+                            let saving = self
+                                .batch
+                                .as_ref()
+                                .map(|b| b.phase == BatchPhase::Pausing && !b.stopping && !*finalizing)
+                                .unwrap_or(false);
+                            let eta_text = if *finalizing {
+                                tr(lang, "finalizing_mp4").to_string()
+                            } else if saving {
+                                tr(lang, "saving_short").to_string()
+                            } else {
+                                match eta {
+                                    Some(e) => tf(lang, "eta_left", &[("eta", &progress::format_seconds(*e))]),
+                                    None => tr(lang, "measuring").to_string(),
+                                }
                             };
                             let pct_font = theme::font_display(15.5);
                             let pct_w = painter.layout_no_wrap(pct_text.clone(), pct_font.clone(), Color32::WHITE).size().x;
@@ -584,6 +588,33 @@ impl ConverterApp {
                                 let fw = (track.width() * frac).min(track.width());
                                 let fill = Rect::from_min_size(track.min, vec2(fw, track.height()));
                                 painter.rect_filled(fill, rr, p.accent);
+                            }
+                        }
+                        RowStatus::Paused { pct } => {
+                            // Saved, not running: no live amber, no animation and
+                            // no ETA. Paper-coloured numeral + neutral glyph/text
+                            // and a static taupe fill at the exact saved boundary.
+                            let frac = pct.map(|v| (v / 100.0).clamp(0.0, 1.0)).unwrap_or(0.0) as f32;
+                            let pct_text = format!("{}%", (frac * 100.0).floor() as i64);
+                            let pct_font = theme::font_display(15.5);
+                            let pct_w = painter.layout_no_wrap(pct_text.clone(), pct_font.clone(), Color32::WHITE).size().x;
+                            painter.text(pos2(rx0, rect.top() + 16.0), Align2::LEFT_CENTER, pct_text, pct_font, p.text);
+                            let label = tr(lang, "paused");
+                            let label_font = theme::font(11.0);
+                            let lw = painter.layout_no_wrap(label.to_string(), label_font.clone(), Color32::WHITE).size().x;
+                            let label_room = right_w - pct_w - 10.0;
+                            if lw + 15.0 <= label_room {
+                                painter.text(pos2(rx_right, rect.top() + 16.5), Align2::RIGHT_CENTER, label, label_font, p.muted);
+                                let glyph = Rect::from_center_size(pos2(rx_right - lw - 10.0, rect.top() + 16.5), Vec2::splat(10.0));
+                                icons::pause(&painter, glyph, p.muted, 1.0);
+                            }
+                            let track = Rect::from_min_size(pos2(rx0, rect.top() + 30.0), vec2(right_w, 4.0));
+                            let rr = CornerRadius::same(2);
+                            painter.rect_filled(track, rr, if p.dark { p.well } else { p.line });
+                            if frac > 0.0 {
+                                let fw = (track.width() * frac).min(track.width());
+                                let fill = Rect::from_min_size(track.min, vec2(fw, track.height()));
+                                painter.rect_filled(fill, rr, p.muted);
                             }
                         }
                         // Finished rows live in the completed list below.
@@ -614,7 +645,20 @@ impl ConverterApp {
                         self.focus_idx = Some(idx);
                     }
 
-                    let row_resp = if name_truncated || path_truncated { row_resp.on_hover_text(source_path.clone()) } else { row_resp };
+                    let row_resp = match &status_snapshot {
+                        RowStatus::Paused { pct: Some(p) } => {
+                            let tip = tf(lang, "paused_tooltip", &[("pct", &format!("{}", p.floor() as i64))]);
+                            let full = if name_truncated || path_truncated { format!("{tip}\n{source_path}") } else { tip };
+                            row_resp.on_hover_text(full)
+                        }
+                        _ => {
+                            if name_truncated || path_truncated {
+                                row_resp.on_hover_text(source_path.clone())
+                            } else {
+                                row_resp
+                            }
+                        }
+                    };
 
                     // Right-click menu: everything the pending queue answers to.
                     let busy = self.is_busy();
@@ -964,93 +1008,112 @@ impl ConverterApp {
         let _ = ctx;
     }
 
-    fn draw_log(&mut self, ui: &mut Ui, ctx: &egui::Context, rect: Rect, actions: &mut Vec<Action>) {
+    /// The conversion log as a complete native window: a quiet toolbar over
+    /// scrollable lamp-black paper, every entry led by its local wall-clock
+    /// time. Rendered through egui's immediate viewport (a real top-level
+    /// window with its own focus, taskbar slot and close button), never into
+    /// the main window's queue column.
+    fn draw_log_window(&mut self, ui: &mut Ui, actions: &mut Vec<Action>) {
         let p = self.pal.clone();
         let lang = self.lang;
+        let full = ui.max_rect();
         let painter = ui.painter().clone();
-        painter.rect_filled(rect, CornerRadius::same(12), p.well);
-        painter.rect_stroke(rect, CornerRadius::same(12), Stroke::new(1.0, p.line), StrokeKind::Inside);
 
-        // Drawer header.
-        let header = Rect::from_min_max(rect.min, pos2(rect.right(), rect.top() + 34.0));
-        painter.hline(header.x_range().shrink(1.0), header.bottom() - 0.5, Stroke::new(1.0, p.line));
+        // Keep the secondary HWND's native title bar in step with the app's
+        // light/dark choice. Fonts and palette are already global to egui.
+        if self.log_native_theme != Some(self.theme) {
+            let native = match self.theme {
+                ThemeKind::Dark => egui::SystemTheme::Dark,
+                ThemeKind::Light => egui::SystemTheme::Light,
+            };
+            ui.ctx().send_viewport_cmd(ViewportCommand::SetTheme(native));
+            self.log_native_theme = Some(self.theme);
+        }
+
+        painter.rect_filled(full, CornerRadius::ZERO, p.well);
+
+        // Window toolbar: count on the left, the two log actions on the right.
+        let header = Rect::from_min_max(full.min, pos2(full.right(), full.top() + 52.0));
+        painter.rect_filled(header, CornerRadius::ZERO, p.bar);
+        painter.hline(header.x_range(), header.bottom() - 0.5, Stroke::new(1.0, p.line));
+        painter.hline(header.x_range(), header.top() + 0.5, Stroke::new(1.0, with_alpha(p.accent, if p.dark { 0.10 } else { 0.0 })));
         let hcy = header.center().y;
-        let hx = header.left() + 14.0;
-        icons::list(&painter, Rect::from_center_size(pos2(hx + 7.0, hcy), Vec2::splat(13.0)), p.muted, 1.4);
+        let hx = header.left() + 22.0;
+        icons::list(&painter, Rect::from_center_size(pos2(hx + 7.0, hcy), Vec2::splat(15.0)), p.muted, 1.5);
         let count = self.log.len();
         let title = format!("{}  ·  {}", tr(lang, "log_title"), count);
-        painter.text(pos2(hx + 20.0, hcy), Align2::LEFT_CENTER, title, theme::font_semibold(12.0), p.muted);
+        painter.text(pos2(hx + 25.0, hcy), Align2::LEFT_CENTER, title, theme::font_semibold(13.5), p.text);
 
-        let small_font = theme::font_semibold(11.5);
-        let mut rx = header.right() - 8.0;
-        let close_r = Rect::from_center_size(pos2(rx - 15.0, hcy), vec2(30.0, 24.0));
-        rx -= 34.0;
-        let cr = ui.interact(close_r, Id::new("log_hide"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-        if cr.hovered() {
-            painter.rect_filled(close_r, CornerRadius::same(6), p.raised);
-        }
-        icons::chevron_down(&painter, Rect::from_center_size(close_r.center(), Vec2::splat(11.0)), if cr.hovered() { p.text } else { p.muted }, 1.6);
-        let cr = cr.on_hover_text(tr(lang, "hide_log"));
-        if cr.clicked() {
-            actions.push(Action::ToggleLog);
-        }
-
-        // Copy log.
+        let small_font = theme::font_semibold(12.0);
+        let mut rx = header.right() - 16.0;
         let copy_label = if self.copied_at.is_some() { tr(lang, "copied") } else { tr(lang, "copy_log") };
-        let cw = self.measure_button(ui, copy_label, Some(Icon::Copy), small_font.clone(), 9.0);
-        let copy_r = Rect::from_min_size(pos2(rx - cw, hcy - 12.0), vec2(cw, 24.0));
+        let cw = self.measure_button(ui, copy_label, Some(Icon::Copy), small_font.clone(), 11.0);
+        let copy_r = Rect::from_min_size(pos2(rx - cw, hcy - 15.0), vec2(cw, 30.0));
         rx -= cw + 4.0;
-        if self.button(ui, copy_r, Id::new("log_copy"), copy_label, Some(Icon::Copy), BtnKind::Ghost, !self.log.is_empty(), small_font.clone(), 6).1 {
+        if self.button(ui, copy_r, Id::new("log_window_copy"), copy_label, Some(Icon::Copy), BtnKind::Ghost, !self.log.is_empty(), small_font.clone(), 8).1 {
             actions.push(Action::CopyLog);
         }
-
-        // Clear log.
         let clear_label = tr(lang, "clear_log");
-        let clw = self.measure_button(ui, clear_label, None, small_font.clone(), 9.0);
-        let clear_r = Rect::from_min_size(pos2(rx - clw, hcy - 12.0), vec2(clw, 24.0));
-        if self.button(ui, clear_r, Id::new("log_clear"), clear_label, None, BtnKind::Ghost, !self.log.is_empty(), small_font, 6).1 {
+        let clw = self.measure_button(ui, clear_label, None, small_font.clone(), 11.0);
+        let clear_r = Rect::from_min_size(pos2(rx - clw, hcy - 15.0), vec2(clw, 30.0));
+        if self.button(ui, clear_r, Id::new("log_window_clear"), clear_label, None, BtnKind::Ghost, !self.log.is_empty(), small_font, 8).1 {
             actions.push(Action::ClearLog);
         }
 
-        // Scrollable monospace paper.
-        let body = Rect::from_min_max(pos2(rect.left() + 1.0, header.bottom() + 1.0), pos2(rect.right() - 1.0, rect.bottom() - 1.0));
+        // Monospace selectable log paper. The whole buffer is an egui read-only
+        // multiline TextEdit, so one drag can select a word, part of a line or
+        // several entries across lines, Ctrl+C copies exactly that selection,
+        // and Ctrl+A selects the whole log. A custom layouter keeps the
+        // timestamp tint and per-entry message tones while the buffer itself
+        // is plain text (`[HH:MM:SS] message`), the same text Copy all exports.
+        let body = Rect::from_min_max(pos2(full.left(), header.bottom() + 1.0), full.max);
         let stick = self.log_stick;
-        let lines: Vec<LogLine> = self.log.clone();
-        let wrap_w = (body.width() - 28.0).max(80.0);
+        let font = theme::font_mono(12.0);
+        let plain: String = self.log.iter().map(LogLine::plain).collect::<Vec<_>>().join("\n");
+        let mut text_ref: &str = plain.as_str();
+        let lines = &self.log;
+        let txt_palette = &p;
         ui.scope_builder(UiBuilder::new().max_rect(body), |ui| {
-            let mut sa = ScrollArea::vertical().id_salt("log_scroll").auto_shrink([false, false]);
+            let mut sa = ScrollArea::vertical().id_salt("log_window_scroll").auto_shrink([false, false]);
             if stick {
                 sa = sa.stick_to_bottom(true);
             }
             sa.show(ui, |ui| {
-                ui.add_space(6.0);
-                for line in &lines {
-                    let col = match line.tone {
-                        LogTone::Normal => p.muted,
-                        LogTone::Dim => p.faint,
-                        LogTone::Good => p.success,
-                        LogTone::Bad => p.danger,
-                        LogTone::Accent => p.accent_text,
-                    };
-                    let g = ui.painter().layout(line.text.clone(), theme::font_mono(11.5), col, wrap_w);
-                    let (r, _) = ui.allocate_exact_size(vec2(body.width(), g.size().y + 1.0), Sense::hover());
-                    ui.painter().galley(pos2(r.left() + 14.0, r.top()), g, col);
-                }
-                ui.add_space(6.0);
+                let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| {
+                    let mut job = egui::text::LayoutJob::default();
+                    job.wrap.max_width = wrap_width;
+                    job.keep_trailing_whitespace = true;
+                    let last = lines.len().saturating_sub(1);
+                    for (i, line) in lines.iter().enumerate() {
+                        let stamp_col = txt_palette.faint;
+                        let msg_col = match line.tone {
+                            LogTone::Normal => txt_palette.muted,
+                            LogTone::Dim => txt_palette.faint,
+                            LogTone::Good => txt_palette.success,
+                            LogTone::Bad => txt_palette.danger,
+                            LogTone::Accent => txt_palette.accent_text,
+                        };
+                        job.append(&format!("[{}] ", line.stamp), 0.0, egui::text::TextFormat::simple(font.clone(), stamp_col));
+                        job.append(&line.text, 0.0, egui::text::TextFormat::simple(font.clone(), msg_col));
+                        if i != last {
+                            job.append("\n", 0.0, egui::text::TextFormat::simple(font.clone(), stamp_col));
+                        }
+                    }
+                    debug_assert_eq!(job.text, buf.as_str(), "layout text must match selectable buffer");
+                    let _ = buf;
+                    ui.fonts_mut(|f| f.layout_job(job))
+                };
+                let editor = egui::TextEdit::multiline(&mut text_ref)
+                    .id(Id::new("log_window_selectable_text"))
+                    .frame(egui::Frame::NONE.inner_margin(egui::Margin::symmetric(22, 14)))
+                    .desired_width(f32::INFINITY)
+                    .font(font.clone())
+                    .text_color(p.muted)
+                    .cursor_at_end(false)
+                    .layouter(&mut layouter);
+                let _ = ui.add(editor);
             });
         });
-        // Soft top edge: when the log is scrolled to the newest line, the
-        // half-visible oldest line fades into the drawer instead of being cut.
-        let fade_h = 10.0f32;
-        let mut fade = egui::Mesh::default();
-        fade.colored_vertex(pos2(body.left(), body.top()), p.well);
-        fade.colored_vertex(pos2(body.right(), body.top()), p.well);
-        fade.colored_vertex(pos2(body.left(), body.top() + fade_h), with_alpha(p.well, 0.0));
-        fade.colored_vertex(pos2(body.right(), body.top() + fade_h), with_alpha(p.well, 0.0));
-        fade.add_triangle(0, 1, 2);
-        fade.add_triangle(2, 1, 3);
-        painter.add(egui::Shape::mesh(fade));
-        let _ = ctx;
     }
 }
 

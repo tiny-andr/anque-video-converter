@@ -13,6 +13,7 @@ impl ConverterApp {
         y += 18.0 + 6.0 + 26.0 * 5.0 + 12.0; // encoder header + five rows + gap
         y += 18.0 + 6.0 + 32.0 + 6.0 + 16.0 + 14.0; // quality
         y += 18.0 + 6.0 + 32.0 + 6.0 + 16.0 + 14.0; // resolution
+        y += 18.0 + 6.0 + 32.0 + 6.0 + 16.0 + 14.0; // file name
         y += 32.0 + 14.0; // parallel files
         y += 18.0 + 6.0 + 34.0; // save-to header + path well
         y += if self.output_path_valid() { 6.0 } else { 6.0 + 16.0 };
@@ -36,7 +37,7 @@ impl ConverterApp {
         let gutter = if content_h > inner.height() { 16.0 } else { 0.0 };
         let content_w = (inner.width() - gutter).max(120.0);
         let busy = self.is_busy();
-        let active = self.batch.as_ref().map(|b| (b.backend_key, b.quality, b.resolution));
+        let active = self.batch.as_ref().map(|b| (b.backend_key, b.quality, b.resolution, b.file_name_mode));
 
         ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
             ScrollArea::vertical().id_salt("settings_scroll").auto_shrink([false, false]).show(ui, |ui| {
@@ -78,7 +79,7 @@ impl ConverterApp {
                 if !self.probing_done {
                     let a = 0.55 + 0.45 * (0.5 + 0.5 * (time * 4.5).sin());
                     painter.text(pos2(x + w, y + 9.0), Align2::RIGHT_CENTER, tr(lang, "probing"), theme::font(11.5), with_alpha(p.accent_text, a));
-                } else if let Some((bk, _, _)) = active {
+                } else if let Some((bk, _, _, _)) = active {
                     if Some(bk) != self.selected_backend {
                         let badge = tr(lang, "next_batch_badge");
                         painter.text(pos2(x + w, y + 9.0), Align2::RIGHT_CENTER, badge, theme::font_semibold(11.0), p.accent_text);
@@ -173,7 +174,7 @@ impl ConverterApp {
                 // ---------------------------------------------------------- quality
                 painter.text(pos2(x, y + 9.0), Align2::LEFT_CENTER, tr(lang, "quality"), sec_font.clone(), p.muted);
                 let mut knob_right = x + w;
-                if let Some((bk, aq, _)) = active {
+                if let Some((bk, aq, _, _)) = active {
                     if aq != self.quality {
                         let badge = tr(lang, "next_batch_badge");
                         let bw = painter.layout_no_wrap(badge.to_string(), theme::font_semibold(11.0), Color32::WHITE).size().x;
@@ -229,7 +230,7 @@ impl ConverterApp {
                 // ---------------------------------------------------------- resolution
                 painter.text(pos2(x, y + 9.0), Align2::LEFT_CENTER, tr(lang, "resolution"), sec_font.clone(), p.muted);
                 let mut res_right = x + w;
-                if let Some((_, _, ar)) = active {
+                if let Some((_, _, ar, _)) = active {
                     if ar != self.resolution {
                         let badge = tr(lang, "next_batch_badge");
                         let bw = painter.layout_no_wrap(badge.to_string(), theme::font_semibold(11.0), Color32::WHITE).size().x;
@@ -277,6 +278,80 @@ impl ConverterApp {
                 let rdesc_font = theme::font(12.0);
                 let rdesc = self.elide(&painter, rdesc, &rdesc_font, w - 4.0);
                 painter.text(pos2(x + 2.0, y + 8.0), Align2::LEFT_CENTER, rdesc, rdesc_font, p.muted);
+                y += 16.0 + 14.0;
+
+                // ---------------------------------------------------------- file name
+                // Same hairline track + tonal selected cell as Resolution.
+                // Original is selectable only when no unfinished source lives
+                // in the output folder; the forced suffix state is materialised
+                // in the stored preference, so clearing the conflict merely
+                // re-enables Original without flipping the current choice back.
+                let name_blocked = self.original_file_name_blocked();
+                let effective_name_mode = self.effective_file_name_mode();
+                painter.text(pos2(x, y + 9.0), Align2::LEFT_CENTER, tr(lang, "file_name_section"), sec_font.clone(), p.muted);
+                if let Some((_, _, _, am)) = active {
+                    if am != effective_name_mode {
+                        let badge = tr(lang, "next_batch_badge");
+                        painter.text(pos2(x + w, y + 9.0), Align2::RIGHT_CENTER, badge, theme::font_semibold(11.0), p.accent_text);
+                    }
+                }
+                y += 18.0 + 6.0;
+                let seg = Rect::from_min_size(pos2(x, y), vec2(w, 32.0));
+                painter.rect_filled(seg, CornerRadius::same(9), p.well);
+                painter.rect_stroke(seg, CornerRadius::same(9), Stroke::new(1.0, p.line), StrokeKind::Inside);
+                let name_cell_w = (w - 6.0) / 2.0;
+                for (i, mode) in FileNameMode::ALL.iter().enumerate() {
+                    let cell = Rect::from_min_size(pos2(x + 3.0 + i as f32 * name_cell_w, y + 3.0), vec2(name_cell_w, 26.0));
+                    let content = tr(lang, mode.label_key());
+                    let disabled = *mode == FileNameMode::Original && name_blocked;
+                    let hit_r = Rect::from_center_size(cell.center(), vec2((cell.width() + 4.0).min(name_cell_w + 6.0), 26.0));
+                    let mut r = ui.interact(
+                        hit_r,
+                        Id::new(("seg_file_name", mode.key())),
+                        if disabled { Sense::hover() } else { Sense::click() },
+                    );
+                    if !disabled {
+                        r = r.on_hover_cursor(CursorIcon::PointingHand);
+                    }
+                    let active_cell = *mode == effective_name_mode;
+                    if active_cell {
+                        painter.rect_filled(cell, CornerRadius::same(7), p.accent_tint);
+                        painter.rect_stroke(cell, CornerRadius::same(7), Stroke::new(1.0, p.accent_border), StrokeKind::Inside);
+                        painter.text(cell.center(), Align2::CENTER_CENTER, content, theme::font_semibold(12.0), p.accent_text);
+                    } else {
+                        if !disabled && r.hovered() {
+                            painter.rect_filled(cell, CornerRadius::same(7), p.raised);
+                        }
+                        let fg = if disabled {
+                            p.disabled
+                        } else if r.hovered() {
+                            p.text
+                        } else {
+                            p.muted
+                        };
+                        painter.text(cell.center(), Align2::CENTER_CENTER, content, theme::font(12.0), fg);
+                    }
+                    if !disabled && r.has_focus() {
+                        painter.rect_stroke(cell.expand(1.0), CornerRadius::same(8), Stroke::new(1.5, p.accent), StrokeKind::Inside);
+                    }
+                    let clicked = !disabled && r.clicked();
+                    if disabled {
+                        let _ = r.on_hover_text(tr(lang, "file_name_original_blocked_tip"));
+                    } else if clicked {
+                        actions.push(Action::SetFileNameMode(*mode));
+                    }
+                }
+                y += 32.0 + 6.0;
+                let fdesc_key = if name_blocked {
+                    "file_name_desc_blocked"
+                } else if effective_name_mode == FileNameMode::Original {
+                    "file_name_desc_original"
+                } else {
+                    "file_name_desc_random_suffix"
+                };
+                let fdesc_font = theme::font(12.0);
+                let fdesc = self.elide(&painter, tr(lang, fdesc_key), &fdesc_font, w - 4.0);
+                painter.text(pos2(x + 2.0, y + 8.0), Align2::LEFT_CENTER, fdesc, fdesc_font, if name_blocked { p.accent_text } else { p.muted });
                 y += 16.0 + 14.0;
 
                 // ---------------------------------------------------------- parallel files

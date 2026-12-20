@@ -32,7 +32,7 @@ cargo test --offline
 | `src/ffmpeg.rs` | ffmpeg 定位与解包、版本、真实试跑探测、时长探测、隐藏控制台创建进程 |
 | `src/worker.rs` | 并发批次调度、逐文件运行、进度/ETA 事件、停止时终止进程、`.av1part` 清理、原子且不覆盖的发布 |
 | `src/progress.rs` | ffmpeg `-progress` 解析、`ProgressTracker`、时长/剩余时间/体积格式化 |
-| `src/naming.rs` | 输出扩展名、`.mp4 → .av1.mp4`、重名编号、`.av1part` 工作名、整批输出计划 |
+| `src/naming.rs` | 输出扩展名、`FileNameMode`（原文件名 / `-` + 4 位随机小写字母）、同目录冲突判定、随机抽字、不覆盖计划与发布后补名、`.av1part` 工作名 |
 | `src/settings.rs` | JSON 设置读写、校验与回退、`%APPDATA%` 路径与 `AV1BC_CONFIG` 覆盖 |
 | `src/i18n.rs` | 中 / 日 / 英全部界面与日志文案；`tf` 负责占位符 |
 | `src/theme.rs` | Safelight 暗房调色板（深/浅）、系统字体与 Bahnschrift 可变字重、egui 样式 |
@@ -73,11 +73,11 @@ cargo test --offline
 | CPU libaom | `libaom-av1` | `-cpu-used 6 -crf 30` | 24 | 36 |
 
 - 分辨率非“原始”时追加 `-vf scale=w='min({w},iw)':h='min({h},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos`，w/h 分别是 3840/2160、1920/1080、1280/720。未知后端键回退 nvidia（与旧实现一致）。
-- 输出命名：非 `.mp4` → `<stem>.mp4`；`.mp4` → `<stem>.av1.mp4`；已存在则从 ` (2)` 递增。大小写不敏感比较；输出目录为空时回退源目录（与旧版一致，并在日志提示原目录会接收输出）。原文件只读。
+- 输出命名（2026-12-21 起）：`Original` → `<stem>.mp4`，不再自动插 `.av1`，任何源扩展名都只保留主名并输出 `.mp4`；同目录或本批重名从 ` (2)` 递增。`RandomSuffix` → `<stem>-<4 位 a-z>.mp4`，用 `getrandom` 取系统随机字节、拒绝采样保证 26 个字母等概率，批内或磁盘撞名重新抽，不编号。任一未完成源（`queue`）的父目录与输出目录相同（Windows 忽略大小写、斜杠方向、末尾分隔符）时 `effective_file_name_mode` 强制 `RandomSuffix`；应用把存储选择改为 `random_suffix` 并保存，解除冲突只让原选项重新可选，不自动切回。`plan_outputs` 自己重新执行该门槛，发布时 `next_free_output_path` 按锁存模式编号或重抽；原文件只读，永不覆盖。
 
 ## 设置
 
-`%APPDATA%\av1_batch_converter.json`（或环境变量 `AV1BC_CONFIG` 指定的路径）保存 `output_dir`、`concurrency`、`encoder`、`quality`、`resolution`、`language`、`theme`。写入先 `.tmp` 再改名。加载时数字钳制到合法范围，损坏或未知值回退默认；保存的输出目录必须仍存在，否则用 `%USERPROFILE%\Videos`。编码器与旧版一样不跨重启恢复，而是每次启动重新探测后自动选择第一个可用项。界面中的输出路径输入有 550 ms 防抖保存。
+`%APPDATA%\av1_batch_converter.json`（或环境变量 `AV1BC_CONFIG` 指定的路径）保存 `output_dir`、`concurrency`、`encoder`、`quality`、`resolution`、`file_name_mode`（旧设置缺省为 `original`）、`language`、`theme`。写入先 `.tmp` 再改名。加载时数字钳制到合法范围，损坏或未知值回退默认；保存的输出目录必须仍存在，否则用 `%USERPROFILE%\Videos`。编码器与旧版一样不跨重启恢复，而是每次启动重新探测后自动选择第一个可用项。界面中的输出路径输入有 550 ms 防抖保存。
 
 ## 版本清单与发布
 

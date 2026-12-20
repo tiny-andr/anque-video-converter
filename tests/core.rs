@@ -7,10 +7,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use av1_batch_converter::ffmpeg::{ffmpeg_command, probe_duration};
+use av1_batch_converter::ffmpeg::{
+    audio_command, ffmpeg_command, finalize_command, parse_segment_list, probe_duration, video_run_command,
+};
 use av1_batch_converter::i18n::{tr, Lang, STRINGS};
 use av1_batch_converter::naming::{
-    default_output_name, plan_outputs, unique_output_path, unique_work_path, PART_SUFFIX,
+    effective_file_name_mode, next_free_output_path, original_name_blocked, original_output_name, plan_outputs, random_suffix,
+    suffixed_output_name, unique_output_path, unique_work_path, PART_SUFFIX,
 };
 use av1_batch_converter::presets::*;
 use av1_batch_converter::progress::*;
@@ -249,46 +252,78 @@ fn na_does_not_erase_the_last_position() {
 #[test]
 fn probe_duration_survives_a_missing_binary() {
     assert_eq!(probe_duration(r"C:\definitely\no\ffmpeg.exe", "x.mp4"), None);
+    assert_eq!(av1_batch_converter::ffmpeg::probe_media(r"C:\definitely\no\ffmpeg.exe", "x.mp4"), None);
 }
 
 // ------------------------------------------------------------------ naming
 
-#[test]
-fn plain_source_keeps_its_name() {
-    assert_eq!(default_output_name(r"D:\a\ep1.mkv", None), "ep1.mp4");
-    assert_eq!(default_output_name(r"D:\a\ep1.MOV", None), "ep1.mp4");
+fn original() -> FileNameMode {
+    FileNameMode::Original
+}
+
+fn random_suffix_mode() -> FileNameMode {
+    FileNameMode::RandomSuffix
+}
+
+fn random_suffix_plan_name(source: &str, output_dir: &str, mode: FileNameMode) -> String {
+    let plan = plan_outputs(&[source.to_string()], output_dir, mode);
+    Path::new(&plan[0].1).file_name().unwrap().to_string_lossy().into_owned()
+}
+
+fn split_four_letter_suffix(name: &str, base: &str) -> Option<String> {
+    let rest = name.strip_prefix(&format!("{base}-"))?;
+    let suffix = rest.strip_suffix(".mp4")?;
+    if suffix.len() == 4 && suffix.bytes().all(|b| b.is_ascii_lowercase()) {
+        Some(suffix.to_string())
+    } else {
+        None
+    }
 }
 
 #[test]
-fn mp4_source_never_overwrites_itself() {
-    assert_eq!(default_output_name(r"D:\a\ep1.mp4", None), "ep1.av1.mp4");
-    assert_eq!(default_output_name(r"D:\a\ep1.MP4", None), "ep1.av1.mp4");
+fn original_mode_keeps_the_source_main_name_as_plain_mp4() {
+    for source in [r"D:\a\ep1.mp4", r"D:\a\ep1.MP4", r"D:\a\ep1.mkv", r"D:\a\ep1.MOV", r"D:\a\ep1.webm", r"D:\a\ep1.m2ts"] {
+        let name = original_output_name(source);
+        assert_eq!(name, "ep1.mp4", "{source}");
+        assert!(!name.contains(".av1"), "the old automatic .av1 insert is gone: {source}");
+    }
+    assert_eq!(original_output_name("noext"), "noext.mp4");
+    assert_eq!(original_output_name(r"D:\a\旅行.final.mkv"), "旅行.final.mp4");
 }
 
 #[test]
-fn extension_is_replaced_not_appended() {
-    assert_eq!(default_output_name("clip.webm", None), "clip.mp4");
-    assert_eq!(default_output_name("clip.m2ts", None), "clip.mp4");
+fn random_suffix_uses_exactly_four_lowercase_ascii_letters() {
+    let mut seen = HashSet::new();
+    for _ in 0..512 {
+        let s = random_suffix();
+        assert_eq!(s.len(), 4);
+        assert!(s.bytes().all(|b| b.is_ascii_lowercase()), "not four lowercase ASCII letters: {s:?}");
+        seen.insert(s);
+    }
+    assert!(seen.len() > 400, "the OS random source should not repeat constantly ({} distinct draws)", seen.len());
+    assert_eq!(suffixed_output_name(r"D:\a\旅行.MP4", "abcd"), "旅行-abcd.mp4");
+    assert_eq!(suffixed_output_name("clip.webm", "zqjm"), "clip-zqjm.mp4");
 }
 
 #[test]
-fn name_without_extension() {
-    assert_eq!(default_output_name("noext", None), "noext.mp4");
+fn original_mode_outside_the_source_folder_no_longer_inserts_av1() {
+    let plan = plan_outputs(&[r"D:\a\ep.mp4".to_string()], r"E:\out", original());
+    assert_eq!(plan[0].1, r"E:\out\ep.mp4");
 }
 
 #[test]
-fn same_name_from_two_folders_gets_numbered() {
+fn same_name_from_two_folders_gets_numbered_without_av1() {
     let sources = vec![r"C:\one\ep.mp4".to_string(), r"D:\two\ep.mp4".to_string()];
-    let plan = plan_outputs(&sources, r"E:\out");
+    let plan = plan_outputs(&sources, r"E:\out", original());
     let get = |s: &str| plan.iter().find(|(src, _)| src == s).unwrap().1.clone();
-    assert_eq!(get(r"C:\one\ep.mp4"), r"E:\out\ep.av1.mp4");
-    assert_eq!(get(r"D:\two\ep.mp4"), r"E:\out\ep.av1 (2).mp4");
+    assert_eq!(get(r"C:\one\ep.mp4"), r"E:\out\ep.mp4");
+    assert_eq!(get(r"D:\two\ep.mp4"), r"E:\out\ep (2).mp4");
 }
 
 #[test]
 fn three_sources_with_gap_sizes() {
     let sources = vec![r"C:\a\ep.mkv".to_string(), r"D:\b\ep.webm".to_string()];
-    let plan = plan_outputs(&sources, r"E:\out");
+    let plan = plan_outputs(&sources, r"E:\out", original());
     let mut names: Vec<String> = plan
         .iter()
         .map(|(_, p)| Path::new(p).file_name().unwrap().to_string_lossy().into_owned())
@@ -298,16 +333,18 @@ fn three_sources_with_gap_sizes() {
 }
 
 #[test]
-fn missing_output_dir_falls_back_to_the_source_folder() {
+fn missing_output_dir_is_beside_the_source_and_therefore_forced_to_a_suffix() {
     let sources = vec![r"C:\a\ep.mkv".to_string()];
-    let plan = plan_outputs(&sources, "");
-    assert_eq!(plan[0].1, r"C:\a\ep.mp4");
+    let plan = plan_outputs(&sources, "", original());
+    let name = Path::new(&plan[0].1).file_name().unwrap().to_string_lossy().into_owned();
+    assert!(split_four_letter_suffix(&name, "ep").is_some(), "{name}");
+    assert_eq!(Path::new(&plan[0].1).parent(), Some(Path::new(r"C:\a")));
 }
 
 #[test]
 fn case_insensitive_collision() {
     let sources = vec![r"C:\a\Ep.mkv".to_string(), r"C:\b\eP.mkv".to_string()];
-    let plan = plan_outputs(&sources, r"E:\out");
+    let plan = plan_outputs(&sources, r"E:\out", original());
     let names: HashSet<String> = plan
         .iter()
         .map(|(_, p)| Path::new(p).file_name().unwrap().to_string_lossy().to_lowercase())
@@ -321,8 +358,80 @@ fn existing_file_in_the_output_folder_is_not_replaced() {
     touch(&tmp.path().join("ep.mp4"));
     let out = tmp.path().to_string_lossy().into_owned();
     let sources = vec![r"C:\a\ep.mkv".to_string()];
-    let plan = plan_outputs(&sources, &out);
+    let plan = plan_outputs(&sources, &out, original());
     assert_eq!(Path::new(&plan[0].1).file_name().unwrap().to_string_lossy(), "ep (2).mp4");
+}
+
+#[test]
+fn original_mode_is_blocked_by_any_unfinished_source_in_the_output_folder() {
+    let sources = vec![r"D:\other\show.mkv".to_string(), r"c:/VIDEOS/Episode.MP4".to_string()];
+    for output in [r"C:\Videos", r"c:/videos/", r"C:\Videos\\"] {
+        assert!(original_name_blocked(output, &sources), "{output} should match the second source's folder");
+        assert_eq!(effective_file_name_mode(original(), output, &sources), random_suffix_mode());
+        assert_eq!(effective_file_name_mode(random_suffix_mode(), output, &sources), random_suffix_mode());
+    }
+    assert!(!original_name_blocked(r"C:\Videos\Sub", &sources), "only the same folder blocks, not a child folder");
+    assert!(!original_name_blocked(r"C:\Videos", &[]), "no unfinished task means no conflict");
+    assert!(original_name_blocked("", &sources), "an empty output folder means beside every source");
+    // The forced switch is stored as RandomSuffix. Clearing the conflict only
+    // re-enables Original; it must not flip an already-stored suffix back.
+    let no_sources: Vec<String> = vec![];
+    assert_eq!(effective_file_name_mode(random_suffix_mode(), r"C:\Videos", &no_sources), random_suffix_mode());
+}
+
+#[test]
+fn same_folder_conflict_forces_the_whole_batch_to_random_suffixes() {
+    let tmp = TempDir::new("av1same");
+    let out = tmp.path().to_string_lossy().into_owned();
+    let inside = tmp.path().join("Episode.MP4").to_string_lossy().into_owned();
+    let outside = r"D:\other\show.mkv".to_string();
+    // Even a source that lives elsewhere gets the suffix, because one config applies to the batch.
+    let sources = vec![outside.clone(), inside.clone()];
+    let plan = plan_outputs(&sources, &out, original());
+    let inside_name = Path::new(&plan[1].1).file_name().unwrap().to_string_lossy().into_owned();
+    let outside_name = Path::new(&plan[0].1).file_name().unwrap().to_string_lossy().into_owned();
+    assert!(split_four_letter_suffix(&inside_name, "Episode").is_some(), "{inside_name}");
+    assert!(split_four_letter_suffix(&outside_name, "show").is_some(), "{outside_name}");
+    assert_ne!(inside_name.to_lowercase(), "episode.mp4", "must never target the original MP4 itself");
+    assert_eq!(Path::new(&plan[0].1).parent(), Some(tmp.path()));
+}
+
+#[test]
+fn random_suffix_plan_rerolls_instead_of_numbering_collisions() {
+    let tmp = TempDir::new("av1suffixfree");
+    let out = tmp.path().to_string_lossy().into_owned();
+    let sources = vec![r"C:\in\ep.mp4".to_string(), r"D:\other\ep.mkv".to_string()];
+    let plan = plan_outputs(&sources, &out, random_suffix_mode());
+    let first = Path::new(&plan[0].1).file_name().unwrap().to_string_lossy().into_owned();
+    let second = Path::new(&plan[1].1).file_name().unwrap().to_string_lossy().into_owned();
+    assert!(split_four_letter_suffix(&first, "ep").is_some(), "{first}");
+    assert!(split_four_letter_suffix(&second, "ep").is_some(), "{second}");
+    assert_ne!(first.to_lowercase(), second.to_lowercase());
+    assert!(!first.contains("(2)") && !second.contains("(2)"));
+    // Existing random-looking output in a later batch is respected; a fresh
+    // four-letter name is chosen, never overwritten or turned into " (2)".
+    touch(&tmp.path().join(&first));
+    let again = random_suffix_plan_name(r"C:\in\ep.mp4", &out, random_suffix_mode());
+    assert!(split_four_letter_suffix(&again, "ep").is_some(), "{again}");
+    assert_ne!(again.to_lowercase(), first.to_lowercase());
+}
+
+#[test]
+fn late_publish_collision_numbers_original_names_but_rerolls_suffixes() {
+    let tmp = TempDir::new("av1late");
+    touch(&tmp.path().join("ep.mp4"));
+    let (next, work) = next_free_output_path(tmp.path(), "ep.mp4", r"C:\in\ep.mp4", original());
+    assert_eq!(next.file_name().unwrap().to_string_lossy(), "ep (2).mp4");
+    assert!(work.to_string_lossy().ends_with(PART_SUFFIX));
+    assert_ne!(next, work);
+    for _ in 0..40 {
+        let (candidate, work) = next_free_output_path(tmp.path(), "ep-abcd.mp4", r"C:\in\ep.mp4", random_suffix_mode());
+        let name = candidate.file_name().unwrap().to_string_lossy().into_owned();
+        assert!(split_four_letter_suffix(&name, "ep").is_some(), "suffix fallback must not become ep (2).mp4 or .av1: {name}");
+        assert!(!name.contains("(2)") && !name.contains(".av1"));
+        assert!(!candidate.exists());
+        assert_ne!(candidate, work);
+    }
 }
 
 #[test]
@@ -424,21 +533,42 @@ fn missing_old_settings_get_defaults() {
         .clone();
     assert_eq!(saved_choice(&old, "quality", Quality::from_key, Quality::DEFAULT), Quality::Medium);
     assert_eq!(saved_choice(&old, "resolution", Resolution::from_key, Resolution::DEFAULT), Resolution::Source);
+    assert_eq!(saved_choice(&old, "file_name_mode", FileNameMode::from_key, FileNameMode::DEFAULT), FileNameMode::Original);
 }
 
 #[test]
 fn saved_choices_survive() {
-    let saved: Map<String, Value> = json!({"quality": "low", "resolution": "720p"}).as_object().unwrap().clone();
+    let saved: Map<String, Value> = json!({"quality": "low", "resolution": "720p", "file_name_mode": "random_suffix"}).as_object().unwrap().clone();
     assert_eq!(saved_choice(&saved, "quality", Quality::from_key, Quality::DEFAULT), Quality::Low);
     assert_eq!(saved_choice(&saved, "resolution", Resolution::from_key, Resolution::DEFAULT), Resolution::Hd720);
+    assert_eq!(saved_choice(&saved, "file_name_mode", FileNameMode::from_key, FileNameMode::DEFAULT), FileNameMode::RandomSuffix);
+}
+
+#[test]
+fn settings_record_persists_the_filename_mode() {
+    let rec = SettingsRecord {
+        output_dir: r"E:\out",
+        concurrency: 2,
+        encoder: "cpu_aom",
+        quality: Quality::Medium,
+        resolution: Resolution::Source,
+        file_name_mode: FileNameMode::RandomSuffix,
+        language: "zh",
+        theme: "dark",
+    };
+    let map = rec.to_map();
+    assert_eq!(map.get("file_name_mode"), Some(&json!("random_suffix")));
+    let restored = SavedState::from_map(&map);
+    assert_eq!(restored.file_name_mode, FileNameMode::RandomSuffix);
 }
 
 #[test]
 fn junk_values_fall_back() {
     for junk in [json!("ultra"), json!(""), json!(null), json!(3), json!(["low"]), json!({"key": "low"})] {
-        let saved: Map<String, Value> = json!({"quality": junk, "resolution": junk}).as_object().unwrap().clone();
+        let saved: Map<String, Value> = json!({"quality": junk, "resolution": junk, "file_name_mode": junk}).as_object().unwrap().clone();
         assert_eq!(saved_choice(&saved, "quality", Quality::from_key, Quality::DEFAULT), Quality::Medium);
         assert_eq!(saved_choice(&saved, "resolution", Resolution::from_key, Resolution::DEFAULT), Resolution::Source);
+        assert_eq!(saved_choice(&saved, "file_name_mode", FileNameMode::from_key, FileNameMode::DEFAULT), FileNameMode::Original);
     }
 }
 
@@ -660,4 +790,119 @@ fn backends_are_in_preference_order() {
     assert_eq!(knob_summary("amd", Quality::High), "QP 22 · CQP");
     assert_eq!(knob_summary("intel", Quality::Medium), "Global Q 28 · Preset 7");
     assert_eq!(knob_summary("cpu_aom", Quality::High), "CRF 24 · cpu-used 6");
+}
+
+// ------------------------------------------------------------------ resumable staged commands
+
+fn pos_of(cmd: &[String], flag: &str) -> usize {
+    cmd.iter().position(|a| a == flag).unwrap_or_else(|| panic!("missing {flag} in {cmd:?}"))
+}
+
+#[test]
+fn staged_video_args_keep_every_backend_value_but_move_audio_and_faststart_out() {
+    for backend in ENCODER_BACKENDS {
+        for quality in Quality::ALL {
+            for resolution in Resolution::ALL {
+                let full = build_ffmpeg_args(backend.key, quality, resolution);
+                let video = build_video_args(backend.key, quality, resolution);
+                // `full` ends in -g 240, -movflags +faststart, AAC codec/bitrate.
+                // The staged video run keeps everything before that tail and
+                // appends only the fixed GOP length.
+                let before_tail = &full[..full.len() - tail(quality).len()];
+                let mut expected = before_tail.to_vec();
+                expected.extend(strings(&["-g", "240"]));
+                assert_eq!(video, expected, "{} {quality:?} {resolution:?}", backend.key);
+                for forbidden in ["-c:a", "-b:a", "-movflags", "faststart", "+faststart"] {
+                    assert!(!video.contains(&forbidden.to_string()), "video run must not carry {forbidden}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn audio_pass_uses_the_tier_bitrate_once() {
+    for (quality, rate) in [(Quality::High, "192k"), (Quality::Medium, "128k"), (Quality::Low, "96k")] {
+        assert_eq!(audio_encode_args(quality), strings(&["-vn", "-c:a", "aac", "-b:a", rate]));
+        let cmd = audio_command("ffmpeg.exe", r"C:\in\ep.mkv", quality, r"E:\work\audio.m4a");
+        assert!(pos_of(&cmd, "-vn") > pos_of(&cmd, "-i"));
+        assert_eq!(cmd.iter().filter(|a| *a == "-b:a").count(), 1);
+        assert_eq!(cmd[pos_of(&cmd, "-b:a") + 1], rate);
+        assert_eq!(cmd[pos_of(&cmd, "-i") + 1], r"C:\in\ep.mkv");
+        assert_eq!(cmd.last().unwrap(), r"E:\work\audio.m4a");
+        assert!(!cmd.contains(&"-progress".to_string()));
+    }
+}
+
+#[test]
+fn first_video_run_has_no_seek_and_resumed_run_seeks_before_input() {
+    let video = build_video_args("intel", Quality::Medium, Resolution::Fhd1080);
+    let first = video_run_command("ffmpeg.exe", r"C:\in\ep.mkv", &video, None, r"E:\work\run_000", r"E:\work\run_000\list.csv");
+    assert!(!first.contains(&"-ss".to_string()));
+    assert_eq!(first[pos_of(&first, "-progress") + 1], "pipe:1");
+    assert_eq!(pos_of(&first, "-y") + 1, pos_of(&first, "-i"));
+    assert_eq!(first[pos_of(&first, "-i") + 1], r"C:\in\ep.mkv");
+    assert!(first.contains(&"-an".to_string()));
+    let tail_args = &first[pos_of(&first, "-f")..];
+    assert_eq!(&tail_args[..4], strings(&["-f", "segment", "-segment_time", "8"]).as_slice());
+    assert!(tail_args.windows(2).any(|w| w[0] == "-reset_timestamps" && w[1] == "1"));
+    assert!(tail_args.windows(2).any(|w| w[0] == "-segment_format" && w[1] == "mp4"));
+    assert!(tail_args.windows(2).any(|w| w[0] == "-segment_list" && w[1] == r"E:\work\run_000\list.csv"));
+    assert!(tail_args.windows(2).any(|w| w[0] == "-segment_list_type" && w[1] == "csv"));
+    assert_eq!(tail_args.last().unwrap(), &r"E:\work\run_000\seg_%05d.mp4".to_string());
+    assert!(!first.contains(&"+faststart".to_string()));
+    assert!(!first.contains(&"-c:a".to_string()));
+
+    let resumed = video_run_command("ffmpeg.exe", r"C:\in\ep.mkv", &video, Some(11.2), r"E:\work\run_001", r"E:\work\run_001\list.csv");
+    let ss = pos_of(&resumed, "-ss");
+    assert_eq!(resumed[ss + 1], "11.200000");
+    assert!(ss < pos_of(&resumed, "-i"), "-ss must be an input option for accurate transcoding seek");
+    assert_eq!(resumed[pos_of(&resumed, "-i") + 1], r"C:\in\ep.mkv");
+}
+
+#[test]
+fn finalize_command_stream_copies_video_and_audio_into_faststart_work_file() {
+    let cmd = finalize_command("ffmpeg.exe", r"E:\work\video.ffconcat", Some(r"E:\work\audio.m4a"), r"E:\out\ep.mp4.av1part");
+    let fi = pos_of(&cmd, "-f");
+    assert_eq!(cmd[fi + 1], "concat");
+    assert!(cmd.windows(2).any(|w| w[0] == "-safe" && w[1] == "0"));
+    assert_eq!(cmd[pos_of(&cmd, "-i") + 1], r"E:\work\video.ffconcat");
+    let second_input = cmd.iter().enumerate().filter(|(_, a)| *a == "-i").nth(1).unwrap().0;
+    assert_eq!(cmd[second_input + 1], r"E:\work\audio.m4a");
+    assert!(cmd.windows(2).any(|w| w[0] == "-map" && w[1] == "0:v:0"));
+    assert!(cmd.windows(2).any(|w| w[0] == "-map" && w[1] == "1:a:0"));
+    assert!(cmd.windows(2).any(|w| w[0] == "-c" && w[1] == "copy"));
+    assert!(cmd.windows(2).any(|w| w[0] == "-movflags" && w[1] == "+faststart"));
+    assert!(cmd.windows(2).any(|w| w[0] == "-f" && w[1] == "mp4"));
+    assert_eq!(cmd.last().unwrap(), r"E:\out\ep.mp4.av1part");
+    assert!(!cmd.contains(&"-progress".to_string()));
+    assert!(!cmd.iter().any(|a| a.contains("libaom") || a.contains("av1_nvenc")));
+}
+
+#[test]
+fn finalize_for_a_silent_source_copies_only_the_video_input() {
+    let cmd = finalize_command("ffmpeg.exe", r"E:\work\video.ffconcat", None, r"E:\out\silent.mp4.av1part");
+    assert_eq!(cmd.iter().filter(|a| *a == "-i").count(), 1, "no audio input for a video-only source: {cmd:?}");
+    assert_eq!(cmd[pos_of(&cmd, "-i") + 1], r"E:\work\video.ffconcat");
+    assert!(cmd.windows(2).any(|w| w[0] == "-map" && w[1] == "0:v:0"));
+    assert!(!cmd.windows(2).any(|w| w[0] == "-map" && w[1] == "1:a:0"), "mapping a missing audio input would fail: {cmd:?}");
+    assert!(!cmd.iter().any(|a| a.contains("audio.m4a")));
+    assert!(cmd.windows(2).any(|w| w[0] == "-c" && w[1] == "copy"));
+    assert!(cmd.windows(2).any(|w| w[0] == "-movflags" && w[1] == "+faststart"));
+    assert!(cmd.windows(2).any(|w| w[0] == "-f" && w[1] == "mp4"));
+    assert_eq!(cmd.last().unwrap(), r"E:\out\silent.mp4.av1part");
+    assert!(!cmd.iter().any(|a| a.contains("libaom") || a.contains("av1_nvenc")));
+    assert!(!cmd.iter().any(|a| a == "-an"), "copying the concat input's only stream needs no audio flag");
+}
+
+#[test]
+fn segment_list_parser_keeps_only_well_formed_rows() {
+    let text = "seg_00000.mp4,0.000000,8.000000\n\nseg_00001.mp4,8.000000,11.200000\ngarbage\n../evil.mp4,0,1\nseg_bad.mp4,NaN,2\nseg_neg.mp4,3,2\n";
+    assert_eq!(
+        parse_segment_list(text),
+        vec![
+            ("seg_00000.mp4".to_string(), 0.0, 8.0),
+            ("seg_00001.mp4".to_string(), 8.0, 11.2),
+        ]
+    );
 }

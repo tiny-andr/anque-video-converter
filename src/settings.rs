@@ -4,7 +4,7 @@ use serde_json::{Map, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::presets::{Quality, Resolution};
+use crate::presets::{FileNameMode, Quality, Resolution};
 
 /// The default output folder: `%USERPROFILE%\Videos` as a full real path.
 pub fn default_output_dir() -> String {
@@ -131,6 +131,7 @@ pub struct SavedState {
     pub concurrency: i64,
     pub quality: Quality,
     pub resolution: Resolution,
+    pub file_name_mode: FileNameMode,
     pub language: Option<String>,
     pub theme: Option<String>,
 }
@@ -143,6 +144,7 @@ impl SavedState {
             concurrency: saved_int(settings, "concurrency", 1, 1, 16),
             quality: saved_choice(settings, "quality", Quality::from_key, Quality::DEFAULT),
             resolution: saved_choice(settings, "resolution", Resolution::from_key, Resolution::DEFAULT),
+            file_name_mode: saved_choice(settings, "file_name_mode", FileNameMode::from_key, FileNameMode::DEFAULT),
             language: saved_string(settings, "language", &["zh", "ja", "en"]),
             theme: saved_string(settings, "theme", &["dark", "light"]),
         }
@@ -163,6 +165,7 @@ pub struct SettingsRecord<'a> {
     pub encoder: &'a str,
     pub quality: Quality,
     pub resolution: Resolution,
+    pub file_name_mode: FileNameMode,
     pub language: &'a str,
     pub theme: &'a str,
 }
@@ -175,6 +178,7 @@ impl SettingsRecord<'_> {
         map.insert("encoder".into(), Value::String(self.encoder.to_string()));
         map.insert("quality".into(), Value::String(self.quality.key().to_string()));
         map.insert("resolution".into(), Value::String(self.resolution.key().to_string()));
+        map.insert("file_name_mode".into(), Value::String(self.file_name_mode.key().to_string()));
         map.insert("language".into(), Value::String(self.language.to_string()));
         map.insert("theme".into(), Value::String(self.theme.to_string()));
         map

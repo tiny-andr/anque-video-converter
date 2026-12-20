@@ -207,25 +207,232 @@ pub fn ffmpeg_command(ffmpeg: &str, source: &str, backend_args: &[String], work_
     cmd
 }
 
-/// Length of the media in seconds, from ffmpeg's own input info. The encode
-/// runs at `-loglevel error`, which suppresses the Duration banner, so this
-/// separate no-output call reads it. Returns None when it cannot be read.
-pub fn probe_duration(ffmpeg: &str, source: &str) -> Option<f64> {
+/// Target duration of one closed intermediate video segment. Actual cuts land
+/// on encoder keyframes (the fixed `-g 240` and scene cuts), so this is a
+/// checkpoint cadence rather than a hard time limit. A normal pause also saves
+/// the short tail that `q` flushes.
+pub const CHECKPOINT_SEGMENT_SECS: &str = "8";
+
+/// One uninterrupted AAC pass for the whole source. Audio is deliberately not
+/// segmented: repeated AAC priming at joins produces small gaps and bad
+/// timestamps when copied back together.
+pub fn audio_command(ffmpeg: &str, source: &str, quality: crate::presets::Quality, audio_path: &str) -> Vec<String> {
+    let mut cmd = vec![
+        ffmpeg.to_string(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-nostats".into(),
+        "-y".into(),
+        "-i".into(),
+        source.to_string(),
+    ];
+    cmd.extend(crate::presets::audio_encode_args(quality));
+    cmd.extend(["-f".into(), "mp4".into(), audio_path.to_string()]);
+    cmd
+}
+
+/// Arguments for one resumable video-only run. `start` is the global output
+/// boundary of the previous run (None for the first run); as an input option
+/// `-ss` is accurate when transcoding, so FFmpeg decodes and discards up to
+/// that point and the new run starts at local timestamp zero.
+///
+/// The output goes through the standard segment muxer. `-y` only ever targets
+/// files inside our private work folder; the final published name is never in
+/// this command until [`finalize_command`], which writes the `.av1part`.
+pub fn video_run_command(
+    ffmpeg: &str,
+    source: &str,
+    video_args: &[String],
+    start: Option<f64>,
+    run_dir: &str,
+    list_path: &str,
+) -> Vec<String> {
+    let pattern = Path::new(run_dir).join("seg_%05d.mp4").to_string_lossy().into_owned();
+    let mut cmd = vec![
+        ffmpeg.to_string(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-nostats".into(),
+        "-progress".into(),
+        "pipe:1".into(),
+        "-y".into(),
+    ];
+    if let Some(t) = start {
+        if t > 0.0 {
+            cmd.push("-ss".into());
+            cmd.push(format!("{t:.6}"));
+        }
+    }
+    cmd.extend(["-i".into(), source.to_string(), "-an".into()]);
+    cmd.extend(video_args.iter().cloned());
+    cmd.extend([
+        "-f".into(),
+        "segment".into(),
+        "-segment_time".into(),
+        CHECKPOINT_SEGMENT_SECS.into(),
+        "-reset_timestamps".into(),
+        "1".into(),
+        "-segment_format".into(),
+        "mp4".into(),
+        "-segment_list".into(),
+        list_path.to_string(),
+        "-segment_list_type".into(),
+        "csv".into(),
+        pattern,
+    ]);
+    cmd
+}
+
+/// Lossless final assembly: concatenate the independently closed video parts
+/// (stream copy, no second encode), copy the single AAC track when the source
+/// has one, and write the faststart MP4 to the `.av1part` that the existing
+/// publisher will expose. Video-only sources have no audio input to map.
+pub fn finalize_command(ffmpeg: &str, concat_list: &str, audio_path: Option<&str>, work_path: &str) -> Vec<String> {
+    let mut cmd = vec![
+        ffmpeg.to_string(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-nostats".into(),
+        "-y".into(),
+        "-f".into(),
+        "concat".into(),
+        "-safe".into(),
+        "0".into(),
+        "-i".into(),
+        concat_list.to_string(),
+    ];
+    if let Some(audio) = audio_path {
+        cmd.extend(["-i".into(), audio.to_string()]);
+    }
+    cmd.extend(["-map".into(), "0:v:0".into()]);
+    if audio_path.is_some() {
+        cmd.extend(["-map".into(), "1:a:0".into()]);
+    }
+    cmd.extend([
+        "-c".into(),
+        "copy".into(),
+        "-movflags".into(),
+        "+faststart".into(),
+        "-f".into(),
+        "mp4".into(),
+        work_path.to_string(),
+    ]);
+    cmd
+}
+
+/// Parse ffmpeg segment muxer CSV rows: `name,start_seconds,end_seconds`.
+/// Malformed or non-finite rows are ignored; the caller still checks the file
+/// on disk before trusting a row as a checkpoint.
+pub fn parse_segment_list(text: &str) -> Vec<(String, f64, f64)> {
+    let mut rows = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.split(',').collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let name = parts[0].trim().trim_matches('"');
+        if name.is_empty() || name.contains(['/', '\\']) {
+            continue;
+        }
+        let Ok(start) = parts[1].trim().parse::<f64>() else { continue };
+        let Ok(end) = parts[parts.len() - 1].trim().parse::<f64>() else { continue };
+        if start.is_finite() && end.is_finite() && start >= 0.0 && end >= start {
+            rows.push((name.to_string(), start, end));
+        }
+    }
+    rows
+}
+
+/// What FFmpeg's input scan tells us about a source before encoding starts.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct MediaInfo {
+    /// Container length in seconds, when the Duration banner is present.
+    pub duration: Option<f64>,
+    /// Number of audio streams announced in the input banner. Zero means the
+    /// source is confirmed video-only (or not yet identified); an unreadable
+    /// banner is represented by `probe_media` returning None.
+    pub audio_streams: usize,
+}
+
+/// Parse the banner printed by `ffmpeg -hide_banner -i <source>`. Stream lines
+/// look like `Stream #0:1[0x2](und): Audio: aac ...`; attached cover art is a
+/// Video stream and does not count as audio.
+pub fn parse_media_banner(lines: impl IntoIterator<Item = String>) -> MediaInfo {
+    let mut info = MediaInfo::default();
+    for line in lines {
+        if info.duration.is_none() && line.contains("Duration:") {
+            info.duration = parse_duration(&line);
+        }
+        let trimmed = line.trim_start();
+        if trimmed.starts_with("Stream #") && trimmed.contains(": Audio:") {
+            info.audio_streams += 1;
+        }
+    }
+    info
+}
+
+/// Read duration and audio-stream presence in one short no-output input scan.
+/// The encode runs at `-loglevel error`, which suppresses the banner, so this
+/// separate call is needed. Returns None only when FFmpeg could not be started.
+pub fn probe_media(ffmpeg: &str, source: &str) -> Option<MediaInfo> {
     let mut cmd = command_with_no_window(ffmpeg);
     cmd.args(["-hide_banner", "-i", source]);
     cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::piped());
     let mut child = cmd.spawn().ok()?;
-    let mut total = None;
+    let mut lines = Vec::new();
     if let Some(stderr) = child.stderr.take() {
-        let reader = BufReader::new(stderr);
-        for line in reader.lines().map_while(Result::ok) {
-            if line.contains("Duration:") {
-                total = parse_duration(&line);
-                break;
-            }
-        }
+        lines = BufReader::new(stderr).lines().map_while(Result::ok).collect();
     }
-    let _ = child.kill();
     let _ = child.wait();
-    total
+    Some(parse_media_banner(lines))
+}
+
+/// Length of the media in seconds, from ffmpeg's own input info. Returns None
+/// when it cannot be read.
+pub fn probe_duration(ffmpeg: &str, source: &str) -> Option<f64> {
+    probe_media(ffmpeg, source).and_then(|info| info.duration)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{parse_media_banner, MediaInfo};
+
+    const VIDEO_ONLY: &str = "\
+Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'remix.mp4':
+  Duration: 00:00:05.04, start: 0.000000, bitrate: 616 kb/s
+  Stream #0:0[0x1](und): Video: h264 (High) (avc1 / 0x31637661), yuv420p(progressive), 576x768, 612 kb/s, 24 fps, 24 tbr, 12288 tbn (default)
+      handler_name    : VideoHandler
+At least one output file must be specified
+";
+    const VIDEO_AND_AUDIO: &str = "\
+Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'clip.mp4':
+  Metadata:
+    major_brand     : isom
+  Duration: 00:00:24.00, start: 0.000000, bitrate: 320 kb/s
+  Stream #0:0[0x1](und): Video: h264 (High), yuv420p(progressive), 320x180, 30 fps
+  Stream #0:1[0x2](und): Audio: aac (LC) (mp4a / 0x6134706D), 48000 Hz, mono, fltp, 128 kb/s (default)
+";
+
+    #[test]
+    fn video_only_banner_has_duration_but_no_audio_stream() {
+        assert_eq!(
+            parse_media_banner(VIDEO_ONLY.lines().map(str::to_string)),
+            MediaInfo { duration: Some(5.04), audio_streams: 0 }
+        );
+    }
+
+    #[test]
+    fn audio_streams_are_counted_and_duration_is_preserved() {
+        let info = parse_media_banner(VIDEO_AND_AUDIO.lines().map(str::to_string));
+        assert_eq!(info, MediaInfo { duration: Some(24.0), audio_streams: 1 });
+        let two_tracks = "  Stream #0:1: Audio: aac\n  Stream #0:2: Audio: opus\n  Stream #0:3: Subtitle: mov_text";
+        assert_eq!(parse_media_banner(two_tracks.lines().map(str::to_string)).audio_streams, 2);
+    }
 }

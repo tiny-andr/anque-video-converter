@@ -126,8 +126,12 @@ fn main() -> eframe::Result<()> {
     }
     let viewport = egui::ViewportBuilder::default()
         .with_title("AV1 Batch Converter")
-        .with_inner_size([1220.0, 820.0])
+        // The sidebar gained the filename control; the default is taller so
+        // every setting stays visible without scrolling. Clamp to smaller
+        // logical work areas (high-DPI laptops); the sidebar still scrolls.
+        .with_inner_size([1220.0, 920.0])
         .with_min_inner_size([1040.0, 660.0])
+        .with_clamp_size_to_monitor_size(true)
         .with_icon(Arc::new(make_icon()));
     let options = eframe::NativeOptions {
         viewport,
