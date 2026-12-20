@@ -1,0 +1,1985 @@
+//! The application: state, worker plumbing and the whole drawn interface.
+
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Receiver};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{
+    self, pos2, vec2, Align2, Color32, CornerRadius, CursorIcon, FontId, Id, Key, Pos2, Rect,
+    Response, RichText, ScrollArea, Sense, Stroke, StrokeKind, TextEdit, Ui, UiBuilder, Vec2,
+    ViewportCommand,
+};
+
+use crate::ffmpeg::FfmpegSource;
+use crate::i18n::{tf, tr, Lang};
+use crate::presets::{backend_by_key, build_ffmpeg_args, knob_summary, scale_filter, Backend, Quality, Resolution, COMMON_ARGS, ENCODER_BACKENDS};
+use crate::theme::{self, Palette, ThemeKind};
+use crate::update::{self, ReleaseManifest, UpdateReport, UpdateStage, UpdaterEvent};
+use crate::worker::{BatchControl, BatchJob, FailKind, FileOutcome, WorkerEvent};
+use crate::{explorer, ffmpeg, icons, naming, progress, settings, worker};
+
+const HEADER_H: f32 = 62.0;
+const FOOTER_H: f32 = 88.0;
+const SIDEBAR_W: f32 = 344.0;
+const PAD_X: f32 = 24.0;
+const ROW_H: f32 = 62.0;
+
+// ------------------------------------------------------------------ state types
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeState {
+    Pending,
+    Available,
+    Unavailable,
+}
+
+#[derive(Clone, Debug)]
+enum RowStatus {
+    Pending,
+    Running { pct: Option<f64>, eta: Option<f64> },
+    Done { final_path: String },
+    Failed { detail: String },
+}
+
+#[derive(Clone, Debug)]
+struct FileItem {
+    path: String,
+    name: String,
+    folder: String,
+    ext: String,
+    size: Option<u64>,
+    status: RowStatus,
+    expanded: bool,
+}
+
+impl FileItem {
+    fn from_path(path: String) -> Self {
+        let p = Path::new(&path);
+        let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone());
+        let folder = p.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+        let ext = p
+            .extension()
+            .map(|e| e.to_string_lossy().to_uppercase())
+            .filter(|e| !e.is_empty())
+            .unwrap_or_else(|| "FILE".to_string());
+        let size = std::fs::metadata(p).ok().filter(|m| m.is_file()).map(|m| m.len());
+        FileItem { path, name, folder, ext, size, status: RowStatus::Pending, expanded: false }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NoticeKind {
+    Info,
+    Warn,
+    Error,
+}
+
+#[derive(Clone, Debug)]
+struct Notice {
+    kind: NoticeKind,
+    title: String,
+    body: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LogTone {
+    Normal,
+    Dim,
+    Good,
+    Bad,
+    Accent,
+}
+
+#[derive(Clone, Debug)]
+struct LogLine {
+    text: String,
+    tone: LogTone,
+}
+
+struct BatchRun {
+    id: u64,
+    control: Option<BatchControl>,
+    started: Instant,
+    backend_key: &'static str,
+    quality: Quality,
+    resolution: Resolution,
+    total: usize,
+    finished: usize,
+    succeeded: usize,
+    failed: usize,
+    fractions: Vec<f64>,
+    displayed: Vec<f64>,
+    stopping: bool,
+}
+
+struct Completion {
+    stopped: bool,
+    done: usize,
+    failed: usize,
+    total: usize,
+    elapsed: f64,
+}
+
+enum ProbeEvent {
+    Version(String),
+    Backend { key: &'static str, available: bool },
+    Done,
+}
+
+#[derive(Clone, Debug)]
+enum Action {
+    AddFiles,
+    AddFolder,
+    LoadList,
+    ClearList,
+    RemoveSelected,
+    ClearSelection,
+    Start,
+    Stop,
+    ToggleTheme,
+    SetLang(Lang),
+    ToggleLog,
+    CopyLog,
+    ClearLog,
+    DismissNotice,
+    OpenOutputFolder,
+    ChooseOutput,
+    ResetOutput,
+    SelectBackend(&'static str),
+    SetQuality(Quality),
+    SetResolution(Resolution),
+    StepConcurrency(i64),
+    RevealSource(usize),
+    RevealOutput(usize),
+    ToggleError(usize),
+    CopyPath(String),
+    CloseDialogCancel,
+    CloseDialogQuit,
+    StartUpdate,
+}
+
+#[derive(Clone, Copy)]
+enum BtnKind {
+    Secondary,
+    Ghost,
+    Tonal,
+    Primary,
+    Danger,
+}
+
+#[derive(Clone, Copy)]
+enum Icon {
+    Plus,
+    Folder,
+    List,
+    Trash,
+    Close,
+    Play,
+    Stop,
+    Copy,
+}
+
+impl Icon {
+    fn paint(self, p: &egui::Painter, rect: Rect, color: Color32, w: f32, _bg: Color32) {
+        match self {
+            Icon::Plus => icons::plus(p, rect, color, w),
+            Icon::Folder => icons::folder(p, rect, color, w),
+            Icon::List => icons::list(p, rect, color, w),
+            Icon::Trash => icons::trash(p, rect, color, w),
+            Icon::Close => icons::close(p, rect, color, w),
+            Icon::Play => icons::play(p, rect, color, w),
+            Icon::Stop => icons::stop(p, rect, color, w),
+            Icon::Copy => icons::copy(p, rect, color, w),
+        }
+    }
+}
+
+// ------------------------------------------------------------------ helpers
+
+fn system_language() -> Lang {
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn GetUserDefaultUILanguage() -> u16;
+        }
+        let langid = unsafe { GetUserDefaultUILanguage() };
+        return match langid & 0x03FF {
+            0x04 => Lang::Zh,
+            0x11 => Lang::Ja,
+            _ => Lang::En,
+        };
+    }
+    #[allow(unreachable_code)]
+    Lang::En
+}
+
+fn clean_path(input: &str) -> String {
+    let trimmed = input.trim().trim_matches('"');
+    let mut s = trimmed.replace('/', "\\");
+    while s.len() > 3 && s.ends_with('\\') {
+        s.pop();
+    }
+    s
+}
+
+fn norm_key(path: &str) -> String {
+    path.replace('/', "\\").trim_end_matches('\\').to_lowercase()
+}
+
+fn parent_dir(path: &str) -> String {
+    Path::new(path).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+fn walk_videos(folder: &Path, out: &mut Vec<String>) {
+    let Ok(entries) = std::fs::read_dir(folder) else { return };
+    let mut files: Vec<PathBuf> = Vec::new();
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            dirs.push(path);
+        } else {
+            files.push(path);
+        }
+    }
+    files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    for file in files {
+        if naming::is_video_path(&file) {
+            out.push(file.to_string_lossy().into_owned());
+        }
+    }
+    dirs.sort();
+    for dir in dirs {
+        walk_videos(&dir, out);
+    }
+}
+
+fn videos_in_folder(folder: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    walk_videos(Path::new(folder), &mut out);
+    out
+}
+
+fn with_alpha(c: Color32, a: f32) -> Color32 {
+    Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (a.clamp(0.0, 1.0) * 255.0) as u8)
+}
+
+// ------------------------------------------------------------------ app
+
+pub struct ConverterApp {
+    lang: Lang,
+    theme: ThemeKind,
+    pal: Palette,
+
+    output_text: String,
+    concurrency: i64,
+    quality: Quality,
+    resolution: Resolution,
+
+    availability: Vec<(&'static str, ProbeState)>,
+    selected_backend: Option<&'static str>,
+    probing_done: bool,
+    probe_rx: Option<Receiver<ProbeEvent>>,
+    ffmpeg_cmd: String,
+    ffmpeg_source: FfmpegSource,
+
+    files: Vec<FileItem>,
+    selected: HashSet<usize>,
+    focus_idx: Option<usize>,
+    anchor_idx: Option<usize>,
+    preview_finals: Vec<String>,
+    preview_dirty: bool,
+    scroll_to_idx: Option<usize>,
+
+    batch: Option<BatchRun>,
+    worker_rx: Option<Receiver<WorkerEvent>>,
+    next_batch_id: u64,
+    completion: Option<Completion>,
+    exit_after_stop: bool,
+    close_dialog: bool,
+
+    log: Vec<LogLine>,
+    show_log: bool,
+    log_stick: bool,
+    has_errors: bool,
+    copied_at: Option<Instant>,
+
+    notice: Option<Notice>,
+    status_text: String,
+    output_dirty_at: Option<Instant>,
+    last_frame: f64,
+    /// When to re-send the saved native window theme after launch.
+    theme_sync_at: Option<Instant>,
+
+    // Self-update: one static-feed check at launch, then optional one-click install.
+    update_phase: UpdatePhase,
+    update_rx: Option<Receiver<UpdaterEvent>>,
+    update_manifest: Option<ReleaseManifest>,
+    update_failure: Option<UpdateFailure>,
+    update_check_error: Option<String>,
+    /// Present only in the freshly relaunched process: the hand-off report.
+    update_report: Option<UpdateReport>,
+}
+
+impl ConverterApp {
+    pub fn new(cc: &eframe::CreationContext<'_>, initial_paths: Vec<String>, update_report_path: Option<PathBuf>) -> Self {
+        let restored_report = update_report_path
+            .as_deref()
+            .and_then(update::take_update_report)
+            .filter(|r| r.to == update::CURRENT_VERSION);
+        let saved = settings::SavedState::load();
+        let lang = saved.language.as_deref().and_then(Lang::from_key).unwrap_or_else(system_language);
+        let th = saved.theme.as_deref().and_then(ThemeKind::from_key).unwrap_or(ThemeKind::Dark);
+        let ctx = &cc.egui_ctx;
+        theme::install_fonts(ctx, lang);
+        theme::install_style(ctx, th);
+        ctx.send_viewport_cmd(ViewportCommand::SetTheme(match th {
+            ThemeKind::Dark => egui::SystemTheme::Dark,
+            ThemeKind::Light => egui::SystemTheme::Light,
+        }));
+
+        let (ffmpeg_cmd, ffmpeg_source) = ffmpeg::resolve_ffmpeg();
+        let mut app = ConverterApp {
+            lang,
+            theme: th,
+            pal: theme::palette(th),
+            output_text: saved.output_dir.clone(),
+            concurrency: saved.concurrency,
+            quality: saved.quality,
+            resolution: saved.resolution,
+            availability: ENCODER_BACKENDS.iter().map(|b| (b.key, ProbeState::Pending)).collect(),
+            selected_backend: None,
+            probing_done: false,
+            probe_rx: None,
+            ffmpeg_cmd,
+            ffmpeg_source,
+            files: Vec::new(),
+            selected: HashSet::new(),
+            focus_idx: None,
+            anchor_idx: None,
+            preview_finals: Vec::new(),
+            preview_dirty: false,
+            scroll_to_idx: None,
+            batch: None,
+            worker_rx: None,
+            next_batch_id: 1,
+            completion: None,
+            exit_after_stop: false,
+            close_dialog: false,
+            log: Vec::new(),
+            show_log: false,
+            log_stick: true,
+            has_errors: false,
+            copied_at: None,
+            notice: None,
+            status_text: tr(lang, "ready").to_string(),
+            output_dirty_at: None,
+            last_frame: 0.0,
+            theme_sync_at: Some(Instant::now()),
+            update_phase: UpdatePhase::Idle,
+            update_rx: None,
+            update_manifest: None,
+            update_failure: None,
+            update_check_error: None,
+            update_report: restored_report,
+        };
+        app.log_ffmpeg_source();
+        app.start_probing();
+        app.start_update_check();
+        update::cleanup_old_binaries();
+        if !initial_paths.is_empty() {
+            app.handle_initial_paths(initial_paths);
+        }
+        app
+    }
+
+    fn t(&self, key: &str) -> &'static str {
+        tr(self.lang, key)
+    }
+
+    fn log(&mut self, text: String, tone: LogTone) {
+        if self.log.len() > 4000 {
+            let drop = self.log.len() - 3000;
+            self.log.drain(0..drop);
+        }
+        if tone == LogTone::Bad {
+            self.has_errors = true;
+        }
+        self.log.push(LogLine { text, tone });
+        self.log_stick = true;
+    }
+
+    fn log_normal(&mut self, text: impl Into<String>) {
+        self.log(text.into(), LogTone::Normal);
+    }
+
+    fn save_now(&mut self) {
+        let rec = settings::SettingsRecord {
+            output_dir: self.output_text.trim(),
+            concurrency: self.concurrency,
+            encoder: self.selected_backend.unwrap_or(""),
+            quality: self.quality,
+            resolution: self.resolution,
+            language: self.lang.key(),
+            theme: self.theme.key(),
+        };
+        settings::save_current(&rec);
+        self.output_dirty_at = None;
+    }
+
+    fn is_busy(&self) -> bool {
+        self.batch.is_some()
+    }
+
+    fn backend(&self) -> Option<&'static Backend> {
+        self.selected_backend.and_then(backend_by_key)
+    }
+
+    fn probe_state(&self, key: &str) -> ProbeState {
+        self.availability.iter().find(|(k, _)| *k == key).map(|(_, s)| *s).unwrap_or(ProbeState::Pending)
+    }
+
+    // ---------------------------------------------------------------- probing
+
+    fn log_ffmpeg_source(&mut self) {
+        let text = match self.ffmpeg_source {
+            FfmpegSource::Missing => tf(self.lang, "log_ffmpeg_missing_src", &[]),
+            FfmpegSource::Bundled | FfmpegSource::Vendor => tf(self.lang, "log_ffmpeg_bundled", &[]),
+            FfmpegSource::Beside => tf(self.lang, "log_ffmpeg_beside", &[("path", &self.ffmpeg_cmd)]),
+            FfmpegSource::Path => tf(self.lang, "log_ffmpeg_path", &[("path", &self.ffmpeg_cmd)]),
+        };
+        self.log(text, LogTone::Dim);
+    }
+
+    fn start_probing(&mut self) {
+        let (tx, rx) = mpsc::channel();
+        let cmd = self.ffmpeg_cmd.clone();
+        std::thread::spawn(move || {
+            let version = ffmpeg::ffmpeg_version(&cmd);
+            let _ = tx.send(ProbeEvent::Version(version));
+            for backend in ENCODER_BACKENDS {
+                let ok = ffmpeg::probe_backend(&cmd, backend);
+                if tx.send(ProbeEvent::Backend { key: backend.key, available: ok }).is_err() {
+                    return;
+                }
+            }
+            let _ = tx.send(ProbeEvent::Done);
+        });
+        self.probe_rx = Some(rx);
+    }
+
+    fn poll_probe(&mut self, ctx: &egui::Context) {
+        let mut events = Vec::new();
+        if let Some(rx) = &self.probe_rx {
+            while let Ok(ev) = rx.try_recv() {
+                events.push(ev);
+            }
+        }
+        if events.is_empty() {
+            return;
+        }
+        for ev in events {
+            match ev {
+                ProbeEvent::Version(v) => {
+                    if !v.is_empty() {
+                        let line = tf(self.lang, "log_ffmpeg_version", &[("ver", &v)]);
+                        self.log(line, LogTone::Dim);
+                    }
+                }
+                ProbeEvent::Backend { key, available } => {
+                    if let Some(slot) = self.availability.iter_mut().find(|(k, _)| *k == key) {
+                        slot.1 = if available { ProbeState::Available } else { ProbeState::Unavailable };
+                    }
+                    if available && self.selected_backend.is_none() {
+                        self.selected_backend = Some(key);
+                    }
+                }
+                ProbeEvent::Done => {
+                    self.probing_done = true;
+                    self.probe_rx = None;
+                    match self.selected_backend.and_then(backend_by_key) {
+                        Some(b) => {
+                            let line = tf(self.lang, "log_acceleration", &[("label", b.label)]);
+                            self.log(line, LogTone::Accent);
+                        }
+                        None => {
+                            let line = tf(self.lang, "log_no_encoder", &[]);
+                            self.log(line, LogTone::Bad);
+                        }
+                    }
+                    let lang = self.lang;
+                    for backend in ENCODER_BACKENDS {
+                        let ok = self.probe_state(backend.key) == ProbeState::Available;
+                        let status = tr(lang, if ok { "log_available" } else { "log_unavailable" });
+                        self.log_normal(format!("  {:<22} {}", backend.label, status));
+                    }
+                    self.log_encoder_info();
+                }
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    fn log_encoder_info(&mut self) {
+        let Some(backend) = self.backend() else { return };
+        let lang = self.lang;
+        let codec = tf(lang, "log_encoder_codec", &[("codec", backend.codec)]);
+        let qargs = build_ffmpeg_args(backend.key, self.quality, Resolution::Source);
+        // Only the encoder-specific arguments, not the common tail.
+        let specific: Vec<String> = qargs
+            .iter()
+            .skip(2)
+            .take(qargs.len().saturating_sub(2 + COMMON_ARGS.len()))
+            .cloned()
+            .collect();
+        let qtext = specific.join(" ");
+        let qline = tf(lang, "log_quality_args", &[("args", &qtext)]);
+        let value = match self.resolution.size() {
+            Some((w, h)) => tf(
+                lang,
+                "log_resolution_target",
+                &[
+                    ("label", tr(lang, self.resolution.label_key())),
+                    ("w", &w.to_string()),
+                    ("h", &h.to_string()),
+                    ("filter", &scale_filter(self.resolution).unwrap_or_default()),
+                ],
+            ),
+            None => tf(lang, "log_resolution_source", &[]),
+        };
+        let rline = tf(lang, "log_resolution", &[("value", &value)]);
+        let cline = tf(lang, "log_common_args", &[("args", &COMMON_ARGS.join(" "))]);
+        for line in [codec, qline, rline, cline] {
+            self.log(line, LogTone::Normal);
+        }
+    }
+
+    // ---------------------------------------------------------------- list model
+
+    fn add_paths(&mut self, paths: Vec<String>) -> (usize, usize) {
+        let mut known: HashSet<String> = self.files.iter().map(|f| f.path.to_lowercase()).collect();
+        let mut added = 0usize;
+        let mut duplicates = 0usize;
+        for raw in paths {
+            let path = clean_path(&raw);
+            if path.is_empty() {
+                continue;
+            }
+            let key = path.to_lowercase();
+            if known.contains(&key) {
+                duplicates += 1;
+                continue;
+            }
+            known.insert(key);
+            self.files.push(FileItem::from_path(path));
+            added += 1;
+        }
+        if added > 0 {
+            self.preview_dirty = true;
+            self.completion = None;
+        }
+        (added, duplicates)
+    }
+
+    fn refresh_preview(&mut self) {
+        if !self.preview_dirty {
+            return;
+        }
+        let sources: Vec<String> = self.files.iter().map(|f| f.path.clone()).collect();
+        let dir = settings::resolve_output_dir(&self.output_text);
+        let plan = naming::plan_outputs(&sources, &dir);
+        self.preview_finals = plan.into_iter().map(|(_, dst)| dst).collect();
+        self.preview_dirty = false;
+    }
+
+    fn reset_rows(&mut self) {
+        for f in &mut self.files {
+            f.status = RowStatus::Pending;
+            f.expanded = false;
+        }
+    }
+
+    fn set_notice(&mut self, kind: NoticeKind, title: String, body: String) {
+        self.notice = Some(Notice { kind, title, body });
+    }
+
+    fn set_status(&mut self, text: String) {
+        self.status_text = text;
+    }
+
+    fn add_files_dialog(&mut self) {
+        if self.is_busy() {
+            self.set_notice(NoticeKind::Info, self.t("status_cannot_add").into(), String::new());
+            return;
+        }
+        let picked = rfd::FileDialog::new()
+            .set_title(self.t("fd_select_videos"))
+            .add_filter(self.t("fd_video_files"), &["mp4", "mov", "mkv", "avi", "wmv", "flv", "webm", "m4v", "mts", "m2ts"])
+            .add_filter(self.t("fd_all_files"), &["*"])
+            .pick_files();
+        let Some(paths) = picked else { return };
+        let paths: Vec<String> = paths.into_iter().map(|p| p.to_string_lossy().into_owned()).collect();
+        let (added, _) = self.add_paths(paths);
+        let total = self.files.len();
+        let status = tf(self.lang, "status_added_files", &[("n", &added.to_string()), ("total", &total.to_string())]);
+        self.set_status(status);
+        let line = tf(self.lang, "log_added_files", &[("n", &added.to_string())]);
+        self.log_normal(line);
+        self.notice = None;
+    }
+
+    fn add_folder_dialog(&mut self) {
+        if self.is_busy() {
+            self.set_notice(NoticeKind::Info, self.t("status_cannot_add").into(), String::new());
+            return;
+        }
+        let Some(folder) = rfd::FileDialog::new().set_title(self.t("fd_select_folder")).pick_folder() else { return };
+        let folder = folder.to_string_lossy().into_owned();
+        let videos = videos_in_folder(&folder);
+        let (added, _) = self.add_paths(videos);
+        let status = tf(self.lang, "status_added_folder", &[("n", &added.to_string())]);
+        self.set_status(status);
+        let line = tf(self.lang, "log_added_folder", &[("path", &folder), ("n", &added.to_string())]);
+        self.log_normal(line);
+        self.notice = None;
+    }
+
+    fn load_list_dialog(&mut self) {
+        if self.is_busy() {
+            self.set_notice(NoticeKind::Info, self.t("status_cannot_add").into(), String::new());
+            return;
+        }
+        let Some(path) = rfd::FileDialog::new()
+            .set_title(self.t("fd_select_list"))
+            .add_filter(self.t("fd_text_files"), &["txt"])
+            .add_filter(self.t("fd_all_files"), &["*"])
+            .pick_file()
+        else {
+            return;
+        };
+        let path = path.to_string_lossy().into_owned();
+        let _ = self.load_list_file(&path);
+    }
+
+    fn load_list_file(&mut self, path: &str) -> Result<usize, String> {
+        match std::fs::read_to_string(path) {
+            Ok(text) => {
+                let base = Path::new(path).parent().map(|p| p.to_path_buf()).unwrap_or_default();
+                let mut entries = Vec::new();
+                for (i, raw) in text.lines().enumerate() {
+                    let line = if i == 0 { raw.trim_start_matches('\u{feff}').trim() } else { raw.trim() };
+                    if line.is_empty() || line.starts_with('#') {
+                        continue;
+                    }
+                    let joined = if Path::new(line).is_absolute() {
+                        PathBuf::from(line)
+                    } else {
+                        base.join(line)
+                    };
+                    if joined.is_file() {
+                        entries.push(joined.to_string_lossy().into_owned());
+                    }
+                }
+                let (added, _) = self.add_paths(entries);
+                let status = tf(self.lang, "status_loaded_files", &[("n", &added.to_string()), ("path", path)]);
+                self.set_status(status);
+                let line = tf(self.lang, "log_loaded_list", &[("path", path), ("n", &added.to_string())]);
+                self.log_normal(line);
+                Ok(added)
+            }
+            Err(err) => {
+                let body = tf(self.lang, "mb_load_failed", &[("err", &err.to_string())]);
+                self.set_notice(NoticeKind::Error, self.t("mb_error_title").into(), body.clone());
+                Err(body)
+            }
+        }
+    }
+
+    fn handle_drop(&mut self, paths: Vec<String>) {
+        if self.is_busy() {
+            self.set_status(self.t("status_cannot_add").into());
+            self.set_notice(NoticeKind::Info, self.t("status_cannot_add").into(), String::new());
+            return;
+        }
+        let mut total_added = 0usize;
+        for raw in paths {
+            let path = raw.trim().trim_matches('"').to_string();
+            let p = Path::new(&path);
+            if p.is_dir() {
+                let videos = videos_in_folder(&path);
+                let added = self.add_paths(videos).0;
+                let line = tf(self.lang, "log_dropped_folder", &[("path", &path), ("n", &added.to_string())]);
+                self.log_normal(line);
+                total_added += added;
+            } else if p.is_file() {
+                if path.to_lowercase().ends_with(".txt") {
+                    let before = self.files.len();
+                    let _ = self.load_list_file(&path);
+                    total_added += self.files.len().saturating_sub(before);
+                    continue;
+                }
+                if naming::is_video_path(p) {
+                    total_added += self.add_paths(vec![path]).0;
+                }
+            }
+        }
+        let status = tf(self.lang, "status_added_drop", &[("n", &total_added.to_string()), ("total", &self.files.len().to_string())]);
+        self.set_status(status);
+        let line = tf(self.lang, "log_drop_complete", &[("n", &total_added.to_string())]);
+        self.log_normal(line);
+        if total_added > 0 {
+            self.notice = None;
+        }
+    }
+
+    fn handle_initial_paths(&mut self, args: Vec<String>) {
+        let mut videos = Vec::new();
+        for raw in args {
+            let path = raw.trim().trim_matches('"').to_string();
+            let p = Path::new(&path);
+            if p.is_dir() {
+                let line = tf(self.lang, "log_initial_folder", &[("path", &path)]);
+                self.log_normal(line);
+                videos.extend(videos_in_folder(&path));
+            } else if p.is_file() {
+                if path.to_lowercase().ends_with(".txt") {
+                    let _ = self.load_list_file(&path);
+                } else if naming::is_video_path(p) {
+                    videos.push(path);
+                }
+            }
+        }
+        self.add_paths(videos);
+        let status = tf(self.lang, "status_loaded_cmdline", &[("n", &self.files.len().to_string())]);
+        self.set_status(status);
+    }
+
+    fn remove_selected(&mut self) {
+        if self.files.is_empty() {
+            return;
+        }
+        if self.is_busy() {
+            self.set_status(self.t("status_cannot_add").into());
+            return;
+        }
+        if self.selected.is_empty() {
+            self.set_status(self.t("status_nothing_selected").into());
+            return;
+        }
+        let mut indices: Vec<usize> = self.selected.iter().copied().collect();
+        indices.sort_unstable();
+        let removed = indices.len();
+        for idx in indices.into_iter().rev() {
+            if idx < self.files.len() {
+                self.files.remove(idx);
+            }
+        }
+        self.selected.clear();
+        self.focus_idx = None;
+        self.anchor_idx = None;
+        self.preview_dirty = true;
+        let status = tf(self.lang, "status_removed", &[("n", &removed.to_string()), ("total", &self.files.len().to_string())]);
+        self.set_status(status);
+        let line = tf(self.lang, "log_removed", &[("n", &removed.to_string())]);
+        self.log_normal(line);
+        self.completion = None;
+    }
+
+    fn clear_list(&mut self) {
+        if self.is_busy() {
+            self.set_status(self.t("status_cannot_add").into());
+            return;
+        }
+        self.files.clear();
+        self.selected.clear();
+        self.focus_idx = None;
+        self.anchor_idx = None;
+        self.preview_finals.clear();
+        self.preview_dirty = false;
+        self.completion = None;
+        self.set_status(self.t("status_list_cleared").into());
+    }
+
+    // ---------------------------------------------------------------- batching
+
+    fn begin_batch(&mut self, ctx: &egui::Context) {
+        if self.is_busy() {
+            self.set_notice(NoticeKind::Info, self.t("mb_busy_title").into(), self.t("mb_busy_msg").into());
+            return;
+        }
+        if self.is_updating() {
+            self.set_notice(NoticeKind::Info, self.t("update_running_title").into(), self.t("update_running_msg").into());
+            return;
+        }
+        if self.files.is_empty() {
+            self.set_notice(NoticeKind::Warn, self.t("mb_no_files_title").into(), self.t("mb_no_files_msg").into());
+            return;
+        }
+        if !self.probing_done {
+            self.set_notice(NoticeKind::Info, self.t("probing").into(), String::new());
+            return;
+        }
+        let Some(backend) = self.backend() else {
+            self.set_notice(NoticeKind::Error, self.t("mb_no_encoder_title").into(), self.t("mb_no_encoder_msg").into());
+            return;
+        };
+        let backend_key = backend.key;
+
+        let output_dir = settings::resolve_output_dir(&self.output_text);
+        let output_dir = clean_path(&output_dir);
+        if self.output_text.trim().is_empty() {
+            self.output_text = output_dir.clone();
+            self.preview_dirty = true;
+        }
+        let created = std::fs::create_dir_all(&output_dir).is_ok() && Path::new(&output_dir).is_dir();
+        if !created {
+            let body = tf(self.lang, "mb_output_failed_msg", &[("path", &output_dir)]);
+            self.set_notice(NoticeKind::Error, self.t("mb_output_failed_title").into(), body);
+            return;
+        }
+
+        // Files deleted since they were added would otherwise fail one by one.
+        let missing: Vec<String> = self.files.iter().filter(|f| !Path::new(&f.path).is_file()).map(|f| f.path.clone()).collect();
+        if !missing.is_empty() {
+            for path in &missing {
+                let line = tf(self.lang, "log_missing_source", &[("path", path)]);
+                self.log(line, LogTone::Dim);
+            }
+            self.files.retain(|f| Path::new(&f.path).is_file());
+            self.selected.clear();
+            self.focus_idx = None;
+            self.anchor_idx = None;
+            self.preview_dirty = true;
+            let body = tf(self.lang, "mb_missing_source_msg", &[("n", &missing.len().to_string())]);
+            self.set_notice(NoticeKind::Warn, self.t("mb_missing_source_title").into(), body);
+            if self.files.is_empty() {
+                return;
+            }
+        } else {
+            self.notice = None;
+        }
+
+        self.reset_rows();
+        let sources: Vec<String> = self.files.iter().map(|f| f.path.clone()).collect();
+        let plan = naming::plan_outputs(&sources, &output_dir);
+        let finals: Vec<String> = plan.iter().map(|(_, dst)| dst.clone()).collect();
+        self.preview_finals = finals.clone();
+        self.preview_dirty = false;
+        self.selected.clear();
+        self.focus_idx = None;
+        self.anchor_idx = None;
+
+        let quality = self.quality;
+        let resolution = self.resolution;
+        let concurrency = self.concurrency.clamp(1, 16) as usize;
+        let batch_id = self.next_batch_id;
+        self.next_batch_id += 1;
+        let total = sources.len();
+        let job = BatchJob {
+            batch_id,
+            ffmpeg: self.ffmpeg_cmd.clone(),
+            backend_key: backend.key.to_string(),
+            quality,
+            resolution,
+            concurrency,
+            output_dir: output_dir.clone(),
+            sources: sources.clone(),
+            finals: finals.clone(),
+        };
+        let (control, rx) = worker::spawn_batch(job);
+        self.worker_rx = Some(rx);
+        self.batch = Some(BatchRun {
+            id: batch_id,
+            control: Some(control),
+            started: Instant::now(),
+            backend_key,
+            quality,
+            resolution,
+            total,
+            finished: 0,
+            succeeded: 0,
+            failed: 0,
+            fractions: vec![0.0; total],
+            displayed: vec![0.0; total],
+            stopping: false,
+        });
+        self.completion = None;
+        self.has_errors = false;
+        self.copied_at = None;
+
+        // Log the run exactly the way 1.0.2 did.
+        let lang = self.lang;
+        let qlabel = tr(lang, quality.label_key());
+        let rlabel = tr(lang, resolution.label_key());
+        let start_line = tf(
+            lang,
+            "log_start",
+            &[
+                ("total", &total.to_string()),
+                ("n", &concurrency.to_string()),
+                ("label", backend.label),
+                ("quality", qlabel),
+                ("resolution", rlabel),
+            ],
+        );
+        self.log(start_line, LogTone::Accent);
+        self.log_output_plan(&sources, &finals, &output_dir);
+        if backend.codec == "libsvtav1" {
+            let line = tf(lang, "log_cpu_slow", &[]);
+            self.log(line, LogTone::Dim);
+        }
+        let note = tf(lang, "log_eta_note", &[]);
+        self.log(note, LogTone::Dim);
+        self.scroll_to_idx = Some(0);
+        ctx.request_repaint();
+    }
+
+    fn log_output_plan(&mut self, sources: &[String], finals: &[String], output_dir: &str) {
+        let lang = self.lang;
+        let line = tf(lang, "log_output_dir", &[("path", output_dir)]);
+        self.log_normal(line);
+        let out_key = norm_key(output_dir);
+        if !output_dir.is_empty() && sources.iter().all(|s| norm_key(&parent_dir(s)) == out_key) {
+            let warn = tf(lang, "log_output_overwrites", &[]);
+            self.log(warn, LogTone::Dim);
+        }
+        for (src, dst) in sources.iter().zip(finals.iter()) {
+            let line = tf(lang, "log_output_planned", &[("src", src), ("dst", dst)]);
+            self.log_normal(line);
+        }
+    }
+
+    fn stop_batch(&mut self, ctx: &egui::Context) {
+        let Some(batch) = &mut self.batch else { return };
+        if let Some(control) = &batch.control {
+            control.stop();
+        }
+        batch.stopping = true;
+        let line = tf(self.lang, "log_stop_requested", &[]);
+        self.set_status(self.t("stopping").into());
+        self.log(line, LogTone::Dim);
+        ctx.request_repaint();
+    }
+
+    fn poll_worker(&mut self, ctx: &egui::Context) {
+        let mut events = Vec::new();
+        if let Some(rx) = &self.worker_rx {
+            while let Ok(ev) = rx.try_recv() {
+                events.push(ev);
+            }
+        }
+        if events.is_empty() {
+            return;
+        }
+        let lang = self.lang;
+        for ev in events {
+            match ev {
+                WorkerEvent::FileStarted { batch_id, idx } => {
+                    if self.batch.as_ref().map(|b| b.id) != Some(batch_id) {
+                        continue;
+                    }
+                    if let Some(file) = self.files.get_mut(idx) {
+                        file.status = RowStatus::Running { pct: Some(0.0), eta: None };
+                        file.expanded = false;
+                    }
+                    let path = self.files.get(idx).map(|f| f.path.clone()).unwrap_or_default();
+                    let line = tf(lang, "log_queued", &[("path", &path)]);
+                    self.log_normal(line);
+                }
+                WorkerEvent::FileProgress { batch_id, idx, pct, eta, .. } => {
+                    let Some(batch) = &mut self.batch else { continue };
+                    if batch.id != batch_id || idx >= self.files.len() {
+                        continue;
+                    }
+                    if let Some(p) = pct {
+                        batch.fractions[idx] = (p / 100.0).clamp(0.0, 1.0);
+                    }
+                    let file = &mut self.files[idx];
+                    let shown = match &file.status {
+                        RowStatus::Running { pct: Some(prev), .. } => Some(pct.unwrap_or(*prev)),
+                        _ => Some(pct.unwrap_or(0.0)),
+                    };
+                    file.status = RowStatus::Running { pct: shown, eta };
+                }
+                WorkerEvent::FileFinished { batch_id, idx, outcome } => {
+                    let Some(batch) = &mut self.batch else { continue };
+                    if batch.id != batch_id || idx >= self.files.len() {
+                        continue;
+                    }
+                    let source = self.files[idx].path.clone();
+                    match outcome {
+                        FileOutcome::Done { final_path } => {
+                            batch.finished += 1;
+                            batch.succeeded += 1;
+                            batch.fractions[idx] = 1.0;
+                            self.files[idx].status = RowStatus::Done { final_path: final_path.clone() };
+                            self.files[idx].expanded = false;
+                            let line = tf(lang, "log_done", &[("path", &final_path)]);
+                            self.log(line, LogTone::Good);
+                        }
+                        FileOutcome::Failed { kind, detail } => {
+                            batch.finished += 1;
+                            batch.failed += 1;
+                            // A failure is finished, not done: keep it out of the
+                            // progress numerator so the ruler and ETA only measure
+                            // work that can still produce an output.
+                            batch.fractions[idx] = 0.0;
+                            batch.displayed[idx] = 0.0;
+                            let (log_text, row_detail) = match &kind {
+                                FailKind::SpawnMissing => {
+                                    (tf(lang, "log_ffmpeg_missing", &[("path", &source)]), detail.clone())
+                                }
+                                FailKind::SpawnOther(err) => {
+                                    let base = tf(lang, "log_failed", &[("path", &source)]);
+                                    (format!("{base}\n{err}"), err.clone())
+                                }
+                                FailKind::Exit(code) => {
+                                    let base = tf(lang, "log_failed", &[("path", &source)]);
+                                    let full = if detail.is_empty() { base } else { format!("{base}\n{detail}") };
+                                    let rd = if detail.is_empty() {
+                                        tf(lang, "err_exit", &[("code", &code.to_string())])
+                                    } else {
+                                        detail.clone()
+                                    };
+                                    (full, rd)
+                                }
+                                FailKind::Replace(err) => {
+                                    let line = tf(lang, "log_replace_failed", &[("path", &source), ("err", err)]);
+                                    (line, err.clone())
+                                }
+                            };
+                            let row_detail = if row_detail.trim().is_empty() {
+                                self.files[idx].path.clone()
+                            } else {
+                                row_detail
+                            };
+                            self.files[idx].status = RowStatus::Failed { detail: row_detail };
+                            self.files[idx].expanded = false;
+                            self.log(log_text, LogTone::Bad);
+                        }
+                        FileOutcome::Canceled => {
+                            batch.fractions[idx] = 0.0;
+                            self.files[idx].status = RowStatus::Pending;
+                            self.files[idx].expanded = false;
+                            let line = tf(lang, "log_canceled", &[("path", &source)]);
+                            self.log(line, LogTone::Dim);
+                        }
+                    }
+                }
+                WorkerEvent::AllFinished { batch_id, stopped } => {
+                    if self.batch.as_ref().map(|b| b.id) != Some(batch_id) {
+                        continue;
+                    }
+                    if let Some(mut run) = self.batch.take() {
+                        let elapsed = run.started.elapsed().as_secs_f64();
+                        let stopped = stopped || run.stopping;
+                        self.completion = Some(Completion {
+                            stopped,
+                            done: run.succeeded,
+                            failed: run.failed,
+                            total: run.total,
+                            elapsed,
+                        });
+                        self.set_status(self.t(if stopped { "stopped_by_user" } else { "done" }).into());
+                        if run.failed > 0 && !self.show_log {
+                            self.show_log = true;
+                            self.log_stick = true;
+                        }
+                        run.control.take();
+                    }
+                    self.worker_rx = None;
+                    self.save_now();
+                    ctx.request_repaint();
+                    if self.exit_after_stop {
+                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    }
+                }
+            }
+        }
+        ctx.request_repaint();
+    }
+
+    // ---------------------------------------------------------------- settings / actions
+
+    fn apply_action(&mut self, action: Action, ctx: &egui::Context) {
+        match action {
+            Action::AddFiles => self.add_files_dialog(),
+            Action::AddFolder => self.add_folder_dialog(),
+            Action::LoadList => self.load_list_dialog(),
+            Action::ClearList => self.clear_list(),
+            Action::RemoveSelected => self.remove_selected(),
+            Action::ClearSelection => {
+                self.selected.clear();
+                self.focus_idx = None;
+                self.anchor_idx = None;
+            }
+            Action::Start => self.begin_batch(ctx),
+            Action::Stop => self.stop_batch(ctx),
+            Action::ToggleTheme => {
+                self.theme = self.theme.toggled();
+                self.pal = theme::palette(self.theme);
+                theme::install_style(ctx, self.theme);
+                ctx.send_viewport_cmd(ViewportCommand::SetTheme(match self.theme {
+                    ThemeKind::Dark => egui::SystemTheme::Dark,
+                    ThemeKind::Light => egui::SystemTheme::Light,
+                }));
+                self.save_now();
+                ctx.request_repaint();
+            }
+            Action::SetLang(lang) => {
+                if lang != self.lang {
+                    self.lang = lang;
+                    theme::install_fonts(ctx, lang);
+                    self.save_now();
+                    ctx.request_repaint();
+                }
+            }
+            Action::ToggleLog => {
+                self.show_log = !self.show_log;
+                if self.show_log {
+                    self.log_stick = true;
+                }
+            }
+            Action::CopyLog => {
+                let text: String = self.log.iter().map(|l| l.text.as_str()).collect::<Vec<_>>().join("\n");
+                ctx.copy_text(text);
+                self.copied_at = Some(Instant::now());
+            }
+            Action::ClearLog => {
+                self.log.clear();
+                self.has_errors = false;
+                self.copied_at = None;
+            }
+            Action::DismissNotice => self.notice = None,
+            Action::OpenOutputFolder => {
+                let dir = clean_path(&settings::resolve_output_dir(&self.output_text));
+                explorer::open_folder(&dir);
+            }
+            Action::ChooseOutput => {
+                if self.is_busy() {
+                    return;
+                }
+                let current = self.output_text.trim().to_string();
+                let start = if current.is_empty() {
+                    self.files.first().map(|f| f.folder.clone()).unwrap_or_else(settings::default_output_dir)
+                } else {
+                    current
+                };
+                let mut dialog = rfd::FileDialog::new().set_title(self.t("fd_select_output"));
+                if Path::new(&start).is_dir() {
+                    dialog = dialog.set_directory(&start);
+                }
+                if let Some(folder) = dialog.pick_folder() {
+                    let folder = clean_path(&folder.to_string_lossy());
+                    self.output_text = folder.clone();
+                    self.preview_dirty = true;
+                    self.refresh_preview();
+                    let line = tf(self.lang, "log_output_dir", &[("path", &folder)]);
+                    self.log_normal(line);
+                    self.notice = None;
+                    self.save_now();
+                }
+            }
+            Action::ResetOutput => {
+                if self.is_busy() {
+                    return;
+                }
+                self.output_text = settings::default_output_dir();
+                self.preview_dirty = true;
+                self.notice = None;
+                self.save_now();
+            }
+            Action::SelectBackend(key) => {
+                if self.probe_state(key) != ProbeState::Available {
+                    return;
+                }
+                if self.selected_backend == Some(key) {
+                    return;
+                }
+                self.selected_backend = Some(key);
+                if let Some(backend) = backend_by_key(key) {
+                    let line = tf(self.lang, "log_encoder_switched", &[("label", backend.label)]);
+                    self.log(line, LogTone::Accent);
+                }
+                self.log_encoder_info();
+                self.save_now();
+            }
+            Action::SetQuality(q) => {
+                if self.quality == q {
+                    return;
+                }
+                self.quality = q;
+                let label = tr(self.lang, q.label_key());
+                let line = tf(self.lang, "log_quality_switched", &[("label", label)]);
+                self.log(line, LogTone::Accent);
+                self.log_encoder_info();
+                self.save_now();
+            }
+            Action::SetResolution(r) => {
+                if self.resolution == r {
+                    return;
+                }
+                self.resolution = r;
+                let label = tr(self.lang, r.label_key());
+                let line = tf(self.lang, "log_resolution_switched", &[("label", label)]);
+                self.log(line, LogTone::Accent);
+                self.log_encoder_info();
+                self.save_now();
+            }
+            Action::StepConcurrency(delta) => {
+                let next = (self.concurrency + delta).clamp(1, 16);
+                if next != self.concurrency {
+                    self.concurrency = next;
+                    self.save_now();
+                }
+            }
+            Action::RevealSource(idx) => {
+                if let Some(file) = self.files.get(idx) {
+                    explorer::open_in_explorer(&file.path);
+                }
+            }
+            Action::RevealOutput(idx) => {
+                if let Some(FileItem { status: RowStatus::Done { final_path }, .. }) = self.files.get(idx) {
+                    explorer::open_in_explorer(final_path);
+                }
+            }
+            Action::ToggleError(idx) => {
+                if let Some(file) = self.files.get_mut(idx) {
+                    file.expanded = !file.expanded;
+                }
+            }
+            Action::CopyPath(path) => {
+                ctx.copy_text(path);
+                self.copied_at = Some(Instant::now());
+            }
+            Action::StartUpdate => self.begin_update(ctx),
+            Action::CloseDialogCancel => self.close_dialog = false,
+            Action::CloseDialogQuit => {
+                self.close_dialog = false;
+                self.save_now();
+                if self.is_busy() {
+                    self.exit_after_stop = true;
+                    self.stop_batch(ctx);
+                } else {
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+            }
+        }
+    }
+}
+
+// ------------------------------------------------------------------ widgets
+
+impl ConverterApp {
+    fn button_colors(&self, kind: BtnKind, enabled: bool, hovered: bool, pressed: bool) -> (Color32, Color32, Stroke) {
+        let p = &self.pal;
+        if !enabled {
+            return (p.raised, p.disabled, Stroke::new(1.0, p.line));
+        }
+        match kind {
+            BtnKind::Primary => {
+                let fill = if pressed { p.accent_pressed } else if hovered { p.accent_hover } else { p.accent };
+                (fill, p.on_accent, Stroke::NONE)
+            }
+            BtnKind::Tonal => {
+                let fill = if pressed { p.accent_tint } else if hovered { p.accent_tint_hi } else { p.accent_tint };
+                let stroke = if hovered || pressed { p.accent } else { p.accent_border };
+                (fill, p.accent_text, Stroke::new(1.0, stroke))
+            }
+            BtnKind::Secondary => {
+                let fill = if pressed { p.pressed } else if hovered { p.raised_hover } else { p.raised };
+                let stroke = if hovered || pressed { p.line_strong } else { p.line };
+                (fill, p.text, Stroke::new(1.0, stroke))
+            }
+            BtnKind::Ghost => {
+                let fill = if pressed { p.pressed } else if hovered { p.raised } else { Color32::TRANSPARENT };
+                let stroke = if pressed { Stroke::new(1.0, p.line) } else { Stroke::NONE };
+                (fill, if hovered { p.text } else { p.muted }, stroke)
+            }
+            BtnKind::Danger => {
+                let fill = if pressed { p.danger_tint } else if hovered { icons::lerp_color(p.danger_tint, p.danger, 0.12) } else { p.danger_tint };
+                let stroke = if hovered || pressed { p.danger } else { p.danger_border };
+                (fill, p.danger, Stroke::new(1.0, stroke))
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn button(
+        &self,
+        ui: &mut Ui,
+        rect: Rect,
+        id: Id,
+        label: &str,
+        icon: Option<Icon>,
+        kind: BtnKind,
+        enabled: bool,
+        font: FontId,
+        radius: u8,
+    ) -> (Response, bool) {
+        let p = &self.pal;
+        let sense = if enabled { Sense::click() } else { Sense::hover() };
+        let mut resp = ui.interact(rect, id, sense);
+        if enabled {
+            resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+        }
+        let hovered = enabled && resp.hovered();
+        let pressed = enabled && resp.is_pointer_button_down_on();
+        let key_click = enabled && resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space));
+        let (fill, fg, stroke) = self.button_colors(kind, enabled, hovered, pressed);
+        let painter = ui.painter();
+        if fill != Color32::TRANSPARENT {
+            painter.rect_filled(rect, CornerRadius::same(radius), fill);
+        }
+        if stroke != Stroke::NONE {
+            painter.rect_stroke(rect, CornerRadius::same(radius), stroke, StrokeKind::Inside);
+        }
+        // Focus ring sits outside the control, in amber.
+        if resp.has_focus() && enabled {
+            let ring = rect.expand(2.0);
+            painter.rect_stroke(ring, CornerRadius::same(radius + 2), Stroke::new(1.5, p.accent), StrokeKind::Inside);
+        }
+        let icon_px = 15.0;
+        let gap = 7.0;
+        let text_w = painter.layout_no_wrap(label.to_string(), font.clone(), fg).size().x;
+        let total_w = text_w + if icon.is_some() { icon_px + gap } else { 0.0 };
+        let start_x = rect.center().x - total_w / 2.0;
+        if let Some(ic) = icon {
+            let ir = Rect::from_min_size(pos2(start_x, rect.center().y - icon_px / 2.0), Vec2::splat(icon_px));
+            ic.paint(painter, ir, fg, 1.7, fill);
+        }
+        let tx = start_x + if icon.is_some() { icon_px + gap } else { 0.0 };
+        painter.text(pos2(tx, rect.center().y), Align2::LEFT_CENTER, label, font, fg);
+        let clicked = enabled && (resp.clicked() || key_click);
+        (resp, clicked)
+    }
+
+    fn measure_button(&self, ui: &Ui, label: &str, icon: Option<Icon>, font: FontId, pad_x: f32) -> f32 {
+        let tw = ui.painter().layout_no_wrap(label.to_string(), font, Color32::WHITE).size().x;
+        tw + if icon.is_some() { 15.0 + 7.0 } else { 0.0 } + pad_x * 2.0
+    }
+
+    fn elide(&self, p: &egui::Painter, text: &str, font: &FontId, max_w: f32) -> String {
+        if max_w <= 0.0 {
+            return String::new();
+        }
+        let full = p.layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE);
+        if full.size().x <= max_w {
+            return text.to_string();
+        }
+        let chars: Vec<char> = text.chars().collect();
+        let mut lo = 0usize;
+        let mut hi = chars.len();
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2;
+            let candidate: String = chars[..mid].iter().collect::<String>() + "…";
+            let w = p.layout_no_wrap(candidate, font.clone(), Color32::WHITE).size().x;
+            if w <= max_w {
+                lo = mid;
+            } else {
+                hi = mid - 1;
+            }
+        }
+        if lo == 0 {
+            "…".to_string()
+        } else {
+            chars[..lo].iter().collect::<String>() + "…"
+        }
+    }
+
+    fn elide_middle(&self, p: &egui::Painter, text: &str, font: &FontId, max_w: f32) -> String {
+        if max_w <= 0.0 {
+            return String::new();
+        }
+        let full = p.layout_no_wrap(text.to_string(), font.clone(), Color32::WHITE);
+        if full.size().x <= max_w {
+            return text.to_string();
+        }
+        let chars: Vec<char> = text.chars().collect();
+        // Keep more of the tail than the head: folder names live at the end.
+        for keep_total in (2..chars.len()).rev() {
+            let head = keep_total / 3;
+            let tail = keep_total - head;
+            let candidate: String = chars[..head].iter().collect::<String>() + "…" + &chars[chars.len() - tail..].iter().collect::<String>();
+            let w = p.layout_no_wrap(candidate.clone(), font.clone(), Color32::WHITE).size().x;
+            if w <= max_w {
+                return candidate;
+            }
+        }
+        "…".to_string()
+    }
+}
+// ------------------------------------------------------------------ frame
+
+impl ConverterApp {
+    pub fn update_ui(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+        let now = ctx.input(|i| i.time);
+        let dt = ((now - self.last_frame) as f32).clamp(0.0, 0.25);
+        self.last_frame = now;
+
+        // The theme command sent while the window was being created can be lost;
+        // once the event loop is running, re-apply the saved theme so a saved
+        // light theme also gets a light native title bar on launch, not only
+        // after a manual toggle.
+        if let Some(at) = self.theme_sync_at {
+            let settle = Duration::from_millis(260);
+            if at.elapsed() >= settle {
+                self.theme_sync_at = None;
+                ctx.send_viewport_cmd(ViewportCommand::SetTheme(match self.theme {
+                    ThemeKind::Dark => egui::SystemTheme::Dark,
+                    ThemeKind::Light => egui::SystemTheme::Light,
+                }));
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(settle - at.elapsed());
+            }
+        }
+
+        // Native close button: ask before abandoning a running batch.
+        let close_requested = ctx.input(|i| i.viewport().close_requested());
+        if close_requested {
+            if self.update_phase == UpdatePhase::Restarting {
+                // The replacement has already been launched; let this process go.
+                self.save_now();
+            } else if self.is_busy() {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                if self.close_dialog {
+                    self.apply_action(Action::CloseDialogQuit, ctx);
+                } else {
+                    self.close_dialog = true;
+                }
+            } else if self.is_updating() {
+                ctx.send_viewport_cmd(ViewportCommand::CancelClose);
+                self.set_notice(NoticeKind::Info, self.t("update_running_title").into(), self.t("update_running_msg").into());
+            } else {
+                self.save_now();
+            }
+        }
+
+        self.poll_probe(ctx);
+        self.poll_worker(ctx);
+        self.poll_update(ctx);
+
+        // Smooth the per-file progress so bars glide between ffmpeg reports.
+        if let Some(batch) = &mut self.batch {
+            for i in 0..batch.displayed.len() {
+                let target = batch.fractions[i].clamp(0.0, 1.0);
+                let cur = batch.displayed[i];
+                let k = if target >= 1.0 { 1.0 - (-dt * 14.0).exp() } else { 1.0 - (-dt * 7.0).exp() };
+                batch.displayed[i] = cur + (target - cur) * k as f64;
+            }
+        }
+        if let Some(t) = self.output_dirty_at {
+            if t.elapsed() > Duration::from_millis(550) {
+                self.save_now();
+            }
+        }
+        if let Some(t) = self.copied_at {
+            if t.elapsed() > Duration::from_millis(1600) {
+                self.copied_at = None;
+            }
+        }
+
+        // Files dropped onto the window.
+        let dropped: Vec<String> = ctx.input(|i| {
+            i.raw.dropped_files.iter().map(|f| f.path().to_string_lossy().into_owned()).collect()
+        });
+        if !dropped.is_empty() {
+            self.handle_drop(dropped);
+        }
+        let drop_hover = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        if drop_hover {
+            ctx.set_cursor_icon(CursorIcon::Copy);
+        }
+
+        self.refresh_preview();
+
+        let pal = self.pal.clone();
+        let full = ui.max_rect();
+        let painter = ui.painter().clone();
+        painter.rect_filled(full, CornerRadius::ZERO, pal.bg);
+
+        let header = Rect::from_min_max(full.min, pos2(full.max.x, full.min.y + HEADER_H));
+        let footer = Rect::from_min_max(pos2(full.min.x, full.max.y - FOOTER_H), full.max);
+        let body = Rect::from_min_max(pos2(full.min.x, header.bottom()), pos2(full.max.x, footer.top()));
+        let sidebar_w = SIDEBAR_W.min((body.width() * 0.42).max(300.0));
+        let sidebar = Rect::from_min_max(pos2(body.right() - sidebar_w, body.top()), body.max);
+        let queue = Rect::from_min_max(body.min, pos2(body.right() - sidebar_w, body.bottom()));
+
+        let mut actions: Vec<Action> = Vec::new();
+        self.draw_header(ui, ctx, header, &mut actions);
+        self.draw_sidebar(ui, ctx, sidebar, &mut actions);
+        self.draw_queue(ui, ctx, queue, drop_hover, now as f32, &mut actions);
+        self.draw_footer(ui, ctx, footer, &mut actions);
+        if drop_hover {
+            self.draw_drop_overlay(&painter, full, now as f32);
+        }
+        if self.close_dialog {
+            self.draw_close_dialog(ctx);
+        }
+        self.draw_update_dialogs(ctx);
+
+        for action in actions {
+            self.apply_action(action, ctx);
+        }
+
+        // Keep the clock moving for the states that animate.
+        let needs_clock = self.is_busy() || !self.probing_done || self.files.is_empty() || self.close_dialog || self.update_needs_poll();
+        if needs_clock {
+            ctx.request_repaint_after(Duration::from_millis(50));
+        } else if self.copied_at.is_some() {
+            ctx.request_repaint_after(Duration::from_millis(120));
+        }
+        if let Some(t) = self.output_dirty_at {
+            let remain = Duration::from_millis(550).saturating_sub(t.elapsed());
+            ctx.request_repaint_after(remain.max(Duration::from_millis(30)));
+        }
+    }
+
+    fn draw_header(&mut self, ui: &mut Ui, _ctx: &egui::Context, rect: Rect, actions: &mut Vec<Action>) {
+        let p = self.pal.clone();
+        let lang = self.lang;
+        let painter = ui.painter().clone();
+        painter.rect_filled(rect, CornerRadius::ZERO, p.bar);
+        painter.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, p.line));
+        // A thin amber glint along the very top, like light catching a panel edge.
+        painter.hline(rect.x_range(), rect.top() + 0.5, Stroke::new(1.0, with_alpha(p.accent, if p.dark { 0.10 } else { 0.0 })));
+
+        let cy = rect.center().y;
+        let logo_size = 34.0;
+        let logo_rect = Rect::from_min_size(pos2(rect.left() + PAD_X, cy - logo_size / 2.0), Vec2::splat(logo_size));
+        icons::logo(&painter, logo_rect, &p);
+
+        let wx = logo_rect.right() + 13.0;
+        let word_font = theme::font_display(21.0);
+        let r1 = painter.text(pos2(wx, cy - 7.0), Align2::LEFT_CENTER, "AV1", word_font.clone(), p.accent_text);
+        let r2 = painter.text(pos2(r1.right(), cy - 7.0), Align2::LEFT_CENTER, " Batch Converter", word_font, p.text);
+        painter.text(pos2(wx + 1.0, cy + 11.5), Align2::LEFT_CENTER, tr(lang, "tagline"), theme::font(11.5), p.muted);
+        self.draw_header_update(ui, &painter, r2.right(), cy - 7.0, actions);
+
+        let mut x = rect.right() - PAD_X;
+
+        // Theme toggle.
+        let theme_rect = Rect::from_center_size(pos2(x - 17.0, cy), Vec2::splat(34.0));
+        x -= 34.0 + 8.0;
+        let (resp, clicked) = self.button(ui, theme_rect, Id::new("btn_theme"), "", None, BtnKind::Ghost, true, theme::font(12.0), 9);
+        let hovered = resp.hovered();
+        let glyph_bg = if hovered { p.raised } else { p.bar };
+        let glyph_col = if hovered { p.accent_text } else { p.muted };
+        let glyph_rect = Rect::from_center_size(theme_rect.center(), Vec2::splat(17.0));
+        if self.theme == ThemeKind::Dark {
+            icons::sun(&painter, glyph_rect, glyph_col, 1.6);
+        } else {
+            icons::moon(&painter, glyph_rect, glyph_col, 1.6, glyph_bg);
+        }
+        let _ = resp.on_hover_text(tr(lang, "tip_theme"));
+        if clicked {
+            actions.push(Action::ToggleTheme);
+        }
+
+        // Language segmented pill: 中 | 日 | EN.
+        let seg_w = [34.0f32, 34.0, 38.0];
+        let pill_w: f32 = seg_w.iter().sum::<f32>() + 6.0;
+        let pill_rect = Rect::from_center_size(pos2(x - pill_w / 2.0, cy), vec2(pill_w, 32.0));
+        x -= pill_w + 8.0;
+        painter.rect_filled(pill_rect, CornerRadius::same(9), p.raised);
+        painter.rect_stroke(pill_rect, CornerRadius::same(9), Stroke::new(1.0, p.line), StrokeKind::Inside);
+        let langs = [(Lang::Zh, "中"), (Lang::Ja, "日"), (Lang::En, "EN")];
+        let mut sx = pill_rect.left() + 3.0;
+        for ((l, label), sw) in langs.iter().zip(seg_w.iter()) {
+            let cell = Rect::from_min_size(pos2(sx, pill_rect.top() + 3.0), vec2(*sw, 26.0));
+            sx += *sw;
+            let active = *l == lang;
+            let r = ui.interact(cell, Id::new(("lang_seg", l.key())), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            let key_click = r.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space));
+            if active {
+                painter.rect_filled(cell, CornerRadius::same(6), p.accent_tint);
+                painter.rect_stroke(cell, CornerRadius::same(6), Stroke::new(1.0, p.accent_border), StrokeKind::Inside);
+                painter.text(cell.center(), Align2::CENTER_CENTER, *label, theme::font_semibold(12.0), p.accent_text);
+            } else {
+                if r.hovered() {
+                    painter.rect_filled(cell, CornerRadius::same(6), p.raised_hover);
+                }
+                let col = if r.hovered() { p.text } else { p.muted };
+                painter.text(cell.center(), Align2::CENTER_CENTER, *label, theme::font(12.0), col);
+            }
+            if r.has_focus() {
+                painter.rect_stroke(cell.expand(1.0), CornerRadius::same(7), Stroke::new(1.5, p.accent), StrokeKind::Inside);
+            }
+            let r = r.on_hover_text(tr(lang, "tip_language"));
+            if r.clicked() || key_click {
+                actions.push(Action::SetLang(*l));
+            }
+        }
+
+        // Log drawer toggle.
+        let log_label = tr(lang, if self.show_log { "hide_log" } else { "show_log" });
+        let log_font = theme::font_semibold(12.5);
+        let lw = self.measure_button(ui, log_label, Some(Icon::List), log_font.clone(), 11.0);
+        let log_rect = Rect::from_center_size(pos2(x - lw / 2.0, cy), vec2(lw, 32.0));
+        let lr = ui.interact(log_rect, Id::new("btn_log"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        let lkey = lr.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space));
+        let lhov = lr.hovered();
+        let (lfill, lstroke, lfg) = if self.show_log {
+            (p.accent_tint, Stroke::new(1.0, p.accent_border), p.accent_text)
+        } else if lhov {
+            (p.raised_hover, Stroke::new(1.0, p.line_strong), p.text)
+        } else {
+            (p.raised, Stroke::new(1.0, p.line), p.muted)
+        };
+        painter.rect_filled(log_rect, CornerRadius::same(9), lfill);
+        painter.rect_stroke(log_rect, CornerRadius::same(9), lstroke, StrokeKind::Inside);
+        if lr.has_focus() {
+            painter.rect_stroke(log_rect.expand(2.0), CornerRadius::same(11), Stroke::new(1.5, p.accent), StrokeKind::Inside);
+        }
+        let ltw = painter.layout_no_wrap(log_label.to_string(), log_font.clone(), lfg).size().x;
+        let total_w = 15.0 + 7.0 + ltw;
+        let start_x = log_rect.center().x - total_w / 2.0;
+        icons::list(&painter, Rect::from_min_size(pos2(start_x, log_rect.center().y - 7.5), Vec2::splat(15.0)), lfg, 1.6);
+        painter.text(pos2(start_x + 22.0, log_rect.center().y), Align2::LEFT_CENTER, log_label, log_font, lfg);
+        if self.has_errors && !self.show_log {
+            painter.circle_filled(pos2(log_rect.right() - 7.0, log_rect.top() + 7.0), 3.4, p.danger);
+        }
+        let lr = lr.on_hover_text(tr(lang, if self.show_log { "hide_log" } else { "show_log" }));
+        if lr.clicked() || lkey {
+            actions.push(Action::ToggleLog);
+        }
+    }
+
+    fn draw_drop_overlay(&self, painter: &egui::Painter, full: Rect, t: f32) {
+        let p = &self.pal;
+        let scrim = if p.dark {
+            Color32::from_rgba_unmultiplied(10, 7, 6, 200)
+        } else {
+            Color32::from_rgba_unmultiplied(247, 243, 236, 220)
+        };
+        painter.rect_filled(full, CornerRadius::ZERO, scrim);
+        let plate = full.shrink(16.0);
+        draw_dashed_round_rect(painter, plate, 20.0, 11.0, 7.0, Stroke::new(2.0, p.accent));
+        let c = full.center();
+        let logo_rect = Rect::from_center_size(pos2(c.x, c.y - 66.0), Vec2::splat(54.0));
+        // A gentle breathing of the drop ring: draw the mark and copy.
+        let pulse = 0.75 + 0.25 * (t * 3.0).sin();
+        painter.circle_filled(pos2(c.x, c.y - 14.0), 70.0, with_alpha(p.accent, 0.06 * pulse));
+        icons::logo(painter, logo_rect, p);
+        painter.text(pos2(c.x, c.y + 14.0), Align2::CENTER_CENTER, tr(self.lang, "drop_overlay_title"), theme::font_semibold(22.0), p.text);
+        painter.text(pos2(c.x, c.y + 44.0), Align2::CENTER_CENTER, tr(self.lang, "drop_overlay_sub"), theme::font(13.0), p.muted);
+    }
+
+    fn draw_footer(&mut self, ui: &mut Ui, ctx: &egui::Context, rect: Rect, actions: &mut Vec<Action>) {
+        let p = self.pal.clone();
+        let lang = self.lang;
+        let painter = ui.painter().clone();
+        painter.rect_filled(rect, CornerRadius::ZERO, p.footer);
+        painter.hline(rect.x_range(), rect.top() + 0.5, Stroke::new(1.0, p.line));
+        let top = rect.top();
+        let cy = rect.center().y;
+        let x0 = rect.left() + PAD_X;
+        let right = rect.right() - PAD_X;
+
+        // Quiet shortcut: open the output folder.
+        let out_rect = Rect::from_center_size(pos2(right - 18.0, cy), Vec2::splat(36.0));
+        let (oresp, oclicked) = self.button(ui, out_rect, Id::new("btn_open_output"), "", None, BtnKind::Ghost, true, theme::font(12.0), 9);
+        let ohover = oresp.hovered();
+        icons::output_folder(&painter, Rect::from_center_size(out_rect.center(), Vec2::splat(17.0)), if ohover { p.accent_text } else { p.muted }, 1.6);
+        let _ = oresp.on_hover_text(tr(lang, "menu_open_output"));
+        if oclicked {
+            actions.push(Action::OpenOutputFolder);
+        }
+        let right_limit = out_rect.left() - 16.0;
+
+        // Primary transport button.
+        let btn_w = 204.0f32;
+        let btn_h = 48.0f32;
+        let btn_rect = Rect::from_center_size(pos2(x0 + btn_w / 2.0, cy), vec2(btn_w, btn_h));
+        let btn_font = theme::font_semibold(15.0);
+        let running = self.batch.is_some();
+        if running {
+            let stopping = self.batch.as_ref().map(|b| b.stopping).unwrap_or(false);
+            let label = tr(lang, if stopping { "stopping" } else { "stop_conversion" });
+            let (_, clicked) = self.button(ui, btn_rect, Id::new("btn_transport"), label, Some(Icon::Stop), BtnKind::Danger, !stopping, btn_font, 12);
+            if clicked {
+                actions.push(Action::Stop);
+            }
+        } else {
+            let has_files = !self.files.is_empty();
+            let (_, clicked) = self.button(ui, btn_rect, Id::new("btn_transport"), tr(lang, "start_conversion"), Some(Icon::Play), BtnKind::Primary, has_files, btn_font, 12);
+            if clicked {
+                actions.push(Action::Start);
+            }
+        }
+
+        let mid_left = btn_rect.right() + 24.0;
+        let show_readout = running || self.completion.is_some();
+        let readout_w = 178.0f32;
+        let (mid_right, readout_rect) = if show_readout {
+            let rr = Rect::from_min_max(pos2(right_limit - readout_w, top + 12.0), pos2(right_limit, rect.bottom() - 8.0));
+            let mr = rr.left() - 16.0;
+            painter.vline(rr.left() - 8.0, egui::Rangef::new(top + 18.0, rect.bottom() - 18.0), Stroke::new(1.0, p.line));
+            (mr, Some(rr))
+        } else {
+            (right_limit, None)
+        };
+        let mid_w = (mid_right - mid_left).max(10.0);
+
+        if let Some(batch) = &self.batch {
+            let finished = batch.finished;
+            let title = if batch.stopping {
+                tr(lang, "stopping").to_string()
+            } else {
+                tf(lang, "processing", &[("done", &finished.to_string()), ("total", &batch.total.to_string())])
+            };
+            let title_font = theme::font_semibold(13.5);
+            painter.text(pos2(mid_left, top + 23.0), Align2::LEFT_CENTER, &title, title_font.clone(), p.text);
+            let backend = backend_by_key(batch.backend_key);
+            let detail = format!(
+                "{} · {} · {}",
+                backend.map(|b| b.label).unwrap_or("?"),
+                tr(lang, batch.quality.label_key()),
+                tr(lang, batch.resolution.label_key())
+            );
+            let title_w = painter.layout_no_wrap(title, title_font, Color32::WHITE).size().x;
+            let detail_font = theme::font(11.5);
+            let detail = self.elide(&painter, &detail, &detail_font, mid_w - title_w - 18.0);
+            painter.text(pos2(mid_right, top + 23.0), Align2::RIGHT_CENTER, detail, detail_font, p.faint);
+
+            // Failed files are excluded from both sides of the ratio: they are
+            // finished attempts, not progress, so a quick failure cannot make
+            // the batch look half done or collapse the time-left estimate.
+            let work_total = batch.total.saturating_sub(batch.failed).max(1) as f64;
+            let work_done: f64 = batch
+                .displayed
+                .iter()
+                .enumerate()
+                .filter(|(i, _)| !matches!(self.files.get(*i).map(|f| &f.status), Some(RowStatus::Failed { .. })))
+                .map(|(_, v)| *v)
+                .sum();
+            let frac = (work_done / work_total).clamp(0.0, 1.0) as f32;
+            self.draw_ruler(&painter, Rect::from_min_size(pos2(mid_left, top + 41.0), vec2(mid_w, 9.0)), frac, p.accent, false, &p);
+
+            if let Some(rr) = readout_rect {
+                let elapsed = batch.started.elapsed().as_secs_f64();
+                let eta = if frac > 0.01 { Some((elapsed / frac as f64 - elapsed).max(0.0)) } else { None };
+                painter.text(pos2(rr.right(), rr.top() + 11.0), Align2::RIGHT_CENTER, tr(lang, "time_left"), theme::font(11.5), p.muted);
+                let value = if batch.stopping || frac >= 0.999 { "--".to_string() } else { progress::format_seconds_opt(eta) };
+                painter.text(pos2(rr.right(), rr.top() + 38.0), Align2::RIGHT_CENTER, value, theme::font_display(28.0), p.accent_text);
+            }
+        } else if let Some(comp) = &self.completion {
+            let title_key = if comp.stopped {
+                "stopped_by_user"
+            } else if comp.failed == 0 {
+                "done"
+            } else if comp.done == 0 {
+                "all_failed"
+            } else {
+                "partial_done"
+            };
+            let title_col = if comp.stopped {
+                p.text
+            } else if comp.failed == 0 {
+                p.success
+            } else if comp.done == 0 {
+                p.danger
+            } else {
+                p.accent_text
+            };
+            let title = tr(lang, title_key);
+            let title_font = theme::font_semibold(13.5);
+            let tr_title = painter.text(pos2(mid_left, top + 23.0), Align2::LEFT_CENTER, title, title_font.clone(), title_col);
+            let detail = if comp.stopped {
+                tf(
+                    lang,
+                    "batch_stopped_summary",
+                    &[("done", &comp.done.to_string()), ("failed", &comp.failed.to_string()), ("total", &comp.total.to_string())],
+                )
+            } else if comp.failed > 0 {
+                tf(lang, "batch_done_summary_failed", &[("done", &comp.done.to_string()), ("failed", &comp.failed.to_string())])
+            } else {
+                tf(lang, "batch_done_summary", &[("done", &comp.done.to_string()), ("total", &comp.total.to_string())])
+            };
+            let detail_col = if !comp.stopped && comp.failed > 0 { p.danger } else { p.muted };
+            let detail_font = theme::font(12.0);
+            let max_w = mid_right - (tr_title.right() + 16.0);
+            let detail = self.elide(&painter, &detail, &detail_font, max_w);
+            painter.text(pos2(tr_title.right() + 14.0, top + 23.0), Align2::LEFT_CENTER, detail, detail_font, detail_col);
+            // The finished ruler only counts outputs that were actually kept.
+            let frac = if comp.total == 0 { 0.0 } else { comp.done as f32 / comp.total as f32 };
+            // Full success stays green; an interrupted or partly failed batch
+            // drops back to amber so a green full bar always means all clear.
+            let fill_col = if comp.stopped {
+                p.accent_border
+            } else if comp.failed > 0 {
+                p.accent
+            } else {
+                p.success
+            };
+            self.draw_ruler(&painter, Rect::from_min_size(pos2(mid_left, top + 41.0), vec2(mid_w, 9.0)), frac.clamp(0.0, 1.0), fill_col, true, &p);
+            if let Some(rr) = readout_rect {
+                painter.text(pos2(rr.right(), rr.top() + 11.0), Align2::RIGHT_CENTER, tr(lang, "elapsed"), theme::font(11.5), p.muted);
+                painter.text(pos2(rr.right(), rr.top() + 38.0), Align2::RIGHT_CENTER, progress::format_seconds(comp.elapsed), theme::font_display(28.0), p.accent_text);
+            }
+        } else {
+            // Quiet idle state: what just happened, and where things are going.
+            let title = self.status_text.clone();
+            let title_font = theme::font_semibold(13.5);
+            let dot_col = if self.files.is_empty() { p.faint } else { p.accent };
+            painter.circle_filled(pos2(mid_left + 4.0, cy - 8.0), 3.5, dot_col);
+            painter.text(pos2(mid_left + 16.0, cy - 8.0), Align2::LEFT_CENTER, title, title_font, p.text);
+            let sub_font = theme::font(11.5);
+            if self.files.is_empty() {
+                painter.text(pos2(mid_left + 16.0, cy + 11.0), Align2::LEFT_CENTER, tr(lang, "idle_detail"), sub_font, p.faint);
+            } else {
+                let dir = clean_path(&settings::resolve_output_dir(&self.output_text));
+                let arrow = Rect::from_center_size(pos2(mid_left + 21.0, cy + 11.0), Vec2::splat(11.0));
+                icons::arrow_right(&painter, arrow, p.faint, 1.5);
+                let max_w = right_limit - (mid_left + 34.0);
+                let shown = self.elide_middle(&painter, &dir, &sub_font, max_w);
+                painter.text(pos2(mid_left + 32.0, cy + 11.0), Align2::LEFT_CENTER, shown, sub_font, p.faint);
+            }
+        }
+        let _ = ctx;
+    }
+
+    /// The signature instrument: a darkroom timer scale. Amber fill for live
+    /// work, graduated ticks below, and a paper-white cursor riding the edge.
+    fn draw_ruler(&self, painter: &egui::Painter, track: Rect, frac: f32, fill_col: Color32, complete: bool, p: &Palette) {
+        let radius = CornerRadius::same((track.height() / 2.0) as u8);
+        painter.rect_filled(track, radius, p.well);
+        painter.rect_stroke(track, radius, Stroke::new(1.0, p.line), StrokeKind::Inside);
+        let frac = frac.clamp(0.0, 1.0);
+        let fill_w = track.width() * frac;
+        if fill_w > 1.0 {
+            let fill = Rect::from_min_size(track.min, vec2(fill_w, track.height()));
+            painter.rect_filled(fill, radius, fill_col);
+        }
+        let tick_top = track.bottom() + 3.0;
+        for i in 0..=40 {
+            let t = i as f32 / 40.0;
+            let x = track.left() + track.width() * t;
+            let major = i % 4 == 0;
+            let len = if major { 6.0 } else { 3.0 };
+            let passed = t <= frac + 1e-4;
+            let col = if passed {
+                if major { if complete { p.text } else { p.accent_text } } else { with_alpha(p.accent_border, 0.95) }
+            } else if major {
+                p.line_strong
+            } else {
+                p.line
+            };
+            painter.line_segment([pos2(x, tick_top), pos2(x, tick_top + len)], Stroke::new(if major { 1.3 } else { 1.0 }, col));
+        }
+        for (t, label) in [(0.0f32, "0"), (0.25, "25"), (0.5, "50"), (0.75, "75"), (1.0, "100")] {
+            let x = track.left() + track.width() * t;
+            let passed = t <= frac + 1e-4;
+            let col = if passed { if complete { p.muted } else { p.accent_text } } else { p.faint };
+            let anchor = if t == 0.0 { Align2::LEFT_TOP } else if t == 1.0 { Align2::RIGHT_TOP } else { Align2::CENTER_TOP };
+            painter.text(pos2(x, tick_top + 10.0), anchor, label, theme::font_mono(9.5), with_alpha(col, 0.9));
+        }
+        // Cursor.
+        let mx = track.left() + track.width() * frac;
+        let mcol = if complete { p.text } else { p.text };
+        painter.line_segment([pos2(mx, track.top() - 4.0), pos2(mx, track.bottom() + 8.0)], Stroke::new(1.6, mcol));
+        painter.circle_filled(pos2(mx, track.top() - 4.0), 2.2, mcol);
+    }
+
+    fn draw_close_dialog(&mut self, ctx: &egui::Context) {
+        let p = self.pal.clone();
+        let title = self.t("mb_close_busy_title").to_string();
+        let msg = self.t("mb_close_busy_msg").to_string();
+        let quit = self.t("close_confirm_quit").to_string();
+        let cancel = self.t("close_confirm_cancel").to_string();
+        let mut result: Option<bool> = None;
+        egui::Window::new(RichText::new(title).font(theme::font_semibold(16.0)).color(p.text))
+            .collapsible(false)
+            .resizable(false)
+            .movable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .show(ctx, |ui| {
+                ui.set_width(360.0);
+                ui.add_space(6.0);
+                ui.label(RichText::new(msg).font(theme::font(13.0)).color(p.muted));
+                ui.add_space(16.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(egui::Button::new(RichText::new(quit).font(theme::font_semibold(13.0)).color(p.danger)).fill(p.danger_tint).stroke(Stroke::new(1.0, p.danger_border))).clicked() {
+                        result = Some(true);
+                    }
+                    ui.add_space(4.0);
+                    if ui.add(egui::Button::new(RichText::new(cancel).font(theme::font_semibold(13.0)).color(p.text)).fill(p.raised).stroke(Stroke::new(1.0, p.line_strong))).clicked() {
+                        result = Some(false);
+                    }
+                });
+            });
+        match result {
+            Some(true) => self.apply_action(Action::CloseDialogQuit, ctx),
+            Some(false) => self.apply_action(Action::CloseDialogCancel, ctx),
+            None => {}
+        }
+    }
+}
+
+fn draw_dashed_round_rect(painter: &egui::Painter, rect: Rect, radius: f32, dash: f32, gap: f32, stroke: Stroke) {
+    let r = radius.min(rect.width() / 2.0).min(rect.height() / 2.0);
+    let (x0, y0, x1, y1) = (rect.left(), rect.top(), rect.right(), rect.bottom());
+    let mut pts: Vec<Pos2> = Vec::new();
+    pts.push(pos2(x0 + r, y0));
+    pts.push(pos2(x1 - r, y0));
+    let steps = 8;
+    for i in 1..=steps {
+        let a = -std::f32::consts::FRAC_PI_2 + std::f32::consts::FRAC_PI_2 * i as f32 / steps as f32;
+        pts.push(pos2(x1 - r + r * a.cos(), y0 + r + r * a.sin()));
+    }
+    pts.push(pos2(x1, y1 - r));
+    for i in 1..=steps {
+        let a = std::f32::consts::FRAC_PI_2 * i as f32 / steps as f32;
+        pts.push(pos2(x1 - r + r * a.cos(), y1 - r + r * a.sin()));
+    }
+    pts.push(pos2(x0 + r, y1));
+    for i in 1..=steps {
+        let a = std::f32::consts::FRAC_PI_2 + std::f32::consts::FRAC_PI_2 * i as f32 / steps as f32;
+        pts.push(pos2(x0 + r + r * a.cos(), y1 - r + r * a.sin()));
+    }
+    pts.push(pos2(x0, y0 + r));
+    for i in 1..=steps {
+        let a = std::f32::consts::PI + std::f32::consts::FRAC_PI_2 * i as f32 / steps as f32;
+        pts.push(pos2(x0 + r + r * a.cos(), y0 + r + r * a.sin()));
+    }
+    let mut on = true;
+    let mut remain = dash;
+    let mut prev = pts[0];
+    for &next in pts.iter().skip(1) {
+        let seg_len = (next - prev).length();
+        if seg_len <= f32::EPSILON {
+            continue;
+        }
+        let dir = (next - prev) / seg_len;
+        let mut t = 0.0;
+        while t < seg_len - 1e-4 {
+            let step = remain.min(seg_len - t);
+            if on {
+                painter.line_segment([prev + dir * t, prev + dir * (t + step)], stroke);
+            }
+            t += step;
+            remain -= step;
+            if remain <= 1e-4 {
+                on = !on;
+                remain = if on { dash } else { gap };
+            }
+        }
+        prev = next;
+    }
+}
+
+include!("app_queue.rs");
+
+include!("app_sidebar.rs");
+
+include!("app_update.rs");
+
+impl eframe::App for ConverterApp {
+    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
+        self.update_ui(ui, &ctx);
+    }
+}

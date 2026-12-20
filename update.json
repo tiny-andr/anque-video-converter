@@ -1,0 +1,18 @@
+{
+  "schema": 1,
+  "version": "1.0.3",
+  "channel": "stable",
+  "published_at": "2026-12-20T18:40:00Z",
+  "notes": {
+    "zh": "• 全新原生界面：左侧转换队列、右侧输出设置、底部一个主操作，支持深色与浅色主题。\n• 支持三档质量与 4K / 1080P / 720P 输出分辨率，画面只缩小不放大。\n• 标题栏显示当前版本号；发现新版本时可直接点击升级，完成后自动重启并显示结果与更新说明。\n• 更新通过静态版本清单分发，不调用 GitHub API，也不需要账号。",
+    "ja": "• ネイティブの新しい画面：左に変換キュー、右に出力設定、下にメイン操作をひとつ。ダーク／ライトテーマに対応。\n• 3 段階の画質と 4K / 1080P / 720P の出力解像度。縮小のみで拡大はしません。\n• タイトルバーに現在のバージョンを表示。新しいバージョンがあるときはバッジをクリックするだけで更新でき、再起動後に結果と更新内容が表示されます。\n• 更新は静的なバージョン情報ファイルから配信され、GitHub API やアカウントは不要です。",
+    "en": "• A new native interface: conversion queue on the left, output settings on the right, one primary action at the bottom. Dark and light themes included.\n• Three quality tiers and 4K / 1080P / 720P output resolutions that scale down without upscaling.\n• The title bar now shows the current version. When a newer release is available, click the badge to upgrade; the app restarts and shows the result with these release notes.\n• Updates are delivered through a static version manifest — no GitHub API calls and no account required."
+  },
+  "downloads": {
+    "windows-x86_64": {
+      "url": "https://github.com/tiny-andr/av1-batch-converter/releases/download/v1.0.3/av1_batch_converter.exe",
+      "sha256": "99ee880382f757cea853f859c492dab95a61cc596065630f2be1e4ba162bc91a",
+      "size": 118241280
+    }
+  }
+}

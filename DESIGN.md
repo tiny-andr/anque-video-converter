@@ -1,0 +1,413 @@
+---
+name: "AV1 Batch Converter"
+description: "Safelight / Darkroom — a warm, instrument-grade desktop workspace for batch AV1 conversion."
+colors:
+  darkroom-black: "#14100E"
+  header-umber: "#1E1512"
+  panel-umber: "#1B1613"
+  queue-surface: "#1C1714"
+  well-ink: "#110E0C"
+  footer-soot: "#100D0B"
+  raised-umber: "#261F1A"
+  raised-hover: "#322821"
+  pressed-umber: "#1F1916"
+  hairline: "#2E2620"
+  strong-line: "#46392F"
+  cream-text: "#F4EBDC"
+  muted-taupe: "#B6A897"
+  faint-taupe: "#9F9284"
+  disabled-taupe: "#928579"
+  safelight-amber: "#FFAE5C"
+  amber-hover: "#FFC07D"
+  amber-pressed: "#EA9845"
+  amber-ink: "#221304"
+  amber-readout: "#FFBC73"
+  amber-tint: "#35261A"
+  amber-tint-hi: "#46311F"
+  amber-border: "#A3692F"
+  label-rust-top: "#3A1E14"
+  label-rust-bottom: "#28150F"
+  label-rust-border: "#5A2D1D"
+  label-cream: "#FFC27E"
+  label-dim: "#E6C3A0"
+  developer-green: "#93D9AB"
+  green-tint: "#1A2B22"
+  green-border: "#325A45"
+  coral-danger: "#FF8E7E"
+  coral-tint: "#351B17"
+  coral-border: "#7C3B31"
+  scroll-thumb: "#3A3029"
+  row-hover: "#211B17"
+  row-selected: "#2A2019"
+  tooltip-umber: "#2A221C"
+  paper-bg: "#EDEAE3"
+  header-paper: "#F7F3EC"
+  panel-paper: "#F3EEE6"
+  surface-paper: "#FBF9F4"
+  well-paper: "#E9E3D9"
+  footer-paper: "#E4DED3"
+  raised-paper: "#FBF9F4"
+  raised-hover-paper: "#F1EADF"
+  pressed-paper: "#E5DDD0"
+  line-paper: "#DAD1C3"
+  strong-line-paper: "#BFB19F"
+  ink: "#241B15"
+  muted-ink: "#5D5146"
+  faint-ink: "#695B4F"
+  disabled-ink: "#716357"
+  amber-day: "#EC9A44"
+  amber-day-hover: "#F4A856"
+  amber-day-pressed: "#D8873A"
+  amber-day-ink: "#241404"
+  amber-readout-day: "#914510"
+  amber-tint-day: "#FBE7CE"
+  amber-tint-hi-day: "#F7D9B4"
+  amber-border-day: "#C97E35"
+  label-rust-top-day: "#8A3A24"
+  label-rust-bottom-day: "#6A2A1A"
+  label-rust-border-day: "#9C4A30"
+  label-cream-day: "#FFF0DC"
+  label-dim-day: "#F2CDB0"
+  developer-green-day: "#1E7650"
+  green-tint-day: "#DDF0E3"
+  green-border-day: "#93C9A9"
+  coral-danger-day: "#AB2A20"
+  coral-tint-day: "#F9E1DB"
+  coral-border-day: "#DDA096"
+  scroll-thumb-day: "#C9BDAD"
+  row-hover-day: "#F4EEE4"
+  row-selected-day: "#FCEEDC"
+  tooltip-ink: "#2B2019"
+typography:
+  display:
+    fontFamily: "Bahnschrift, Microsoft YaHei UI, Yu Gothic UI"
+    fontSize: "28px"
+    fontWeight: 620
+    fontVariation: "'wght' 620, 'wdth' 100"
+  wordmark:
+    fontFamily: "Bahnschrift, Microsoft YaHei UI, Yu Gothic UI"
+    fontSize: "21px"
+    fontWeight: 620
+    fontVariation: "'wght' 620, 'wdth' 100"
+  button:
+    fontFamily: "Segoe UI Semibold, Bahnschrift, Microsoft YaHei UI, Yu Gothic UI"
+    fontSize: "15px"
+    fontWeight: 600
+  title:
+    fontFamily: "Segoe UI Semibold, Bahnschrift, Microsoft YaHei UI, Yu Gothic UI"
+    fontSize: "16px"
+    fontWeight: 600
+  semibold:
+    fontFamily: "Segoe UI Semibold, Bahnschrift, Microsoft YaHei UI, Yu Gothic UI"
+    fontSize: "13.5px"
+    fontWeight: 600
+  body:
+    fontFamily: "Segoe UI, Microsoft YaHei UI, Yu Gothic UI"
+    fontSize: "13.5px"
+    fontWeight: 400
+  caption:
+    fontFamily: "Segoe UI, Microsoft YaHei UI, Yu Gothic UI"
+    fontSize: "12px"
+    fontWeight: 400
+  micro:
+    fontFamily: "Segoe UI, Microsoft YaHei UI, Yu Gothic UI"
+    fontSize: "11.5px"
+    fontWeight: 400
+  mono:
+    fontFamily: "Cascadia Mono, Consolas, Microsoft YaHei UI, Yu Gothic UI"
+    fontSize: "10.5px"
+    fontWeight: 400
+  log:
+    fontFamily: "Cascadia Mono, Consolas, Microsoft YaHei UI, Yu Gothic UI"
+    fontSize: "11.5px"
+    fontWeight: 400
+rounded:
+  xs: "6px"
+  sm: "7px"
+  md: "8px"
+  control: "9px"
+  badge: "10px"
+  panel: "12px"
+  capsule: "13px"
+  list: "14px"
+spacing:
+  xxs: "4px"
+  xs: "6px"
+  sm: "8px"
+  md: "12px"
+  lg: "16px"
+  xl: "24px"
+  header-height: "62px"
+  footer-height: "88px"
+  sidebar-width: "344px"
+  row-height: "62px"
+components:
+  button-primary:
+    backgroundColor: "{colors.safelight-amber}"
+    textColor: "{colors.amber-ink}"
+    typography: "{typography.button}"
+    rounded: "{rounded.panel}"
+    width: "204px"
+    height: "48px"
+  button-primary-hover:
+    backgroundColor: "{colors.amber-hover}"
+    textColor: "{colors.amber-ink}"
+    rounded: "{rounded.panel}"
+  button-primary-pressed:
+    backgroundColor: "{colors.amber-pressed}"
+    textColor: "{colors.amber-ink}"
+    rounded: "{rounded.panel}"
+  button-tonal:
+    backgroundColor: "{colors.amber-tint}"
+    textColor: "{colors.amber-readout}"
+    rounded: "{rounded.md}"
+    height: "32px"
+  button-secondary:
+    backgroundColor: "{colors.raised-umber}"
+    textColor: "{colors.cream-text}"
+    rounded: "{rounded.md}"
+    height: "32px"
+  button-ghost:
+    backgroundColor: "transparent"
+    textColor: "{colors.muted-taupe}"
+    rounded: "{rounded.md}"
+    height: "32px"
+  button-danger:
+    backgroundColor: "{colors.coral-tint}"
+    textColor: "{colors.coral-danger}"
+    typography: "{typography.button}"
+    rounded: "{rounded.panel}"
+    width: "204px"
+    height: "48px"
+  target-format-card:
+    backgroundColor: "{colors.label-rust-top}"
+    textColor: "{colors.label-cream}"
+    rounded: "{rounded.panel}"
+    height: "68px"
+    padding: "16px"
+  progress-ruler:
+    backgroundColor: "{colors.well-ink}"
+    textColor: "{colors.amber-readout}"
+    rounded: "{rounded.sm}"
+    height: "9px"
+  status-chip-success:
+    backgroundColor: "transparent"
+    textColor: "{colors.developer-green}"
+    rounded: "{rounded.sm}"
+    height: "26px"
+  status-chip-error:
+    backgroundColor: "transparent"
+    textColor: "{colors.coral-danger}"
+    rounded: "{rounded.sm}"
+    height: "26px"
+  version-chip:
+    backgroundColor: "{colors.raised-umber}"
+    textColor: "{colors.muted-taupe}"
+    typography: "{typography.mono}"
+    rounded: "{rounded.xs}"
+    height: "22px"
+  update-pill:
+    backgroundColor: "{colors.amber-tint}"
+    textColor: "{colors.amber-readout}"
+    rounded: "{rounded.capsule}"
+    height: "26px"
+---
+
+# Design System: AV1 Batch Converter
+
+## Overview
+
+**Creative North Star: "Safelight / Darkroom"**
+
+A batch encode behaves like developing film. The operator works at night in a dim lab: the bench is warm charcoal, the safelight is amber, each frame enters the bath in order, and a graduated timer on the apron says how long the batch still needs. The interface is the instrument, not a dashboard about the instrument. Its density comes from the work — file names, destinations, encoder states, numbers — and its calm comes from letting almost everything sit in quiet umber until it matters.
+
+The world is expressed through warm, low-chroma materials rather than decoration: toasted umber surfaces raised a few values above a near-black ground; an oxidized red film-canister label reserved for the output format; amber light for the one primary action, the current selection, and live work; developing green only for files that were successfully kept; coral only for faults. Bahnschrift's slightly condensed technical letterforms handle the wordmark, percentages, and timer readouts, while Segoe UI and the reader's CJK face carry sentences and Cascadia Mono carries encoder knobs, tick labels, and the log.
+
+It refuses the generic dark productivity dashboard (neutral blue-gray panels, neon gradients, glass cards, card walls), the overly decorative cinema theme, and the dense form-stack of the tkinter predecessor. The light theme is not an inversion: it is the same laboratory under warm daylight, with paper surfaces, dark ink, deeper oxide red, and amber that darkens to burnt orange for legible text.
+
+**Key Characteristics:**
+- Warm umber dark ground and warm paper light ground, never cool slate or pure black/white.
+- One bright action color (safelight amber); green and coral are reserved for outcomes and faults.
+- Flat tonal layering with hairlines and recessed wells; shadows belong only to floating menus/dialogs.
+- Technical display numerals over humanist UI text and a narrow mono voice for precise machine facts.
+- A hand-drawn film-cell mark, a film-strip empty-state plate, and a graduated darkroom ruler as the signature instruments.
+- A small monospaced version stamp beside the wordmark; upgrades appear as a tonal amber capsule that never competes with the single solid primary action.
+
+## Colors
+
+The palette is a restrained warm neutral family with three signal colors and one material accent (the red label). Every color lives in `theme::Palette`; dark is the primary theme and light is a complete second palette with its own values, not a tint.
+
+### Primary — Safelight Amber
+- **Safelight amber** (`#FFAE5C`, light `#EC9A44`): the primary transport button fill, active progress fill, selected radio dot/ring, focus ring, and live accents. Hover lightens to `#FFC07D` (`#F4A856`), pressed deepens to `#EA9845` (`#D8873A`).
+- **Amber ink** (`#221304`, light `#241404`): text and icons sitting on solid amber — the bottom transport button and the single confirm/retry action inside an update result dialog.
+- **Amber readout** (`#FFBC73`, light `#914510`): amber-family text on tinted or dark wells — selected labels, running percentages, ETA digits, accent log lines. In light mode it is deliberately dark enough to read on pale tint.
+- **Amber tint / amber tint hi / amber border** (`#35261A` / `#46311F` / `#A3692F`; light `#FBE7CE` / `#F7D9B4` / `#C97E35`): selected rows, active segments, tonal button and focus-adjacent surfaces.
+
+### Material Accent — Oxidized Label Red
+- **Label rust top → bottom** (`#3A1E14` → `#28150F`; light `#8A3A24` → `#6A2A1A`): a subtle vertical warm gradient on the target-format card only, like a printed film label. A 1 px cream highlight at 18–22% opacity catches its top lip.
+- **Label cream / label dim** (`#FFC27E` / `#E6C3A0`; light `#FFF0DC` / `#F2CDB0`): the large `AV1 → MP4` designation and its supporting copy on that card. Label border: `#5A2D1D` (light `#9C4A30`).
+
+### Status
+- **Developer green** (`#93D9AB`, light `#1E7650`) on **green tint** (`#1A2B22`, light `#DDF0E3`) with border `#325A45` (`#93C9A9`): finished rows, check marks and completion copy. Green is never used for running work or selection.
+- **Coral danger** (`#FF8E7E`, light `#AB2A20`) on **coral tint** (`#351B17`, light `#F9E1DB`) with border `#7C3B31` (`#DDA096`): failed rows, inline ffmpeg error box, error banner title, destructive Stop button text/outline. Stop fills with coral tint and a coral border, not solid alarm red, so the amber Start remains the brightest object in the footer.
+
+### Neutral — Warm Umber / Warm Paper
+- **Dark:** window `darkroom-black #14100E`; top bar `header-umber #1E1512`; sidebar `panel-umber #1B1613`; queue surface `#1C1714`; recessed wells (inputs, segmented tracks, log paper, ruler track) `well-ink #110E0C`; footer `footer-soot #100D0B`. Raised controls `raised-umber #261F1A`, hover `#322821`, pressed `#1F1916`, hairlines `#2E2620`, strong lines `#46392F`, row hover `#211B17`, selected `#2A2019`, scrollbar `#3A3029`, tooltips `#2A221C`.
+- **Light:** window `paper-bg #EDEAE3`; top bar `#F7F3EC`; sidebar `#F3EEE6`; queue surface `#FBF9F4`; wells `#E9E3D9`; footer `#E4DED3`; raised `#FBF9F4`, hover `#F1EADF`, pressed `#E5DDD0`; lines `#DAD1C3` / `#BFB19F`; row hover `#F4EEE4`, selected `#FCEEDC`; scrollbar `#C9BDAD`; tooltips `#2B2019` with light text.
+- **Ink on those neutrals (dark):** primary `cream-text #F4EBDC`, secondary `muted-taupe #B6A897`, tertiary `faint-taupe #9F9284`, disabled `#928579`.
+- **Ink on those neutrals (light):** primary `#241B15`, secondary `muted-ink #5D5146`, tertiary `faint-ink #695B4F`, disabled `#716357`. Faint and disabled were darkened from their first drafts so that small tertiary metadata, dim log lines, placeholders, and “unavailable” labels also clear 4.5:1 on the darkest light wells and footer.
+
+### Measured contrast (WCAG relative luminance)
+- **Dark:** body text on ground 16.0:1; muted on panel 7.72:1; faint on raised control 5.35:1 (on the well 6.34:1); disabled on raised control 4.53:1. Amber button ink on amber 9.86:1; amber readout on amber tint 8.79:1. Label cream on rust top 9.65:1, label dim on rust top 9.22:1. Green on its tint 9.03:1 and on queue surface 10.79:1. Coral on its tint 7.14:1 and on queue surface 7.97:1.
+- **Light:** body text on ground 14.07:1; muted on panel 6.66:1; faint on footer 4.89:1 (on the well 5.13:1); disabled on the well 4.54:1 and on panel 5.02:1. Amber button ink on amber 7.88:1; amber readout on amber tint 5.69:1. Label cream on rust top 6.92:1, label dim on rust top 5.21:1. Green on its tint 4.69:1 and on surface 5.30:1. Coral on its tint 5.45:1 and on surface 6.47:1.
+
+**The Safelight Rule.** Amber is light, not decoration. It marks the single primary action, the current selection, the focus ring, and work in progress. If everything glows amber, nothing is lit.
+
+**The Two Signals Rule.** Green means kept; coral means wrong. Running is always amber, never green; Stop is coral-tinted rather than solid red; a neutral pending row has no signal color at all. Each signal is paired with a word or icon (✓ Done, ⚠ Failed, a spinner-like ring + “queued”), never color alone.
+
+## Typography
+
+**Display / Wordmark:** Bahnschrift (Windows variable font) pinned to weight 620, width 100, with the language's bold CJK face behind it. Its slightly narrowed technical stance gives `AV1` in the label card, the amber percentages, the 28 px timer/ETA readouts and the 21 px wordmark the character of lab equipment lettering.
+
+**Interface text:** Segoe UI for regular copy and Segoe UI Semibold for titles, file names, button labels and status chips; Bahnschrift 540 sits as a Latin fallback. CJK glyphs fall through to Microsoft YaHei UI or Yu Gothic UI — bold faces for semibold roles, regular for body — ordered by the active interface language so Japanese kanji use Japanese forms. No web fonts are loaded.
+
+**Machine voice:** Cascadia Mono (falling back to Consolas) at 10.5–11.5 px for encoder knob summaries, target size, ruler numerals, version, paths inside the log and raw ffmpeg errors. It is a precise instrument annotation, not a decorative eyebrow.
+
+### Hierarchy
+- **Display** (Bahnschrift 620, 28 px): `AV1` in the target card and the elapsed/time-left readout. The readout uses amber readout; label-card text uses label cream.
+- **Wordmark** (Bahnschrift 620, 21 px): product title in the top bar; `AV1` is amber readout, the rest cream/ink.
+- **Readout numerals** (Bahnschrift 620, 17 px): per-row running percentage; concurrency value uses 14 px display face.
+- **Title** (semibold, 15.5–16 px): section titles (“Conversion queue”, “Output settings”) and empty-state heading at 18 px.
+- **Semibold / button** (600, 13–15 px): row file names 14 px, primary transport 15 px, chips 12.5 px, section subtitles 12.5 px.
+- **Body** (regular, 13.5 px; most descriptive lines 12–12.5 px): empty-state copy, banners, descriptions, path field 12.5 px.
+- **Micro / caption** (regular or semibold, 10–11.5 px): target-card subtitle, tooltips, naming note, status labels. Chinese and Japanese never drop below 10.5 px except mono tick numerals.
+- **Mono** (10.5 px): knob summaries such as `Global Q 28 · Preset 7`; **Log mono** (11.5 px): drawer entries.
+
+**The Instrument Voice Rule.** Bahnschrift numerals and mono annotations speak only for the machine: measurements, encoder knobs, ticks, raw logs. Sentences and actions stay in the humanist UI face. Never set body copy in mono or decorate headings with tracked uppercase labels.
+
+## Layout
+
+A single self-painted window, default inner size **1220 × 820**, minimum **1040 × 660** logical pixels, centered on launch, designed for 100–200% DPI. Three horizontal bands: top bar **62 px**, bottom console **88 px**, and the flexible body between them. The body is split into a flexible queue area and a fixed **344 px** output-settings sidebar on the right; at very narrow widths the sidebar may shrink only to 42% of the body, never below 300 px.
+
+- **Top bar:** 24 px side padding, 34 px film mark, 13 px gap, wordmark and tagline. Immediately right of the wordmark sits a 22 px-high monospaced version chip (`v1.0.3`, 13 px gap, 9 px horizontal padding, raised fill, hairline border, 6 px radius). Only when the static feed offers a newer release, or one is being installed, a 26 px-high tonal amber capsule follows the chip with an 8 px gap; it never pushes or overlaps the right cluster even at the 1040 px minimum width. Right cluster anchors to the same 24 px edge: theme toggle (34 px), three-cell language pill (112 × 32 px with 3 px inset), log toggle (~32 px high). Nothing floats or overlaps.
+- **Queue:** starts with title and live stats at 16 px top offset. When files exist, the right-aligned toolbar holds Add files (tonal), Add folder and Load list (secondary), Clear list (ghost). If any row is selected, that toolbar is replaced by “N selected · Remove selected · Clear selection”. When the queue is narrower than 790 px Clear list becomes a 36 px icon-only button with a tooltip. Optional notice banner sits directly below the header and pushes the list down. Rows are full-width, 62 px high, with a 40 px extension badge at left, two text lines in the middle and a 196 px status column at right. A failed row can grow vertically to show its error box.
+- **Log drawer:** optional, docked below the list inside the queue column. Its height is 32% of remaining space clamped to 108–184 px, never less than 12 px above the list. It reads as recessed paper with its own header and scroll area.
+- **Sidebar:** 14 px top padding, 22 px side padding, 8 px bottom. Vertical rhythm from top: title row, 68 px label card, encoder block (header + five 26 px rows), quality block, resolution block, parallel stepper, destination block with 34 px field, validation line when needed, buttons and naming note. At normal height it fits without scrolling; when the content is taller than the panel, a floating scrollbar appears and a 16 px right gutter is reserved so no status text is covered.
+- **Footer:** 24 px side padding. Left: 204 × 48 px primary transport. Middle from x≈252 to right readout: title line at top+23 px, graded ruler track at top+41 px, tick labels below. Right: optional readout column 178 px wide separated by a hairline, with a quiet ghost output-folder icon at the far right. Idle state replaces the ruler with a status line and destination path.
+- **Empty queue:** centered dashed-round border with a custom film-strip-in-developing-tray illustration, heading, one-line explanation, a tonal Add files CTA flanked by secondary Add folder and ghost Load list, and a mono extension list.
+
+Spacing rhythm uses **4 / 6 / 8 / 12 / 16 / 24 px**. Controls in the sidebar align to an inner width of 300 px (286 px while a scrollbar gutter is reserved). Hit targets never rely on text width alone: segmented cells span at least their visual cell, stepper halves are 34 px wide, icon-only buttons are at least 32–36 px.
+
+**The One Console Rule.** There is exactly one bright primary button per state, always bottom-left: amber **Start Conversion** when idle with files, coral-outlined **Stop** while running, muted disabled when there is nothing to start. All other actions are tonal, secondary, ghost, or icon-only.
+
+## Elevation & Depth
+
+Depth is mostly tonal, like trays set into a bench. The darkest recess (`well-ink` / `well-paper`) hosts inputs, segmented-control tracks, the log sheet, the ruler groove and the empty-state plate shadow; base surfaces sit above it; raised button faces and hover fills step up one more warm value. A 1 px hairline border defines almost every edge. The queue is one large rounded trough with rows resting inside it; the log drawer is a separate trough below it.
+
+Only floating stock egui surfaces cast real shadows, so menus, tooltips and the close-confirmation window lift off the bench:
+- **Window shadow:** offset `0 10px`, blur `28px`, spread `0`, color black at ~43% opacity; radius 12 px.
+- **Popup/menu shadow:** offset `0 6px`, blur `18px`, spread `0`, color black at ~35% opacity; menu radius 8 px.
+- **Tooltips:** warm `tooltip-umber #2A221C` (light `#2B2019`) rounded panels after a 0.35 s delay; no shadow vocabulary on cards, buttons, rows or banners.
+
+Material gradients are few and meaningful: the oxide-red label card darkens slightly top to bottom with a fine lit upper lip; the app mark has a pressed-amber foot below y=58%; the log drawer fades its top 10 px into the well color when scrolled to newest lines; the selected row tint is flat. Nothing is glass, blurred, bevelled or embossed.
+
+**The Trough Rule.** Inputs, tracks, logs, error boxes and highlighted rows are recesses, not raised cards. If a rectangle needs emphasis, change its fill/tint and hairline first; reserve shadows for things that literally float above the window.
+
+## Shapes
+
+- **Radii:** 6 px small marks/menu corners; 7 px chips, active segment cells and inline error boxes; 8 px secondary buttons, backend rows and right-click menu; 9 px top-bar controls, steppers, path field and segmented tracks; 10 px extension badges and notice banners; 12 px primary transport button, target-format card, log drawer and confirmation window; 14 px outer queue surface. Buttons, panels and the language switcher never use full capsules — the switcher is a 9 px rounded rectangle. The one deliberate capsule is the 26 px-high upgrade/progress pill (13 px radius, half its height), so it reads as a tonal status stamp rather than a second primary button. The logo tile is a squircle-like rounded square at 26% radius.
+- **Hairlines:** 1 px inside strokes on most bordered components; focus uses a 1.5 px amber ring expanded 2 px outside buttons or inside cells; running progress track is 5 px tall with radius 3 px.
+- **Film-cell mark (`assets/app.ico`, runtime `make_icon`, `icons::logo`):** amber rounded tile with a darker lower foot, a centered dark film gate occupying 40% of the width, a right-pointing amber play triangle with its flat edge on the left, and two columns of three rounded perforations. The icon file is supersampled to 16/24/32/48/64/128/256 px; the runtime window icon is 64 px with premultiplied-alpha box filtering.
+- **Icons (`src/icons.rs`):** all hand-drawn vectors on a 0–1 unit square with rounded 1.4–1.9 px strokes: plus, folder, list, trash, close, play, stop, copy, arrow, chevrons, lock, clock, alert, check, minus, sun, moon and output folder. No icon font, emoji or third-party glyph set.
+- **Empty-state plate (`icons::drop_plate`):** a three-frame film strip sagging toward an open developing tray with a liquid line and a small amber safelight lamp whose glow breathes slowly; drawn with the same stroke language as icons.
+- **Signature ruler:** a 9 px high full-rounded track (`well` fill, hairline outline); fill is flat from left to cursor. Below it are **41 ticks** — every fourth is a 6 px major tick, the rest 3 px minors — and mono 9.5 px labels at `0, 25, 50, 75, 100`. A paper-colored (primary text color) 1.6 px vertical cursor with a 2.2 px dot at its top rides the fill edge, extending 4 px above and 8 px below the track.
+
+## Components
+
+### Buttons
+One custom-painted family with centered icon (15 px) + 7 px gap + label, rounded rectangles, hover cursor, focus ring and Enter/Space activation. Disabled state uses raised fill, hairline, disabled text, no pointer cursor.
+- **Primary** — amber fill, amber ink text, no stroke; radius 12 px on the 204 × 48 px transport button. Hover `amber-hover`, pressed `amber-pressed`. Icon is a right-pointing play triangle.
+- **Tonal** — amber tint fill, amber-readout text, amber-border stroke that becomes solid amber on hover, hover fill `amber-tint-hi`. Used for Add files and the empty-state CTA.
+- **Secondary** — raised fill, primary text, hairline border; hover `raised_hover` + `line_strong`; pressed `pressed`. Used for Add folder, Load list, Remove selected, and Choose….
+- **Ghost** — transparent idle, muted text; hover raised fill and primary text; pressed deeper. Used for Clear list, Clear selection, Default, Copy/Clear log, the theme toggle, and the footer output-folder icon.
+- **Danger** — coral tint fill, coral text, coral-border stroke; hover mixes 12% coral into tint and shows solid coral outline. Used only for the 204 × 48 px Stop button while a batch is running. While stopping it becomes disabled with the localized “Stopping…” label.
+
+### Version chip and upgrade pill
+
+The title bar doubles as the release instrument. A quiet 22 px-high version chip sits 13 px after the wordmark, vertically centred on the wordmark row: Cascadia Mono / Consolas 11.5 px in muted ink on `raised` (dark `#261F1A`, light `#FBF9F4`) with a hairline border and 6 px radius. It is hoverable, not clickable, and its tooltip states “Current version: v1.0.3” plus the feed state (checking / up to date / couldn’t check / update size and action). The sidebar repeats the same version in 10 px mono faint at the right of its heading; both strings read `Cargo.toml` at compile time.
+
+When a newer SemVer release is available, an upgrade pill appears 8 px to the right: 26 px high, full capsule (13 px radius), `accent_tint` fill, `accent_border` hairline, `accent_text` semibold 11.5 px label, and a 14 px hand-drawn icon of an arrow rising from a tray with 10 px side padding and 6 px icon/text gap. Labels are action-bearing and localized: “新版本 v1.0.4 · 点击升级”, “Update v1.0.4 available”, “新バージョン v1.0.4 に更新可能”. Hover raises fill to `accent_tint_hi` and border to solid amber; pressed returns to tint; focus adds the standard 1.5 px amber outer ring; Enter/Space activate it. It is intentionally **tonal**, so the solid amber bottom-left transport button remains the only bright primary action.
+
+While installing, the same capsule becomes a read-only progress readout (`Sense::hover`, no hand cursor): “Downloading update 37%”, “正在下载更新 37%”, “更新をダウンロード中 37%”. A 1.8 px amber hairline grows along its bottom inset from the left to echo the footer ruler on a miniature scale. Then come “Installing update…”, “Restarting new version…” and their translations. Percentage is always written, never conveyed by colour or the line alone. The badge is absent when up to date or offline; a failed check never adds chrome to the workspace. Clicking upgrade while a batch runs produces an info notice, never an interruption.
+
+### Target-format label card
+A 68 px high oxidized-red rounded rectangle at the top of the sidebar, the only large warm-colored field in the app. Top-right micro label “Target format”; left-bottom-ish Bahnschrift `AV1` (28 px, label cream) then a small drawn arrow and `MP4` (17 px, label dim); a single 11 px line below summarizes “AV1 video · AAC 128 kbps audio · MP4 container”, elided if needed. It is informational, not a dropdown.
+
+### Encoder list
+Five 26 px rows in fixed priority order with a 14 px radio mark at left, encoder name at 13 px and a right-aligned status word at 11.5 px. Selected and available: amber tint fill, amber-border hairline, semibold primary label, amber out double-ring with 3.6 px dot, “Ready” in amber readout. Available unselected: normal text, neutral ring (`line_strong`, brighter on hover), faint “Ready”; hover raises fill. Unavailable: bottom-priority disabled ink and hollow hairline ring, label “Unavailable” or localized equivalent. During startup probing each row has a softly pulsing ring and “Checking…”. During a batch the heading shows amber **Next batch** when the highlighted backend differs from the running one. Tooltips explain availability. Rows are keyboard-focusable.
+
+### Quality and resolution segmented controls
+32 px high recessed rounded tracks with 3 px inset; three equal quality cells (High / Medium / Low) or four resolution cells (Source / 4K / 1080P / 720P). Active cell: amber tint, amber border, amber-readout semibold text, radius 7. Inactive: muted text, hover raised. Header right shows the actual encoder knob summary in mono faint (e.g. `Global Q 28 · Preset 7`, `CRF 30 · cpu-used 6`, `CQP 28` etc.). During a batch, if the choice differs from the latched value, an amber “Next batch” badge appears and the knob preview shifts left instead of truncating. A 12 px muted description line below explains the current choice (High keeps detail, Medium balanced default, Low saves space; Source keeps original; scaled presets downscale only and keep aspect ratio). For a scaled preset the header instead shows `≤ 1280 × 720` etc.
+
+### Parallel stepper
+Row label at left; right side a 106 × 30 px recessed rounded stepper with two hairline dividers creating 34 px minus and plus hot zones around a centered Bahnschrift value. Icons are drawn strokes, switching to amber on hover; limits 1–16 disable the respective end and show disabled ink. Focus ring is inset amber. Right of it the localized unit (“files” / “个文件” / “ファイル”). Enter/Space activate focused halves; tooltip explains it controls simultaneous encodes. It is the one setting that may be adjusted for the next batch without an explicit badge (it never affects the already-spawned worker count).
+
+### Destination field
+Heading “Save to”, then a 34 px recessed rounded field with a small folder icon, vertical padding 6 px, 12.5 px text and no inner frame. Focus: amber outline. Empty: default `%USERPROFILE%\Videos` shown as disabled-color hint. Nonexistent directory: text and folder icon turn amber readout, border becomes amber-border, and a small warning triangle line below reads “Folder not found — it will be created when conversion starts.” (elided). Below are secondary “Choose…” and ghost “Default”, then a tiny lock icon with “Originals are never changed or deleted.” Input is debounced 550 ms before saving. While busy Choose/Default are disabled; the path text can still be edited for the next batch.
+
+### Queue rows
+Full-width selectable rows with 6 px inner side inset for hover/selection fill. Extension badge is 40 × 40 px rounded 10 px with 10–11 px Bahnschrift extension (first four characters), colored by state: neutral raised for queued, amber tint/border/text for running, green tint/border/green for done, coral tint/border/coral for failed. Line one is semibold 14 px file name, elided with tooltip showing full source when needed. Line two at 12 px: source folder middle-elided in faint, a small arrow, then planned output filename in muted (success-colored on done). Outgoing arrow is faint queued, amber-border running, green done.
+- **Queued:** hollow 4 px neutral ring + “Queued” in muted at right.
+- **Running:** right column shows Bahnschrift 17 px amber-readout percentage at left, muted ETA at right (“36s left” / “Measuring speed…”), and a 5 px rounded track below with amber fill driven by a smoothed displayed fraction. The badge is amber tinted.
+- **Done:** green check + semibold “Done” in a 26 px-high clickable chip (radius 7, hover green tint). Clicking or choosing “Show output file” opens Explorer at the finished file. Tooltip “Show output file”.
+- **Failed:** coral alert triangle + “Failed” + chevron down/up chip; clicking toggles an inline coral-tinted error box with 7 px radius, faint coral border, 11 px mono error text wrapped to available width (up to last 40 ffmpeg stderr lines). Chip tooltip “Show error details”. Row height expands by measured wrapped text height + padding.
+- **Selection / hover:** hover paints `row_hover` inside the rounded row with no outline; selection paints `row_selected` with a full amber-border hairline. While a row is selected the toolbar becomes a contextual selection bar. Right-click selects an unselected row then opens a warm stock-styled menu: optional “Show output file” for done rows + separator, Remove from list, Show in folder, separator, Copy path, separator, Clear list, Open output folder. Busy state disables mutating items. Double-click reveals the source in Explorer; Ctrl/Shift clicks, Ctrl+A, Esc, Delete, Space and arrows/Home/End follow the selection model described in README.
+
+### Progress ruler and footer states
+The footer is the console of the instrument. Left primary transport; middle a header line and the 41-tick ruler; right a readout column with 11.5 px muted caption and 28 px Bahnschrift 620 amber value.
+- **Idle with files:** no ruler; amber status dot + semibold status_history (e.g. “Removed 1 item”), below a small arrow and middle-elided destination path in faint. Idle empty: faint dot, “Ready”-style status and “Add videos to get started”.
+- **Running:** title `Processing done/total` in cream, right-aligned latched settings summary `Backend · Quality · Resolution` in faint elided to fit. Ruler fills in safelight amber. Caption “Time left”, value formatted `42s` / `3m20s` / `1h03m`, or `--` until progress is measurable. The readout is driven by the displayed fraction of work that is not failed.
+- **Completed successfully:** title “Done” in green, detail “Finished 3 of 3.” in muted, ruler is a full green bar with cursor at 100, caption “Elapsed”, value in amber readout. Only here is green full-width completion shown.
+- **Partly done / all failed:** when the batch finishes with failures, title is amber “Partly done” if some outputs were kept or coral “Conversion failed” if none were; detail is coral “Finished: n succeeded, m failed.” Ruler fraction equals `done / total` (the outputs actually kept) and fill is amber for partial success. It is never shown as a full green success bar.
+- **Stopped by user:** title in neutral cream/ink “Stopped by user”; detail in muted “Stopped: d succeeded, f failed of total.”; ruler fraction is also only `done / total` in `accent_border` (a subdued burnt amber); canceled items return to queued. This honest accounting replaced an earlier version where failed attempts filled the ruler and inflated ETA.
+
+### Log drawer
+A rounded 12 px recessed well with a 34 px header separated by a hairline: small list icon + semibold “Log · count” at left; right side, from right edge, chevron-down hide control, ghost Copy log (becomes “Copied” for 1.6 s), ghost Clear log. Body is 11.5 px mono lines with 1 px leading on top of natural line spacing, 14 px left/right inset, wrapped to available width; the scroll area sticks to bottom when new lines arrive. Tones: normal muted primary log text, dim faint for informational/parameter lines, good green for completed files, bad coral for failures (multi-line ffmpeg detail included), accent amber-readout for batch start and setting switches. A 10 px vertical opacity gradient from well color at the top fades clipped history. While log is hidden and an error exists, the top-bar log toggle shows a coral dot badge; a failed/stopped-with-failure batch opens the drawer automatically. It can also be toggled from the header at any time.
+
+### Notices and confirmation
+Inline notice banner below the queue header, 42 px minimum height, radius 10, subtle border, 16 px icon, semibold 13 px title and optionally wrapped 12.5 px muted body; 24 px close hit target with hover circle. Info uses raised fill/strong line/primary title; Warn uses amber tint/border/amber readout; Error uses coral tint/border/coral title. Examples: “Output folder problem — Cannot write to the output folder: … Choose another folder and try again.”, missing sources warning, cannot-add-while-busy info. Closing the window while a batch runs is intercepted; a centered stock egui window styled from the palette asks “Stop and quit” (coral-tinted button) or “Continue converting” (secondary), and confirming terminates ffmpeg, waits for cleanup, then closes. No toast library or modal overlay stack is used. The separate update-result surfaces are described next.
+
+### Update result dialogs
+
+Two centered floating `egui::Window` surfaces carry a one-time result; like the close confirmation they are the only surfaces allowed a shadow and they use the palette rather than stock OS colours. Both set an explicit content width, are non-resizable and non-movable, and use the regular window title typography (semibold 18 px, primary ink).
+
+- **Installed (456 px):** green `success_tint` circular plate with `success_border` hairline and a green hand-drawn check; beside it a monospaced amber-readout route `v1.0.2 → v1.0.3` and one sentence confirming the new version is running. Below, a muted semibold “Release notes / 更新说明 / リリースノート” heading and a recessed `well` panel (hairline `line`, radius 10, 14 px inset) containing wrapped plain-text notes in body 13 px primary ink. The panel scrolls vertically up to 286 px; long notes never grow past the minimum window. A single right-aligned solid amber action “Get started / 开始使用 / 使い始める” sits in a fixed 36 px row with 18 px top gap. Escape and Enter dismiss.
+- **Not installed (480 px):** coral `danger_tint` circular plate with `danger_border` hairline and coral alert triangle. The sentence names the target that failed and the current version that is unchanged and still usable. A semibold muted stage label (“Download or verification failed” or “Installation or restart failed”) precedes a recessed `well` with wrapped 11 px mono technical detail, capped at 132 px and scrollable. Digest mismatches print the error, `expected:` and full 64-character digest, and `actual:` with its full digest on separate lines so no hash is broken mid-token. Right-aligned actions: solid amber “Try again / 重试升级 / 再試行” first, then a secondary raised “Close / 关闭 / 閉じる”; both 36 px high, radius 8. Escape closes only. A retry returns to the in-progress capsule and performs the entire download and verification again — nothing unverified is ever reused or launched.
+
+### Empty-state plate and motion grammar
+The empty state is not a generic icon in a circle: the code-drawn film strip with three amber-brown frames sags into a developing tray, with a safelight lamp pulsing in opacity; title “Queue is empty” (18 px semibold), calm explanatory line, three actions and a tiny mono format list. Motion is deliberate and sparse: per-row/overall progress bars glide toward reported fractions (exponential smoothing ~7/s, finished snaps faster ~14/s); encoder probing rings and “Checking…” text breathe at ~4.5 rad/s with a per-row phase offset; the empty-state lamp breathes at 3 rad/s; no entrance animations, parallax, bouncing or decorative loops. While tasks or probing are active the app repaints at ~20 fps; otherwise it sleeps until input/debounce timers.
+
+## Do's and Don'ts
+
+### Do:
+- **Do** take every painted color from `theme::Palette` (dark or light) so both themes stay complete; new semantic colors belong in both palettes.
+- **Do** keep the primary transport bottom-left as the single bright action, switching its label/icon/color only between Start, Stop and disabled states.
+- **Do** pair every state color with text and a shape/icon: ✓ Done, ⚠ Failed, a ring + Queued, amber numeral + bar for Running.
+- **Do** keep the darkroom ruler honest: amber for live work, full green only when every file succeeded, partial amber at `done/total` for partial failure, subdued amber at `done/total` for stop; failed attempts never count as completed work.
+- **Do** keep the darkroom material hierarchy — recessed wells for inputs/tracks/log, warm hairline-bordered surfaces, oxide-red label card, amber light — and test both themes at 1040 × 660 as well as the default size.
+- **Do** use Segoe UI / YaHei / Yu Gothic for sentences, Bahnschrift 620 for instrument numerals, Cascadia/Consolas for machine annotations; keep Chinese and Japanese strings alongside English with identical placeholders.
+- **Do** tolerate longer translations with measured widths, elision and tooltips; a control may become icon-only or scroll its panel rather than overlap or truncate a value unreadably.
+- **Do** clip scrollable painted content with the scroll area's own painter and reserve a gutter for its scrollbar so nothing draws over the header or under the thumb.
+
+- **Do** keep the current version visible at all times as quiet mono metadata, and reserve amber tonal styling for the actionable upgrade capsule; within a dialog, use solid amber only for its single confirm/retry action.
+- **Do** state both versions in update results, keep release notes plain-text, localized and scrollable, and on failure say plainly that the current version is unchanged. Verification details should expose expected versus actual values rather than a vague “invalid file”.
+- **Do** treat offline or failed checks as silent background facts (tooltip only), keep the updater off the UI thread, and let an active conversion always take priority over an update.
+### Don't:
+- **Don't** use green for running/selected or amber for errors, and don't add a second saturated primary or a gradient accent to compete with the safelight.
+- **Don't** replace the ruler or numeric readouts with an unlabelled spinner; indeterminate states say “Measuring speed…” or “Checking…”.
+- **Don't** count failed or canceled files as completed in percentage, ruler fills, or time-left estimates.
+- **Don't** paint shadows/glows on cards, rows or buttons or use glassmorphism, neon outlines, bevels, emoji or icon fonts; only floating menus/windows/tooltips carry shadow.
+- **Don't** use Bahnschrift for paragraphs, monospace for headings, or tiny tracked uppercase “kicker” labels over sections; section headings are plain localized words.
+- **Don't** let disabled/unavailable text or faint metadata fall below 4.5:1 on any surface where it appears; the disabled color is for inactive controls, not for hiding information the user needs.
+- **Don't** invent new ffmpeg arguments, quality tiers, uploads, accounts, telemetry, or overwrite behavior while styling; the product truth in PRODUCT.md and the byte-exact parameters in tests are fixed. The sole network path is the static HTTPS manifest GET and the user-initiated, hash-verified executable download — never a forge API, never in the UI thread.
+- **Don't** translate a bitmap for the brand mark: it is generated from code geometry so the title bar icon, `.ico`, header logo and empty-state drawing share one hand.

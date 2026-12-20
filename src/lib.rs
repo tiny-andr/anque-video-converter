@@ -1,0 +1,20 @@
+//! AV1 Batch Converter - core library shared by the app and its tests.
+
+// egui 0.38 deprecates `Id::new` in favour of `Id::unique` / `IdSalt`, which
+// have different semantics. Every id here is built from a stable literal or a
+// stable widget key, so keep using `Id::new` until the call sites are migrated
+// deliberately (not with a blind mechanical replacement).
+#![allow(deprecated)]
+
+pub mod app;
+pub mod explorer;
+pub mod ffmpeg;
+pub mod i18n;
+pub mod icons;
+pub mod naming;
+pub mod presets;
+pub mod progress;
+pub mod settings;
+pub mod theme;
+pub mod update;
+pub mod worker;

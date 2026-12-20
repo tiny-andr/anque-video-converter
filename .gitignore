@@ -1,21 +1,28 @@
+# Rust build output (debug, release, incremental caches).
+/target/
+
+# Release folder staged by build.bat.
+/dist/
+/build/
+_build_out.txt
+
+# Python bytecode from the two build-time helpers (fetch_ffmpeg, make_icon).
 __pycache__/
 *.pyc
-build/
-dist/
-_build_out.txt
-# All dev outputs (screenshots, scratch configs, archived one-offs) go here.
+
+# All dev outputs (screenshots, scratch configs, test media, captures) go here.
 # Deliberately no root-level *_shot*.png patterns: stray screenshots in the
 # repo root must show up as untracked so they get cleaned, not hidden.
 tmp/
 av1_batch_converter.json
-file_version_info.txt
 
 # Local code index (codegraph); never part of the repository.
 .codegraph/
 
-# ffmpeg is ~98 MB and is fetched + hash-verified by vendor/fetch_ffmpeg.py,
-# which build.bat calls. Never commit the binary itself.
+# ffmpeg is ~110 MB and is fetched + hash-verified by vendor/fetch_ffmpeg.py.
+# Never commit the binary itself; release builds embed a local verified copy.
 vendor/ffmpeg/
 
-dist_old/
-build_old/
+# Local design-tool runtime and sidecars. DESIGN.md and PRODUCT.md are the
+# committed design sources; Impeccable state stays on the authoring machine.
+.impeccable/

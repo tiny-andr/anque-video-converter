@@ -1,40 +1,52 @@
 @echo off
-chcp 65001 >nul
-setlocal
-
-rem Rebuild av1_batch_converter.exe with PyInstaller (dedicated venv).
-rem Fetches and hash-verifies the pinned ffmpeg build first, because the exe
-rem carries ffmpeg inside it and the spec refuses to build without it.
-set "VENV=C:\Users\Administrator\.workbuddy\binaries\python\envs\av1_converter_sys"
-set "PYI=%VENV%\Scripts\pyinstaller.exe"
-set "PY=%VENV%\Scripts\python.exe"
-
-if not exist "%PYI%" (
-  echo [ERROR] pyinstaller not found: %PYI%
-  echo Install it first:  "%VENV%\Scripts\python.exe" -m pip install pyinstaller tkinterdnd2 pywinstyles
-  pause
-  exit /b 1
-)
-
+setlocal EnableExtensions
 pushd "%~dp0"
 
-echo [1/2] Checking for the bundled ffmpeg ...
-"%PY%" "vendor\fetch_ffmpeg.py"
+echo [1/3] Checking the pinned ffmpeg binary ...
+where python >nul 2>nul
 if errorlevel 1 (
-  echo [ERROR] could not obtain vendor\ffmpeg\ffmpeg.exe
-  popd
-  pause
-  exit /b 1
+    echo [ERROR] Python 3 was not found on PATH. It is only used to fetch ffmpeg.
+    goto :fail
+)
+python "vendor\fetch_ffmpeg.py"
+if errorlevel 1 (
+    echo [ERROR] could not obtain vendor\ffmpeg\ffmpeg.exe
+    goto :fail
 )
 
 echo.
-echo [2/2] Building av1_batch_converter.exe ...
-"%PYI%" av1_batch_converter.spec --noconfirm --distpath dist --workpath build
-
+echo [2/3] Building AV1 Batch Converter 1.0.3 with Rust + egui ...
+where cargo >nul 2>nul
 if errorlevel 1 (
-  echo [ERROR] build failed
-) else (
-  echo [OK] output: %~dp0dist\av1_batch_converter.exe
+    echo [ERROR] cargo was not found. Install Rust from https://rustup.rs first.
+    goto :fail
 )
+cargo build --release --locked --features bundled
+if errorlevel 1 (
+    echo [ERROR] cargo build failed
+    goto :fail
+)
+
+echo.
+echo [3/3] Staging dist\ ...
+if not exist "dist" mkdir "dist"
+copy /Y "target\release\av1_batch_converter.exe" "dist\av1_batch_converter.exe" >nul
+if errorlevel 1 (
+    echo [ERROR] could not copy the executable into dist
+    goto :fail
+)
+copy /Y "LICENSE" "dist\LICENSE.txt" >nul
+copy /Y "vendor\ffmpeg\LICENSE" "dist\FFmpeg-LICENSE.txt" >nul
+copy /Y "vendor\ffmpeg\README-ffmpeg.txt" "dist\FFmpeg-README.txt" >nul
+
+echo.
+echo [OK] dist\av1_batch_converter.exe is ready. ffmpeg is embedded inside it.
+echo      License notices are in dist\.
 popd
-pause
+exit /b 0
+
+:fail
+echo.
+echo Build failed.
+popd
+exit /b 1
