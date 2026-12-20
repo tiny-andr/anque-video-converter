@@ -23,7 +23,9 @@ const HEADER_H: f32 = 62.0;
 const FOOTER_H: f32 = 88.0;
 const SIDEBAR_W: f32 = 344.0;
 const PAD_X: f32 = 24.0;
-const ROW_H: f32 = 62.0;
+/// Compact row height shared by both lists, so two stacked troughs still show
+/// a dozen tasks in the default window.
+const ROW_H: f32 = 46.0;
 
 // ------------------------------------------------------------------ state types
 
@@ -34,27 +36,42 @@ enum ProbeState {
     Unavailable,
 }
 
+/// Stable identity of a task row. A worker event names its slot in the batch
+/// (`idx`); the slot maps to this id, so rows may leave the pending queue for
+/// the completed list mid-batch without ever shifting another file's events.
+type ItemId = u64;
+
 #[derive(Clone, Debug)]
 enum RowStatus {
+    /// In the pending queue; conversion has not started for this file yet.
     Pending,
+    /// Claimed by a worker in the running batch.
     Running { pct: Option<f64>, eta: Option<f64> },
+    /// Finished successfully and kept in the completed list.
     Done { final_path: String },
+    /// Finished unsuccessfully and kept in the completed list.
     Failed { detail: String },
 }
 
 #[derive(Clone, Debug)]
 struct FileItem {
+    id: ItemId,
     path: String,
     name: String,
     folder: String,
     ext: String,
     size: Option<u64>,
+    /// The output path planned for this item in the pending queue. Latched
+    /// onto the item when a batch starts, so history can show the planned
+    /// destination of a failed attempt and moving other rows never
+    /// desynchronises names.
+    planned: Option<String>,
     status: RowStatus,
     expanded: bool,
 }
 
 impl FileItem {
-    fn from_path(path: String) -> Self {
+    fn from_path(id: ItemId, path: String) -> Self {
         let p = Path::new(&path);
         let name = p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone());
         let folder = p.parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
@@ -64,7 +81,7 @@ impl FileItem {
             .filter(|e| !e.is_empty())
             .unwrap_or_else(|| "FILE".to_string());
         let size = std::fs::metadata(p).ok().filter(|m| m.is_file()).map(|m| m.len());
-        FileItem { path, name, folder, ext, size, status: RowStatus::Pending, expanded: false }
+        FileItem { id, path, name, folder, ext, size, planned: None, status: RowStatus::Pending, expanded: false }
     }
 }
 
@@ -104,6 +121,8 @@ struct BatchRun {
     backend_key: &'static str,
     quality: Quality,
     resolution: Resolution,
+    /// Task id for every worker slot, parallel to `fractions` / `displayed`.
+    item_ids: Vec<ItemId>,
     total: usize,
     finished: usize,
     succeeded: usize,
@@ -132,9 +151,18 @@ enum Action {
     AddFiles,
     AddFolder,
     LoadList,
-    ClearList,
+    /// Empty the pending queue only; completed history is untouched.
+    ClearQueue,
     RemoveSelected,
     ClearSelection,
+    /// Empty the completed list only; pending tasks and outputs are untouched.
+    ClearCompleted,
+    /// Completed-list actions carry the stable task id, never a row index:
+    /// the list keeps growing at the top while a batch finishes, and an open
+    /// context menu must still act on the row it was opened for.
+    RemoveCompleted(ItemId),
+    /// Move a failed item from the completed list back into the pending queue.
+    RequeueCompleted(ItemId),
     Start,
     Stop,
     ToggleTheme,
@@ -150,9 +178,11 @@ enum Action {
     SetQuality(Quality),
     SetResolution(Resolution),
     StepConcurrency(i64),
-    RevealSource(usize),
-    RevealOutput(usize),
-    ToggleError(usize),
+    /// Reveal the source file of a pending/running row.
+    RevealSource(ItemId),
+    RevealCompletedSource(ItemId),
+    RevealCompletedOutput(ItemId),
+    ToggleCompletedError(ItemId),
     CopyPath(String),
     CloseDialogCancel,
     CloseDialogQuit,
@@ -285,11 +315,16 @@ pub struct ConverterApp {
     ffmpeg_cmd: String,
     ffmpeg_source: FfmpegSource,
 
-    files: Vec<FileItem>,
+    /// Tasks still to do: waiting rows plus the ones a running batch is
+    /// working on. Pressing Start only ever takes items from here.
+    queue: Vec<FileItem>,
+    /// Finished attempts, newest first. Nothing here is ever submitted to a
+    /// batch again unless the user explicitly requeues a failed one.
+    completed: Vec<FileItem>,
+    next_item_id: ItemId,
     selected: HashSet<usize>,
     focus_idx: Option<usize>,
     anchor_idx: Option<usize>,
-    preview_finals: Vec<String>,
     preview_dirty: bool,
     scroll_to_idx: Option<usize>,
 
@@ -355,11 +390,12 @@ impl ConverterApp {
             probe_rx: None,
             ffmpeg_cmd,
             ffmpeg_source,
-            files: Vec::new(),
+            queue: Vec::new(),
+            completed: Vec::new(),
+            next_item_id: 1,
             selected: HashSet::new(),
             focus_idx: None,
             anchor_idx: None,
-            preview_finals: Vec::new(),
             preview_dirty: false,
             scroll_to_idx: None,
             batch: None,
@@ -559,7 +595,7 @@ impl ConverterApp {
     // ---------------------------------------------------------------- list model
 
     fn add_paths(&mut self, paths: Vec<String>) -> (usize, usize) {
-        let mut known: HashSet<String> = self.files.iter().map(|f| f.path.to_lowercase()).collect();
+        let mut known: HashSet<String> = self.queue.iter().map(|f| f.path.to_lowercase()).collect();
         let mut added = 0usize;
         let mut duplicates = 0usize;
         for raw in paths {
@@ -573,7 +609,9 @@ impl ConverterApp {
                 continue;
             }
             known.insert(key);
-            self.files.push(FileItem::from_path(path));
+            let id = self.next_item_id;
+            self.next_item_id += 1;
+            self.queue.push(FileItem::from_path(id, path));
             added += 1;
         }
         if added > 0 {
@@ -583,22 +621,35 @@ impl ConverterApp {
         (added, duplicates)
     }
 
+    /// Recompute the planned output path for every pending row (used if that
+    /// attempt fails; pending rows themselves display their source path).
+    /// Skipped while a batch runs: those paths were latched when it started,
+    /// and editing the output folder mid-run only applies to added files.
     fn refresh_preview(&mut self) {
-        if !self.preview_dirty {
+        if !self.preview_dirty || self.is_busy() {
             return;
         }
-        let sources: Vec<String> = self.files.iter().map(|f| f.path.clone()).collect();
+        let sources: Vec<String> = self.queue.iter().map(|f| f.path.clone()).collect();
         let dir = settings::resolve_output_dir(&self.output_text);
         let plan = naming::plan_outputs(&sources, &dir);
-        self.preview_finals = plan.into_iter().map(|(_, dst)| dst).collect();
+        for (item, (_, dst)) in self.queue.iter_mut().zip(plan.into_iter()) {
+            item.planned = Some(dst);
+        }
         self.preview_dirty = false;
     }
 
     fn reset_rows(&mut self) {
-        for f in &mut self.files {
+        for f in &mut self.queue {
             f.status = RowStatus::Pending;
             f.expanded = false;
         }
+    }
+
+    /// Look up a task by its stable id across both lists. Finished rows are
+    /// moved to `completed` straight away, yet the footer still needs their
+    /// final status (a failure must not count as completed work).
+    fn find_item(&self, id: ItemId) -> Option<&FileItem> {
+        self.queue.iter().chain(self.completed.iter()).find(|f| f.id == id)
     }
 
     fn set_notice(&mut self, kind: NoticeKind, title: String, body: String) {
@@ -622,7 +673,7 @@ impl ConverterApp {
         let Some(paths) = picked else { return };
         let paths: Vec<String> = paths.into_iter().map(|p| p.to_string_lossy().into_owned()).collect();
         let (added, _) = self.add_paths(paths);
-        let total = self.files.len();
+        let total = self.queue.len();
         let status = tf(self.lang, "status_added_files", &[("n", &added.to_string()), ("total", &total.to_string())]);
         self.set_status(status);
         let line = tf(self.lang, "log_added_files", &[("n", &added.to_string())]);
@@ -715,9 +766,9 @@ impl ConverterApp {
                 total_added += added;
             } else if p.is_file() {
                 if path.to_lowercase().ends_with(".txt") {
-                    let before = self.files.len();
+                    let before = self.queue.len();
                     let _ = self.load_list_file(&path);
-                    total_added += self.files.len().saturating_sub(before);
+                    total_added += self.queue.len().saturating_sub(before);
                     continue;
                 }
                 if naming::is_video_path(p) {
@@ -725,7 +776,7 @@ impl ConverterApp {
                 }
             }
         }
-        let status = tf(self.lang, "status_added_drop", &[("n", &total_added.to_string()), ("total", &self.files.len().to_string())]);
+        let status = tf(self.lang, "status_added_drop", &[("n", &total_added.to_string()), ("total", &self.queue.len().to_string())]);
         self.set_status(status);
         let line = tf(self.lang, "log_drop_complete", &[("n", &total_added.to_string())]);
         self.log_normal(line);
@@ -752,12 +803,12 @@ impl ConverterApp {
             }
         }
         self.add_paths(videos);
-        let status = tf(self.lang, "status_loaded_cmdline", &[("n", &self.files.len().to_string())]);
+        let status = tf(self.lang, "status_loaded_cmdline", &[("n", &self.queue.len().to_string())]);
         self.set_status(status);
     }
 
     fn remove_selected(&mut self) {
-        if self.files.is_empty() {
+        if self.queue.is_empty() {
             return;
         }
         if self.is_busy() {
@@ -772,34 +823,77 @@ impl ConverterApp {
         indices.sort_unstable();
         let removed = indices.len();
         for idx in indices.into_iter().rev() {
-            if idx < self.files.len() {
-                self.files.remove(idx);
+            if idx < self.queue.len() {
+                self.queue.remove(idx);
             }
         }
         self.selected.clear();
         self.focus_idx = None;
         self.anchor_idx = None;
         self.preview_dirty = true;
-        let status = tf(self.lang, "status_removed", &[("n", &removed.to_string()), ("total", &self.files.len().to_string())]);
+        let status = tf(self.lang, "status_removed", &[("n", &removed.to_string()), ("total", &self.queue.len().to_string())]);
         self.set_status(status);
         let line = tf(self.lang, "log_removed", &[("n", &removed.to_string())]);
         self.log_normal(line);
         self.completion = None;
     }
 
-    fn clear_list(&mut self) {
+    /// "Clear queue" empties only the pending queue. Anything already finished
+    /// stays in the completed list as history.
+    fn clear_queue(&mut self) {
         if self.is_busy() {
             self.set_status(self.t("status_cannot_add").into());
             return;
         }
-        self.files.clear();
+        self.queue.clear();
         self.selected.clear();
         self.focus_idx = None;
         self.anchor_idx = None;
-        self.preview_finals.clear();
         self.preview_dirty = false;
         self.completion = None;
-        self.set_status(self.t("status_list_cleared").into());
+        self.set_status(self.t("status_queue_cleared").into());
+    }
+
+    /// "Clear completed" forgets the finished history. Pending rows and the
+    /// files written to disk are left exactly as they are.
+    fn clear_completed(&mut self) {
+        self.completed.clear();
+        self.completion = None;
+        self.set_status(self.t("status_completed_cleared").into());
+    }
+
+    fn remove_completed(&mut self, id: ItemId) {
+        let Some(pos) = self.completed.iter().position(|f| f.id == id) else { return };
+        self.completed.remove(pos);
+        self.completion = None;
+        self.set_status(self.t("status_completed_removed").into());
+    }
+
+    /// Retry a failed attempt: it becomes a waiting task again. Successes are
+    /// never requeued automatically or by accident, only failed rows offer it.
+    fn requeue_completed(&mut self, id: ItemId) {
+        if self.is_busy() {
+            self.set_status(self.t("status_cannot_add").into());
+            return;
+        }
+        let Some(pos) = self.completed.iter().position(|f| f.id == id) else { return };
+        if !matches!(self.completed[pos].status, RowStatus::Failed { .. }) {
+            return;
+        }
+        let key = self.completed[pos].path.to_lowercase();
+        if self.queue.iter().any(|q| q.path.to_lowercase() == key) {
+            self.set_status(self.t("status_already_pending").into());
+            return;
+        }
+        let mut item = self.completed.remove(pos);
+        item.status = RowStatus::Pending;
+        item.expanded = false;
+        item.planned = None;
+        self.queue.push(item);
+        self.preview_dirty = true;
+        self.completion = None;
+        let status = tf(self.lang, "status_requeued", &[("n", &self.queue.len().to_string())]);
+        self.set_status(status);
     }
 
     // ---------------------------------------------------------------- batching
@@ -813,7 +907,7 @@ impl ConverterApp {
             self.set_notice(NoticeKind::Info, self.t("update_running_title").into(), self.t("update_running_msg").into());
             return;
         }
-        if self.files.is_empty() {
+        if self.queue.is_empty() {
             self.set_notice(NoticeKind::Warn, self.t("mb_no_files_title").into(), self.t("mb_no_files_msg").into());
             return;
         }
@@ -841,20 +935,20 @@ impl ConverterApp {
         }
 
         // Files deleted since they were added would otherwise fail one by one.
-        let missing: Vec<String> = self.files.iter().filter(|f| !Path::new(&f.path).is_file()).map(|f| f.path.clone()).collect();
+        let missing: Vec<String> = self.queue.iter().filter(|f| !Path::new(&f.path).is_file()).map(|f| f.path.clone()).collect();
         if !missing.is_empty() {
             for path in &missing {
                 let line = tf(self.lang, "log_missing_source", &[("path", path)]);
                 self.log(line, LogTone::Dim);
             }
-            self.files.retain(|f| Path::new(&f.path).is_file());
+            self.queue.retain(|f| Path::new(&f.path).is_file());
             self.selected.clear();
             self.focus_idx = None;
             self.anchor_idx = None;
             self.preview_dirty = true;
             let body = tf(self.lang, "mb_missing_source_msg", &[("n", &missing.len().to_string())]);
             self.set_notice(NoticeKind::Warn, self.t("mb_missing_source_title").into(), body);
-            if self.files.is_empty() {
+            if self.queue.is_empty() {
                 return;
             }
         } else {
@@ -862,10 +956,15 @@ impl ConverterApp {
         }
 
         self.reset_rows();
-        let sources: Vec<String> = self.files.iter().map(|f| f.path.clone()).collect();
+        // Only the pending queue is submitted. Completed and failed rows stay
+        // in the completed list and are never picked up again here.
+        let sources: Vec<String> = self.queue.iter().map(|f| f.path.clone()).collect();
+        let item_ids: Vec<ItemId> = self.queue.iter().map(|f| f.id).collect();
         let plan = naming::plan_outputs(&sources, &output_dir);
         let finals: Vec<String> = plan.iter().map(|(_, dst)| dst.clone()).collect();
-        self.preview_finals = finals.clone();
+        for (item, dst) in self.queue.iter_mut().zip(finals.iter()) {
+            item.planned = Some(dst.clone());
+        }
         self.preview_dirty = false;
         self.selected.clear();
         self.focus_idx = None;
@@ -897,6 +996,7 @@ impl ConverterApp {
             backend_key,
             quality,
             resolution,
+            item_ids,
             total,
             finished: 0,
             succeeded: 0,
@@ -977,26 +1077,31 @@ impl ConverterApp {
         for ev in events {
             match ev {
                 WorkerEvent::FileStarted { batch_id, idx } => {
-                    if self.batch.as_ref().map(|b| b.id) != Some(batch_id) {
+                    let Some(id) = self
+                        .batch
+                        .as_ref()
+                        .filter(|b| b.id == batch_id)
+                        .and_then(|b| b.item_ids.get(idx).copied())
+                    else {
                         continue;
-                    }
-                    if let Some(file) = self.files.get_mut(idx) {
-                        file.status = RowStatus::Running { pct: Some(0.0), eta: None };
-                        file.expanded = false;
-                    }
-                    let path = self.files.get(idx).map(|f| f.path.clone()).unwrap_or_default();
+                    };
+                    let Some(file) = self.queue.iter_mut().find(|f| f.id == id) else { continue };
+                    file.status = RowStatus::Running { pct: Some(0.0), eta: None };
+                    file.expanded = false;
+                    let path = file.path.clone();
                     let line = tf(lang, "log_queued", &[("path", &path)]);
                     self.log_normal(line);
                 }
                 WorkerEvent::FileProgress { batch_id, idx, pct, eta, .. } => {
                     let Some(batch) = &mut self.batch else { continue };
-                    if batch.id != batch_id || idx >= self.files.len() {
+                    if batch.id != batch_id || idx >= batch.fractions.len() {
                         continue;
                     }
+                    let Some(&id) = batch.item_ids.get(idx) else { continue };
                     if let Some(p) = pct {
                         batch.fractions[idx] = (p / 100.0).clamp(0.0, 1.0);
                     }
-                    let file = &mut self.files[idx];
+                    let Some(file) = self.queue.iter_mut().find(|f| f.id == id) else { continue };
                     let shown = match &file.status {
                         RowStatus::Running { pct: Some(prev), .. } => Some(pct.unwrap_or(*prev)),
                         _ => Some(pct.unwrap_or(0.0)),
@@ -1005,17 +1110,28 @@ impl ConverterApp {
                 }
                 WorkerEvent::FileFinished { batch_id, idx, outcome } => {
                     let Some(batch) = &mut self.batch else { continue };
-                    if batch.id != batch_id || idx >= self.files.len() {
+                    if batch.id != batch_id || idx >= batch.fractions.len() {
                         continue;
                     }
-                    let source = self.files[idx].path.clone();
+                    let Some(&id) = batch.item_ids.get(idx) else { continue };
+                    // Finished rows leave the pending queue at once; `id` keeps
+                    // this event attached to the right task regardless of how
+                    // many neighbours have already moved.
+                    let Some(pos) = self.queue.iter().position(|f| f.id == id) else { continue };
+                    let source = self.queue[pos].path.clone();
                     match outcome {
                         FileOutcome::Done { final_path } => {
                             batch.finished += 1;
                             batch.succeeded += 1;
                             batch.fractions[idx] = 1.0;
-                            self.files[idx].status = RowStatus::Done { final_path: final_path.clone() };
-                            self.files[idx].expanded = false;
+                            batch.displayed[idx] = 1.0;
+                            let mut item = self.queue.remove(pos);
+                            item.status = RowStatus::Done { final_path: final_path.clone() };
+                            item.expanded = false;
+                            self.completed.insert(0, item);
+                            self.selected.clear();
+                            self.focus_idx = None;
+                            self.anchor_idx = None;
                             let line = tf(lang, "log_done", &[("path", &final_path)]);
                             self.log(line, LogTone::Good);
                         }
@@ -1050,19 +1166,22 @@ impl ConverterApp {
                                     (line, err.clone())
                                 }
                             };
-                            let row_detail = if row_detail.trim().is_empty() {
-                                self.files[idx].path.clone()
-                            } else {
-                                row_detail
-                            };
-                            self.files[idx].status = RowStatus::Failed { detail: row_detail };
-                            self.files[idx].expanded = false;
+                            let row_detail = if row_detail.trim().is_empty() { source.clone() } else { row_detail };
+                            let mut item = self.queue.remove(pos);
+                            item.status = RowStatus::Failed { detail: row_detail };
+                            item.expanded = false;
+                            self.completed.insert(0, item);
+                            self.selected.clear();
+                            self.focus_idx = None;
+                            self.anchor_idx = None;
                             self.log(log_text, LogTone::Bad);
                         }
                         FileOutcome::Canceled => {
                             batch.fractions[idx] = 0.0;
-                            self.files[idx].status = RowStatus::Pending;
-                            self.files[idx].expanded = false;
+                            batch.displayed[idx] = 0.0;
+                            let file = &mut self.queue[pos];
+                            file.status = RowStatus::Pending;
+                            file.expanded = false;
                             let line = tf(lang, "log_canceled", &[("path", &source)]);
                             self.log(line, LogTone::Dim);
                         }
@@ -1108,13 +1227,16 @@ impl ConverterApp {
             Action::AddFiles => self.add_files_dialog(),
             Action::AddFolder => self.add_folder_dialog(),
             Action::LoadList => self.load_list_dialog(),
-            Action::ClearList => self.clear_list(),
+            Action::ClearQueue => self.clear_queue(),
             Action::RemoveSelected => self.remove_selected(),
             Action::ClearSelection => {
                 self.selected.clear();
                 self.focus_idx = None;
                 self.anchor_idx = None;
             }
+            Action::ClearCompleted => self.clear_completed(),
+            Action::RemoveCompleted(id) => self.remove_completed(id),
+            Action::RequeueCompleted(id) => self.requeue_completed(id),
             Action::Start => self.begin_batch(ctx),
             Action::Stop => self.stop_batch(ctx),
             Action::ToggleTheme => {
@@ -1163,7 +1285,7 @@ impl ConverterApp {
                 }
                 let current = self.output_text.trim().to_string();
                 let start = if current.is_empty() {
-                    self.files.first().map(|f| f.folder.clone()).unwrap_or_else(settings::default_output_dir)
+                    self.queue.first().map(|f| f.folder.clone()).unwrap_or_else(settings::default_output_dir)
                 } else {
                     current
                 };
@@ -1235,19 +1357,26 @@ impl ConverterApp {
                     self.save_now();
                 }
             }
-            Action::RevealSource(idx) => {
-                if let Some(file) = self.files.get(idx) {
+            Action::RevealSource(id) => {
+                if let Some(file) = self.queue.iter().find(|f| f.id == id) {
                     explorer::open_in_explorer(&file.path);
                 }
             }
-            Action::RevealOutput(idx) => {
-                if let Some(FileItem { status: RowStatus::Done { final_path }, .. }) = self.files.get(idx) {
+            Action::RevealCompletedSource(id) => {
+                if let Some(file) = self.completed.iter().find(|f| f.id == id) {
+                    explorer::open_in_explorer(&file.path);
+                }
+            }
+            Action::RevealCompletedOutput(id) => {
+                if let Some(FileItem { status: RowStatus::Done { final_path }, .. }) = self.completed.iter().find(|f| f.id == id) {
                     explorer::open_in_explorer(final_path);
                 }
             }
-            Action::ToggleError(idx) => {
-                if let Some(file) = self.files.get_mut(idx) {
-                    file.expanded = !file.expanded;
+            Action::ToggleCompletedError(id) => {
+                if let Some(file) = self.completed.iter_mut().find(|f| f.id == id) {
+                    if matches!(file.status, RowStatus::Failed { .. }) {
+                        file.expanded = !file.expanded;
+                    }
                 }
             }
             Action::CopyPath(path) => {
@@ -1526,7 +1655,7 @@ impl ConverterApp {
         }
 
         // Keep the clock moving for the states that animate.
-        let needs_clock = self.is_busy() || !self.probing_done || self.files.is_empty() || self.close_dialog || self.update_needs_poll();
+        let needs_clock = self.is_busy() || !self.probing_done || self.queue.is_empty() || self.close_dialog || self.update_needs_poll();
         if needs_clock {
             ctx.request_repaint_after(Duration::from_millis(50));
         } else if self.copied_at.is_some() {
@@ -1694,7 +1823,9 @@ impl ConverterApp {
         let btn_w = 204.0f32;
         let btn_h = 48.0f32;
         let btn_rect = Rect::from_center_size(pos2(x0 + btn_w / 2.0, cy), vec2(btn_w, btn_h));
-        let btn_font = theme::font_semibold(15.0);
+        // The one console action carries its emphasis through the amber fill
+        // and size, so its label stays regular weight in both idle and running states.
+        let btn_font = theme::font(15.0);
         let running = self.batch.is_some();
         if running {
             let stopping = self.batch.as_ref().map(|b| b.stopping).unwrap_or(false);
@@ -1704,7 +1835,7 @@ impl ConverterApp {
                 actions.push(Action::Stop);
             }
         } else {
-            let has_files = !self.files.is_empty();
+            let has_files = !self.queue.is_empty();
             let (_, clicked) = self.button(ui, btn_rect, Id::new("btn_transport"), tr(lang, "start_conversion"), Some(Icon::Play), BtnKind::Primary, has_files, btn_font, 12);
             if clicked {
                 actions.push(Action::Start);
@@ -1753,7 +1884,17 @@ impl ConverterApp {
                 .displayed
                 .iter()
                 .enumerate()
-                .filter(|(i, _)| !matches!(self.files.get(*i).map(|f| &f.status), Some(RowStatus::Failed { .. })))
+                .filter(|(i, _)| {
+                    // Finished rows live in `completed`, so resolve the worker
+                    // slot through the batch's id map, not a queue index.
+                    let failed = batch
+                        .item_ids
+                        .get(*i)
+                        .and_then(|id| self.find_item(*id))
+                        .map(|f| matches!(f.status, RowStatus::Failed { .. }))
+                        .unwrap_or(false);
+                    !failed
+                })
                 .map(|(_, v)| *v)
                 .sum();
             let frac = (work_done / work_total).clamp(0.0, 1.0) as f32;
@@ -1824,11 +1965,11 @@ impl ConverterApp {
             // Quiet idle state: what just happened, and where things are going.
             let title = self.status_text.clone();
             let title_font = theme::font_semibold(13.5);
-            let dot_col = if self.files.is_empty() { p.faint } else { p.accent };
+            let dot_col = if self.queue.is_empty() { p.faint } else { p.accent };
             painter.circle_filled(pos2(mid_left + 4.0, cy - 8.0), 3.5, dot_col);
             painter.text(pos2(mid_left + 16.0, cy - 8.0), Align2::LEFT_CENTER, title, title_font, p.text);
             let sub_font = theme::font(11.5);
-            if self.files.is_empty() {
+            if self.queue.is_empty() {
                 painter.text(pos2(mid_left + 16.0, cy + 11.0), Align2::LEFT_CENTER, tr(lang, "idle_detail"), sub_font, p.faint);
             } else {
                 let dir = clean_path(&settings::resolve_output_dir(&self.output_text));

@@ -18,7 +18,7 @@ cargo test --offline
 
 - `vendor\fetch_ffmpeg.py` 下载固定版本的 gyan.dev essentials 构建并校验 SHA-256；`vendor/ffmpeg/` 被 git 忽略。二进制缺省时不能带 `--features bundled` 构建，`build.rs` 会直接报错，避免悄悄产出没有 ffmpeg 的“完整版”。
 - `build.rs` 通过 winresource 写入图标与版本资源，`FileVersion` / `ProductVersion` 取自 `CARGO_PKG_VERSION`；`assets/app.ico` 是 `python tools\make_icon.py` 生成的 16–256 px 多尺寸图标，几何与 `src/main.rs::make_icon()` 相同。运行时窗口图标由 Rust 现场绘制。
-- 发行配置启用 `opt-level=3`、thin LTO、strip；当前打包 exe 为 **118,241,280 字节**（约 112.8 MiB；其中内嵌 ffmpeg 约 105.5 MiB）。准确大小与 SHA-256 以 `dist\av1_batch_converter.exe` 和根目录 `update.json` 为准（见下文发布流程）。
+- 发行配置启用 `opt-level=3`、thin LTO、strip；当前工作区 `dist` 中的 release exe 为 **118,262,272 字节**（约 112.8 MiB；其中内嵌 ffmpeg 约 105.5 MiB）。准确大小与 SHA-256 以 `dist\av1_batch_converter.exe` 和根目录 `update.json` 为准（见下文发布流程）。
 - 更新器新增的依赖：`ureq 2.12.1`（`default-features = false, features = ["tls"]`，rustls + webpki roots，不走系统 schannel）、`semver 1.0`、`sha2 0.10`、`url 2.5`。`Cargo.lock` 锁定全部传递依赖。
 - 离线构建需要 Cargo 缓存中已有依赖；首次构建去掉 `--offline`。
 
@@ -38,25 +38,25 @@ cargo test --offline
 | `src/theme.rs` | Safelight 暗房调色板（深/浅）、系统字体与 Bahnschrift 可变字重、egui 样式 |
 | `src/icons.rs` | 全部手绘矢量图标、品牌胶片标记、空状态显影盘插画 |
 | `src/app.rs` | `ConverterApp` 状态机、探测与批次事件轮询、设置保存、自绘标题栏/底栏/进度尺/关闭确认框、通用按钮 |
-| `src/app_queue.rs` | 队列工具栏与选择上下文、通知横幅、列表行、右键菜单、键盘导航、日志抽屉 |
+| `src/app_queue.rs` | 待转换队列与已完成双列表：工具栏与选择上下文、通知横幅、紧凑行布局、自适应高度分配 `split_troughs`、待转换键盘导航、已完成右键菜单与失败展开、日志抽屉 |
 | `src/app_sidebar.rs` | 输出设置面板：目标格式标签卡、后端、质量、分辨率、并行步进器、保存到输入框 |
 | `src/explorer.rs` | 在资源管理器中显示或打开文件夹 |
 | `src/update.rs` | 静态清单解析/校验、SemVer 判断、HTTPS 获取与安全重定向、流式下载与 SHA-256、原子替换/回滚、重新启动、结果报告、旧备份清理；含 17 个本地回环 HTTP 单元测试 |
 | `src/app_update.rs` | 更新 UI 状态机、标题栏版本章与升级徽标、后台轮询、成功结果 + Release notes 弹窗、失败原因 + 重试弹窗 |
 | `update.json` | 仓库根目录的静态版本清单（schema v1），由 raw 静态 CDN 提供；不经过 GitHub API |
-| `tests/core.rs` | 从旧测试移植并扩充的 54 个集成测试；另有模块内单元测试（库内共 22 个） |
+| `tests/core.rs` | 从旧测试移植并扩充的 54 个集成测试；另有模块内单元测试（库内共 27 个，含列表紧凑密度、双槽高度分配与状态文案检查） |
 
 ## 一次批处理的生命周期
 
 1. `ConverterApp::new` 读取设置、字体与主题，解析 ffmpeg，启动后台探测线程。每个后端都用 `testsrc2` 的两帧真实试跑，结果通过 channel 回到 UI；不可用项变灰，第一个可用项自动选中。
-2. 添加文件后只保存路径，不读媒体内容；输出名由 `naming::plan_outputs` 根据来源与目标目录现有文件实时预览。支持的扩展名：mp4、mov、mkv、avi、wmv、flv、webm、m4v、mts、m2ts。
-3. `begin_batch` 校验编码器与输出目录，剔除已消失的源文件，锁定后端/质量/分辨率/并发，生成最终名列表并启动 `worker::spawn_batch`。任何锁存值的修改只影响下一批。
+2. 任务模型是 `queue: Vec<FileItem>`（待转换队列：只含 `RowStatus::Pending` 待转换或 `Running`）与 `completed: Vec<FileItem>`（已完成历史：只含 `Done { final_path }` 或 `Failed { detail }`，最新在前）。每个任务有稳定 `ItemId` 与锁存到自身的 `planned: Option<String>`。添加文件只写入 `queue` 并分配 id；重复项只与待转换队列去重（已完成文件再次手动添加视为有意重新转换，命名规则自动生成 `(2)` 而不覆盖）。`refresh_preview` 空闲时用 `naming::plan_outputs` 刷新待转换行的计划输出路径（仅用于失败后显示该次尝试的计划目的地；待转换与运行中行的第二行直接显示源文件完整路径，不显示计划输出名）；批量运行中跳过，避免改保存目录影响已锁存路径。支持的扩展名：mp4、mov、mkv、avi、wmv、flv、webm、m4v、mts、m2ts。
+3. `begin_batch` 只对待转换队列执行：校验编码器与输出目录，剔除已消失的源文件，锁定后端/质量/分辨率/并发，生成 `finals` 并写回每个待转换项的 `planned`，同时记录 `BatchRun::item_ids`（工作线程槽位 idx → 任务 id）。`completed` 里的任何条目——无论成功还是失败——都不在提交列表里。任何锁存值的修改只影响下一批。
 4. 协调器启动 `min(并发, 文件数)` 个工作线程，通过原子计数器领取任务。每个任务先探测源时长，再执行 `ffmpeg -hide_banner -loglevel error -nostats -progress pipe:1 -i ... -f mp4 -y <final>.av1part`。
 5. stdout 的进度行驱动 `ProgressTracker`；仅当百分比变化时发送进度事件与指数平滑 ETA。stderr 单独线程收集，失败时保留最后 40 行。
 6. 退出码为 0 才发布：先尝试同目录 `hard_link(work, final)`（原子且目标存在即失败），成功后删除工作文件；不支持硬链接的文件系统回退到不带替换标志的 `MoveFileExW`。已有最终文件永远不会被覆盖；失败或取消则删除工作文件。
-7. UI 在每帧轮询事件，平滑行内进度条，更新逐行状态、整体进度尺、日志与结果摘要。`AllFinished` 后保存设置；若还有失败且日志隐藏则自动打开。
+7. UI 在 `poll_worker` 里用 `batch.item_ids[idx]` 查回稳定 id，再按 id 找当前行，绝不假设队列下标等于工作槽位。`FileStarted` 把该行置为 `Running` 并打印已排队；`FileProgress` 按 id 更新该行百分比/ETA，`fractions/displayed` 仍按工作槽位保存。`FileFinished` 的 `Done` 立即把行从 `queue` 移除、写入 `Completed` 并插入 `completed[0]`；`Failed` 同样立刻移到 `completed[0]` 并保留错误详情；`Canceled` 留在 `queue` 恢复 `Pending`。因完成顺序可乱，`completed` 是最新完成在前。每帧平滑行内进度条、整体进度尺、日志与结果摘要；底栏运行中判断失败项时按 `batch.item_ids` → `find_item(id)` 跨两个列表查询。`AllFinished` 后保存设置；若还有失败且日志隐藏则自动打开。
 
-停止通过 `BatchControl::stop()` 设置原子标志并 `TerminateProcess` 当前记录的 ffmpeg PID；工作线程加入 `Canceled` 事件，UI 把该行恢复为排队中。关闭窗口在运行中会先询问，确认后停止、等待协调器结束再退出。
+停止通过 `BatchControl::stop()` 设置原子标志并 `TerminateProcess` 当前记录的 ffmpeg PID；工作线程加入 `Canceled` 事件，UI 把该行恢复为待转换（`RowStatus::Pending`，界面显示中性空环 + 待转换），不进入已完成。关闭窗口在运行中会先询问，确认后停止、等待协调器结束再退出。`requeue_completed(idx)` 只接受 `Failed` 条目：忙时拒绝，若同一路径已在待转换队列则拒绝，否则把该条目改回 `Pending`、清空旧 `planned` 后追加到 `queue` 末尾并触发重新计算输出名。`clear_queue` / `clear_completed` / `remove_completed` 各自只动本列表。
 
 ## 必须保持的 ffmpeg 事实
 
@@ -156,8 +156,11 @@ cargo test --offline
 ## 界面实现要点
 
 - 整个窗口是自绘的：根 `Ui::max_rect` 划分 62 px 顶栏、344 px 右侧设置栏、底栏 88 px。颜色全部来自 `theme::Palette`，不直接散落十六进制值。
-- 字体来自 Windows 自带文件：Segoe UI / Segoe UI Semibold、可变 Bahnschrift（620/540 字重）、Cascadia Mono 或 Consolas；中日文用 Microsoft YaHei UI 或 Yu Gothic UI 并按语言排优先。缺字体时跳过，不 panic。
-- 控件状态包含 hover、pressed、disabled 与键盘焦点环；列表、工具栏与设置项支持 Enter/Space 激活。状态不只靠颜色：就绪/不可用/检测中是文字，完成/失败带勾或警告图标。
+- 字体来自 Windows 自带文件：Segoe UI / Segoe UI Semibold、可变 Bahnschrift（620/540 字重）、Cascadia Mono 或 Consolas；中日文用 Microsoft YaHei UI 或 Yu Gothic UI 并按语言排优先。缺字体时跳过，不 panic。所有界面字体经 `theme::interface_tweak` 统一启用横纵双向 grid-fit 的 TrueType hinting，并关闭 `symmetric_rendering`；egui 0.38 默认值会保留 ClearType 时代的对称加粗与横向不拟合，在 100% DPI 的灰度解析抗锯齿下显得笔画发胀、边缘发毛。egui 只做灰度覆盖抗锯齿，不支持 ClearType 子像素渲染。
+- 队列标题和底部主按钮（开始转换 / 停止）用常规字重：`theme::font(16.0)` 与 `theme::font(15.0)`，靠字号、位置与颜色建立层级。两行文字共用同一右边界 `row_text_width`，在 184 px 状态列左侧 8 px 处止步并省略，绝不延伸到运行中百分比、ETA 或进度条下方。
+- 左栏自绘为上下两个独立圆角槽：上方 **待转换队列**（`draw_rows`），下方细章节条 + **已完成** 列表（`draw_completed_header` / `draw_completed_rows`）。行高统一 `ROW_H = 46.0`：36 px 圆角 9 徽章在左 16 px，文件名 semibold 13 px 在 y=14，目标/输出行 11.5 px 在 y=32，行内状态列宽 184 px；运行中百分比 Bahnschrift 15.5 px、ETA 11 px、4 px 进度轨在 y=30。两个 `ScrollArea` 内都把 `item_spacing.y` 置 0，否则全局 6 px 间距会把行距从 46 撑到 52；尾部 `add_space(6)` 计入期望高度。已完成章节条高 28 px、标题 semibold 13.5、清空按钮高 26；空历史占位条高 40 px。
+- 高度不是固定对半：`split_troughs(region_h, queue_len, completed_empty, completed_desired)` 是纯函数并有单元测试。待转换队列先拿够自己行数需要的高度，剩余归它；待转换为空且历史非空时，只保留至少约 128 px 给呼叫按钮（`draw_empty_state` 在高度 <248 时用无插画的紧凑版），其余都给已完成，因此 12 项跑完后能看到 9 行以上的历史。两表都溢出时待转换保留优先份额，已完成至少保留 30% 且尽量不少于两行；各自滚动。失败行展开时 `completed_desired_height` 按实际排版高度增加槽高，若超出上限则在已完成槽内滚动。
+- 控件状态包含 hover、pressed、disabled 与键盘焦点环；列表、工具栏与设置项支持 Enter/Space 激活。状态不只靠颜色且用词如实：就绪/不可用/检测中是文字；待转换为中性空环，运行中为琥珀百分比与进度条，成功为绿勾 +「已完成」，失败为警告 +「失败」。已完成行只有 hover 高亮与状态徽章/右键菜单，不进入待转换的多选、删除或键盘导航索引。待转换行的「清空队列」与已完成章节的「清空已完成」是两个独立动作。
 - 侧栏在矮窗口内滚动，出现滚动条时自动预留右侧 16 px 槽位；滚动内容使用 ScrollArea 自己的裁剪画笔，所以不会画到顶栏或底栏上。日志抽屉滚动到最新行时顶部有 10 px 渐隐，避免截断文字生硬。
 - 保存的浅色主题会在启动后事件循环就绪时重新下发 `ViewportCommand::SetTheme`，原生标题栏也会变浅。Windows 控制台窗口通过 `CREATE_NO_WINDOW` 隐藏。
 
@@ -168,6 +171,10 @@ cargo test --offline
 - 用真实素材 `alpha.mkv`、`bravo.mov`、`charlie.mp4`、`delta.webm` 验证了成功批次、CPU libaom 的真实中途百分比与 ETA、运行中切换到高档显示“下一批生效”、Intel QSV + 高档 + 720P 实际产出 1280×720 AV1/AAC MP4。
 - 用故意损坏的 `broken.mkv` 验证失败行、就地展开的 ffmpeg 报错、自动打开日志与“部分完成”摘要；验证 Stop 后看不到残留 `.av1part` 或 ffmpeg 进程，取消行回到排队中。修正了失败项被算作已完成工作导致整体进度/ETA 虚高的问题：现在完成度与 ETA 只计算未失败文件。
 - 浅色与深色、中/日/英、1040×660 最小窗口都实际截图检查；最小高度下侧栏可以滚动到底部，内容被正确裁剪，并且不会绘制到标题栏或底栏之上。英文并行标签改为 `Parallel [− 2 +] files`。对照实际主题色计算 WCAG 对比度后，又微调了深/浅两套主题的 `faint` 与 `disabled` 文字色，使小号三级信息、日志暗行、占位提示与不可用编码器文字也达到 4.5:1；具体数值见 DESIGN.md 的 Measured contrast。
+- **界面细节修正（发布后的工作区改动，尚未发版）：** 字体 hinting 改为上述 FreeType 风格 `Smooth` 目标；队列标题（现为 `待转换队列 / Pending queue / 変換待ちキュー`）与主按钮（开始转换 / 停止）改为常规字重；队列路径与输出名在运行中的状态列前省略。该阶段 `cargo test --offline` 为 77 个测试（库内单元测试 23，含 `app::row_layout_tests::long_paths_stop_before_the_status_column`；集成测试 54）。隔离配置下实拍浅色/深色中文空闲与运行中、浅色日文/英文、1040×660 最小窗口双任务并行运行；实测运行中路径行最右墨迹 x=632，进度条起点 x=647（15 px 间隙）；真实点击开始转换完成一段 libaom 编码并核对完成行。
+- **待转换队列 / 已完成双列表 + 紧凑布局（2026-12-20 工作区改动，尚未发版）：** 状态词改为待转换（中性空环）/ 运行中（琥珀百分比）/ 已完成（绿勾）/ 失败（珊瑚警告），完成与失败立即离开待转换队列进入已完成历史；Start 只提交 `queue`。`cargo test --offline` **81 个测试全部通过**（库内单元测试 27：新增/扩展 `app::row_layout_tests` 共 5 项——长路径在 184 px 状态列前省略、默认窗口至少 10 行待转换、空队列时已完成接管空闲高度、短待转换队列不挤占历史、双满列表无空隙且待转换优先；集成测试 54），编译器无警告。隔离 `AV1BC_CONFIG` 与 `tmp/ui_check/out` 下用真实 GUI 点击验证：① 仅 alpha 一项，点击开始转换后运行中行显示 0% + 正在测速… + 琥珀进度轨，约 2.3 秒完成并出现在已完成；再次点击开始，输出 mtime 不变、没有新批次；② 不清空任何列表，通过「添加文件」再次加入 bravo.mkv，混合态为待转换队列 1 行 bravo（待转换）+ 已完成 1 行 alpha（已完成），点击开始只转换 bravo，最终输出 `alpha.av1.mp4` 与 `bravo.mp4`，alpha mtime 不变；③ 12 个小视频、并发 2：空闲时待转换槽可见 11 整行 + 第 12 行一部分；中途同屏 8 行待转换（2 行琥珀运行中 + 6 行待转换）与 4 行已完成全部完整可见，共 12 行；全部完成后已完成槽显示 9 整行 + 第 10 行一部分；输出 12 个 mp4 全部产出；④ 损坏的 broken.mkv 与三个正常文件：失败立即进入已完成以红色失败显示，统计「共 4 项 · 失败 1 项」，点击失败徽章原地展开 ffmpeg 报错，右键失败行弹出菜单首项为「重试转换」，点击后该行以「待转换」回到待转换队列，已完成降为 3 个成功项；⑤ 真实点击停止：任务恢复为待转换、无残留输出，再次开始成功产出；⑥ 深/浅主题与中/日/英界面截图检查；⑦ 最小 1040×660：12 行待转换空闲可见 8 整行 + 第 9 行极少部分，运行中同屏可见 6 整行待转换 + 第 7 行大部分与 2 整行已完成，日志打开且含失败时待转换空态切为无插画紧凑呼叫条，已完成仍可显示 2 整行 + 第 3 行大部分并滚动。真实截图保存在 git 忽略的 `tmp/ui_check/shots/`。随后 `cargo build --release --offline --locked --features bundled` 成功（24.74 s），新可执行文件已暂存为 `dist\av1_batch_converter.exe`：**118,263,296 字节，SHA-256 `1893B04D5E50552B7FE397F5DF60643E5E67853B4B11EB6AD5AC3B347A9083B3`**，资源版本仍为 `1.0.3`。在隔离 `LOCALAPPDATA` / `AV1BC_CONFIG` 下启动该 dist 副本，首次解包内嵌 `runtime\ffmpeg-110590976.exe`，真实转换 alpha.mp4 与 bravo.mkv 产出 `alpha.av1.mp4`（171,563 字节）与 `bravo.mp4`，两行都进入已完成，截图 `tmp/ui_check/shots/release_02_done.png`。版本号未提升，`update.json` 未改（仍是 1.0.3 首发资产的清单），发布前需另行更新。
+- **待转换行第二行改为直接显示源文件路径（2026-12-20 工作区改动，尚未发版）：** 待转换与运行中的行不再显示「源目录 → 计划输出文件名」，而是以 11.5 px 常规字重 muted 墨色直接显示该任务的源文件完整路径（如 `H:\Project\av1-batch-converter\tmp\ui_check\media_cn\测试视频.mp4`）；空间足够时完整显示，超长时仅中间省略以保留盘符与文件名，悬停显示完整路径。已完成列表仍显示实际成片位置（成功）或该次尝试的计划目的地（失败）；`planned` 继续在批量开始时锁存并供失败记录显示。`cargo test --offline --locked` **81 个测试全部通过**（27 单元 + 54 集成），无警告。随后 `cargo build --release --offline --locked --features bundled` 成功（23.18 s），重新暂存 `dist\av1_batch_converter.exe`：**118,262,272 字节，SHA-256 `9c8c4210e401121cd8b97ef514d122a9031080680c14f205ae3512b1815486e3`**，资源版本 `1.0.3`。在隔离 `LOCALAPPDATA` / `AV1BC_CONFIG` 下启动该 dist 副本实测：① 深色中文空闲态两条待转换行第二行分别为完整的 `...\tmp\ui_check\media\alpha.mp4` 与 `...\media\bravo.mkv`（截图 `tmp/ui_check/shots/release_01_idle.png`）；真实转换后输出 `alpha.av1.mp4`（171,563 字节）与 `bravo.mp4`（3,823 字节），已完成列表仍显示输出位置（截图 `tmp/ui_check/shots/release_02_done.png`）；② 浅色中文单个含中文文件名的 `测试视频.mp4` 待转换行完整显示源路径，无箭头、无计划输出名（截图 `tmp/ui_check/shots/path_label_pending_zh_light.png`）。版本号未提升，`update.json` 仍为 1.0.3 首发资产清单，未提交。
+- 以下为 1.0.3 首次发布时的原始记录：
 - 最终 `cargo build --release --offline --locked --features bundled` 生成 `target/release/av1_batch_converter.exe`，打包到 `dist\av1_batch_converter.exe`：**118,241,280 字节，SHA-256 `99ee880382f757cea853f859c492dab95a61cc596065630f2be1e4ba162bc91a`**，PowerShell 读取版本资源 `FileVersion = ProductVersion = 1.0.3`。发行版在隔离的空 `LOCALAPPDATA` 中解包内嵌 ffmpeg 为 `runtime\ffmpeg-110590976.exe`，探测 Intel QSV / libaom 可用，并真实转换 3 个合成视频（输出为 AV1 + AAC MP4，用时约 2 秒）。
 - **真实自动更新端到端（本机静态镜像，2026-12-20）：** 为验证“旧版一键升到最终打包版”，在测试期间临时把 `Cargo.toml` 改成 `1.0.2` 构建了同一套最终代码的旧版本夹具（资源版本读回 1.0.2），恢复 `Cargo.toml`/`Cargo.lock` 为 1.0.3 后重新构建最终发行版。Python 静态服务器只绑定 `127.0.0.1:8765`，`GET /update.json` 返回把下载 URL 改写到本机镜像的清单，`GET /files/av1_batch_converter.exe` 限速约 13 MB/s 流式发送 **118,241,280 字节**，实际用时 **9.09 秒**。旧 `v1.0.2` 以独立沙箱 `LOCALAPPDATA`/`AV1BC_CONFIG` 启动，标题栏显示 `v1.0.2` 并出现琥珀色“新版本 v1.0.3 · 点击升级”；悬停提示完整；单击后先截到“正在下载更新 24%”，随后旧进程退出、新进程从安装后的原路径启动，版本资源与标题栏均为 `1.0.3`。安装目录只剩一个 exe，其字节数/SHA-256 与清单**完全一致**；`updates` 下暂存与报告、目录中 `.old-<pid>` 备份全部清理；新进程显示“升级完成”、`v1.0.2 → v1.0.3`、四条本地化 Release notes 和“开始使用”。点击按钮关闭后是干净工作区；随后正常重启不再出现结果弹窗。
 - **校验失败与重试实测：** 同一旧夹具面对 `/bad-checksum.json`（大小正确、`sha256` 全零）下载完毕 9.09 秒后弹出英文浅色“Update not installed”，明确写当前 `v1.0.2` 未变，细节为 expected 全零 / actual 真实摘要各占一行。安装目录中的原 exe 与旧夹具**逐字节相同**，是 `1.0.2`，没有 `.update-new`、`.old-*` 或暂存 exe；点击“Try again”确实重新发起 `GET /files/...` 并再次显示“Downloading update 21%”。另外单测直接验证启动失败时二进制从备份恢复、报告删除，以及旁路副本哈希与清单不符时绝不调用启动。

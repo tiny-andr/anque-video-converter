@@ -8,15 +8,16 @@ A focused Windows desktop app that batch-converts videos to AV1. Version 1.0.3 i
 
 ## What it does
 
-- **A real conversion queue.** Add files, add a folder, drag files/folders/`list.txt` onto the window, or pass paths on the command line. Each row shows the source, the planned output name, and its live state.
+- **Two clear lists: Pending queue and Completed.** Add files, add a folder, drag files/folders/`list.txt` onto the window, or pass paths on the command line. New tasks wait in **Pending queue** with a neutral ring and the word **Pending** — nothing is called done before it has run. **Start Conversion** submits only that pending queue: finished files move to **Completed** with a green check and stay there as history, so pressing Start again never re-encodes them and you can add the next batch without clearing anything. Rows are compact (46 px pitch) so a dozen tasks fit in the default window, and an empty list yields its space to the full one.
+- **Honest states, separate jobs.** Waiting = Pending (待转换), running = amber percentage, ETA and progress bar, success = green ✓ Completed (已完成) in the Completed list. A failure leaves the pending queue too and lands in Completed as a red ⚠ Failed row; right-click → **Retry conversion** moves only that failed task back to Pending. Clear Queue clears only pending tasks; Clear completed forgets only history. Neither touches files on disk.
 - **Output settings in one place.** Target format, acceleration device, quality tier, output resolution, parallel files, and destination sit together in the right-hand panel.
 - **Honest encoder detection.** NVIDIA NVENC, AMD AMF, Intel QSV, CPU SVT-AV1, and CPU libaom AV1 are each test-run with the bundled ffmpeg at startup. Unsupported encoders are visibly unavailable; the first working one is selected automatically.
 - **Three quality tiers.** High / Medium / Low change only the encoder's quality control. Medium is the original default. The active encoder arguments are always readable in the settings panel and log.
 - **Output resolution presets.** Source keeps the frame untouched. 4K, 1080P, and 720P only scale down, preserve the aspect ratio, and keep dimensions even; they never upscale a smaller source.
 - **Parallel conversion.** One to sixteen files at a time. Each running file gets its own percentage, smooth time estimate, and progress bar.
 - **A batch ruler.** The footer shows overall progress, the parameters latched at Start, the elapsed time, and a large time-left readout. Press **Stop** to end the batch immediately.
-- **Inline diagnosis.** A failed file becomes a red row; click **Failed** to read its ffmpeg error on the spot. The log drawer can also open automatically, copy, or clear its contents.
-- **Workspace conveniences.** Multi-select with Ctrl/Shift, Ctrl+A, Delete, arrow/Home/End navigation, right-click actions, double-click to reveal a source, and one click on a finished row to show its output in Explorer.
+- **Inline diagnosis.** A failed file becomes a red row in the Completed list; click **Failed** to expand its ffmpeg error in place. The log drawer also opens automatically on failure and can be copied, cleared or hidden.
+- **Workspace conveniences.** In the pending queue: Ctrl/Shift multi-select, Ctrl+A, Delete, arrow/Home/End navigation, right-click actions and double-click to reveal a source. In Completed: click **Completed** on a successful row (or right-click → **Show output file**) to reveal the output in Explorer, expand a failure to read its error, or retry a failed row from its context menu.
 - **Three languages, two themes.** 简体中文 / 日本語 / English and a warm dark theme with a light alternative. Both follow the saved choice; language follows Windows on first launch.
 - **Visible version, one-click upgrade.** The title bar always shows the current version. A static version manifest is read in the background at launch; when a newer release exists, an amber “Update v… available” pill appears. Click it to download, verify and install; the app restarts and shows the upgrade result with release notes in the active language. If anything fails, the current version stays in place and you can retry.
 
@@ -39,8 +40,8 @@ The destination defaults to `%USERPROFILE%\Videos`; type or choose another folde
 | Name already taken | `<name> (2).mp4`, then `(3)`, … |
 
 - Every encode is written to a nearby `<final>.av1part` file first. Only a complete encode is published to its final name, and publishing never replaces an existing file.
-- A failure or **Stop** removes the partial file; stopped and queued items return to **Queued**.
-- Settings are applied as a snapshot when **Start** is pressed. Changing encoder, quality, or resolution during a batch is allowed and is labelled **Next batch**; the running batch keeps its original parameters.
+- A failure or **Stop** removes the partial file. Canceled and not-yet-started items stay in the pending queue with the neutral **Pending** mark; failed attempts move to Completed as **Failed** (the error is kept there for inspection and retry). Successful rows in Completed are never submitted again by Start.
+- Settings are applied as a snapshot when **Start** is pressed. Changing encoder, quality, or resolution during a batch is allowed and is labelled **Next batch**; the running batch keeps its original parameters. The output folder planned for a new batch is latched when it starts; editing the destination mid-run applies to files added afterwards.
 - Fixed media settings: AV1 video, AAC audio at 128 kbps, MP4 container with fast start. Existing settings from older versions are read from `%APPDATA%\av1_batch_converter.json`.
 
 ## Version and updates
@@ -59,11 +60,13 @@ The current release is shown beside the wordmark in the title bar (for example `
 | Add videos | **Add Files**, drag and drop, or pass files/folders on the command line |
 | Add a folder tree | **Add Folder**, or drop a folder |
 | Load a list | **Load list.txt** or drop a `.txt` (one path per line, relative paths and `#` comments supported) |
-| Select rows | Click; Ctrl+click to toggle; Shift+click for a range; Ctrl+A selects all |
-| Move / remove | Arrow keys, Home/End; Delete removes selected rows when idle; Space toggles the focused row |
-| Row actions | Right-click for Remove / Show in folder / Copy path / Clear list / Open output folder |
-| Reveal output | Click **Done** on a finished row, or right-click → **Show output file** |
-| Read an error | Click **Failed** on a red row to expand or collapse its ffmpeg error |
+| Select pending rows | Click a row in Pending queue; Ctrl+click to toggle; Shift+click for a range; Ctrl+A selects all pending rows |
+| Move / remove pending | Arrow keys, Home/End; Delete removes selected pending rows when idle; Space toggles the focused row. Completed rows are history and are not multi-selected |
+| Pending row actions | Right-click for Remove from queue / Show in folder / Copy path / Clear Queue / Open output folder |
+| Completed row actions | Right-click a finished row for Show output file (success) or Retry conversion (failure), Show in folder, Copy path, Remove from completed, Clear completed, Open output folder |
+| Reveal output | Click green **Completed** on a row in the Completed list, double-click it, or right-click → **Show output file** |
+| Read an error | Click red **Failed** on a Completed row to expand or collapse its ffmpeg error in place |
+| Retry a failure | Right-click the red **Failed** row → **Retry conversion**; it returns to Pending queue as Pending |
 
 ## Build from source
 

@@ -5,8 +5,9 @@
 //! coral for a spoiled one. The light theme is the same room at daylight.
 
 use eframe::egui::{
-    self, epaint::text::VariationCoords, Color32, FontData, FontDefinitions, FontFamily, FontId,
-    FontTweak, TextStyle,
+    self,
+    epaint::text::{HintingTarget, SmoothHinting, VariationCoords},
+    Color32, FontData, FontDefinitions, FontFamily, FontId, FontTweak, TextStyle,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -231,12 +232,29 @@ fn read_font(file: &str) -> Option<Vec<u8>> {
     std::fs::read(path).ok()
 }
 
+/// Hinting for the interface faces, matching FreeType's standard "smooth"
+/// target. egui 0.38's stock target keeps the ClearType-era symmetric rendering
+/// bit and skips horizontal grid-fitting. Microsoft's UI fonts (Segoe UI,
+/// YaHei) respond by widening horizontal stems, which an analytic greyscale
+/// rasteriser shows as lumpy, fuzzy strokes. Turning symmetric rendering off
+/// and letting the hinter fit both axes gives stems an even weight at 100% DPI,
+/// without the blur of switching hinting off altogether.
+fn interface_tweak(mut tweak: FontTweak) -> FontTweak {
+    tweak.hinting = Some(true);
+    tweak.hinting_target = HintingTarget::Smooth(SmoothHinting {
+        light: false,
+        symmetric_rendering: false,
+        preserve_linear_metrics: false,
+    });
+    tweak
+}
+
 fn add_face(defs: &mut FontDefinitions, name: &str, file: &str, index: u32, tweak: FontTweak) -> bool {
     match read_font(file) {
         Some(bytes) => {
             let mut data = FontData::from_owned(bytes);
             data.index = index;
-            data.tweak = tweak;
+            data.tweak = interface_tweak(tweak);
             defs.font_data.insert(name.to_string(), Arc::new(data));
             true
         }
