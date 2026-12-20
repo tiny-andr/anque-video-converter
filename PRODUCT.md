@@ -63,13 +63,13 @@ Rust + egui（eframe）。用户在 2026-12-20 明确指定：用 Rust + egui �
 
 ## Brand Commitments
 
-产品名保持 **AV1 Batch Converter**（窗口标题、可执行文件名、版本信息沿用）。作者指定 2026-12-20 新打包版本号为 **1.0.3**；Rust 重写界面与此版本号一同交付。2026-12-21 作者指定下一打包版本号为 **1.0.4**，包含会话内冻结式暂停重写、直接停止、前序的仅视频源、独立日志窗口与可配置输出命名；`Cargo.toml` 是版本唯一来源。MIT 许可；打包的 ffmpeg 为 GPLv3，需继续随分发附带许可说明。
+产品名保持 **AV1 Batch Converter**（窗口标题、可执行文件名、版本信息沿用）。作者指定 2026-12-20 新打包版本号为 **1.0.3**；Rust 重写界面与此版本号一同交付。2026-12-21 作者指定打包版本号为 **1.0.4** 并发布，包含会话内冻结式暂停重写、直接停止、前序的仅视频源、独立日志窗口与可配置输出命名；`Cargo.toml` 是版本唯一来源。MIT 许可；打包的 ffmpeg 为 GPLv3，需继续随分发附带许可说明。
 
 ## Evidence on Hand
 
 - `src/`：完整 Rust 实现；`src/presets.rs` 保留旧 ffmpeg 参数并按阶段拆分，`src/worker.rs` 实现分阶段编码、受控子进程注册与整批冻结/解冻/终止，`src/update.rs` 与 `src/app_update.rs` 实现静态清单自更新。旧 `src/session.rs` 与跨重启清单已随被否决方案删除。
 - `tests/core.rs` 与模块内单元测试：核心等价性、分阶段命令（含仅视频源的最终封装）、输入扫描、日志时间戳、文件名两档与目录冲突判定、随机后缀字母集/碰撞重抽/发布后补名、设置兼容、原子发布、更新器与双列表布局等共 98 项通过（2026-12-21 暂停机制改版后：33 项库内单元测试 + 65 项 `tests/core.rs`；1.0.3 首发时为 76 项）。`tests/pause_resume.rs` 为默认忽略的三项真实 FFmpeg 端到端测试（合计约 30.5 秒），显式用 `cargo test --test pause_resume -- --ignored --nocapture --test-threads=1` 运行；已在自带 FFmpeg 9.1 的 libaom 路径验证：24 s 有声片冻结时同一 PID 的 CPU 时间停止增长、输出字节不变、无进度事件，解冻后同一 PID 继续并产出完整 AV1+AAC；7 s 无音轨短片无中间封口分段仍可原地冻结/恢复为 210 帧仅 AV1 视频；暂停中丢弃控制句柄后冻结子进程被回收且清理临时文件。实测数字与硬件未验证范围见 `DEVELOPMENT.md` 和 `docs/pause-mechanism-research.md`。GUI 新进程只回归了启动与正常完成成片（`ui freeze 24s.mp4` → AV1+AAC 完成）；冻结期间的暂停行、按钮与日志视觉未完成自动截屏验收。
-- 2026-12-21 发布构建：版本提升为 1.0.4 后 `cargo test --offline --locked` 98 项通过；发行编译已生成 `dist\av1_batch_converter.exe`，大小 118,343,168 字节，SHA-256 `efc9a4ffdcd117b459189e9c29198b29b5966c1e209b811ab998541e6a13d564`，PE 资源版本 1.0.4，与 `update.json` 一致。发布资产上传、标签和推送未执行；本版 release 只校验了构建产物与测试，未重跑界面点击或在线更新端到端。
+- 2026-12-21 发布构建：版本提升为 1.0.4 后 `cargo test --offline --locked` 98 项通过；发行编译已生成 `dist\av1_batch_converter.exe`，大小 118,343,168 字节，SHA-256 `efc9a4ffdcd117b459189e9c29198b29b5966c1e209b811ab998541e6a13d564`，PE 资源版本 1.0.4，与 `update.json` 一致。已发布 GitHub Release v1.0.4（Latest）并推送 `main` 与附注标签：远端 exe 大小、GitHub 返回的 SHA-256 摘要与本地一致，下载地址 HTTP 200，默认 raw 清单已读回 1.0.4；三份许可说明一并附带。本版 release 只校验了构建产物、测试与发布元数据，未重跑界面点击或用公网资产做在线更新端到端。
 - 2026-12-21 命名与日志 GUI 实测：源在隔离 `srcfolder`、输出在 `out` 时默认原文件名产出 `remix_00004_.mp4`，没有 `.av1`；把输出目录改为 `srcfolder` 后界面自动切到随机后缀并保存 `random_suffix`，原文件名置灰；改回 `out` 后原文件名恢复可选但当前仍是随机后缀，手动点击才切回并保存 `original`；再次设为 `srcfolder` 自动强制，实际产出 `remix_00004_-fane.mp4`（同目录原文件 `remix_00004_.mp4` 未动），完成后任务离开未完成队列，随机后缀保持选中而原文件名恢复可选。日志窗口内 `Ctrl+A` 选中全部 12 条后 `Ctrl+C` 得到 553 字符含时间戳全文；只选第一行后 `Ctrl+C` 仅得到 `[00:49:45] ffmpeg：随程序自带`。鼠标拖选由只读 `TextEdit` 原生实现，自动化用键盘选区核对剪贴板。
 - `update.json`：仓库根目录的静态版本清单（schema v1）；`DEVELOPMENT.md` 记录架构、发布流程与实测记录。
 - `vendor/fetch_ffmpeg.py`：固定版本、SHA-256 校验的 ffmpeg 下载脚本。

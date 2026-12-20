@@ -158,7 +158,7 @@ cargo test --offline
 5. **顺序与回滚。** 先让资产可下载，再提交/推送 `update.json` 到默认分支；清单最后生效。若出错，把清单恢复到上一个可用版本即可停止向旧客户端提示新版本（已升级到更高 SemVer 的客户端不会被“降级”）。raw CDN 可能缓存数分钟；应用发送 `no-cache`，但发布后仍应预留传播时间，不把刚推送的清单当作立即可见。
 6. **不要改已发布版本的清单语义。** notes 可以按新版本追加，旧客户端看到的应是当前最新版的说明；用户从任意较旧版本直接升到最新版时显示的是最新版的 notes，而不是逐版本累积路径。
 
-当前仓库的 `update.json` 已按最终本地 1.0.4 构建填入大小与 SHA-256；**公网 Release 资产、标签与清单推送均未由本次开发代办**。必须先上传对应 release 资产，再把新清单推到默认分支；在这之前公网不会提供这个 1.0.4 更新包，不能仅推送清单，否则旧版客户端会收到无法下载的更新提示。本地 1.0.4 看到的是同版本清单，不提示升级。1.0.3 首发时的本机回环升级验证保留在下方历史记录中。
+当前 `update.json` 已随 v1.0.4 发布（2026-12-21）：附注标签 `v1.0.4` 指向提交 `8f35c73`，`main` 已推送，GitHub Release <https://github.com/tiny-andr/av1-batch-converter/releases/tag/v1.0.4> 已发布为 Latest（非 draft、非 prerelease）。按「先资产、后清单」顺序，先上传并核对四个资产，再把新清单推到 `main`。GitHub API 读回 exe 为 118,343,168 字节、SHA-256 `efc9a4ffdcd117b459189e9c29198b29b5966c1e209b811ab998541e6a13d564`，与本地发行产物和清单逐一一致，下载地址返回 HTTP 200；`FFmpeg-LICENSE.txt`、`FFmpeg-README.txt`、`LICENSE.txt` 也随 Release 附带。默认 raw 清单已实际读回 HTTP 200、`version = "1.0.4"`、`size = 118343168`；其他 CDN 节点仍可能缓存旧版数分钟。1.0.4 自己看到的是同版本，不提示升级，旧版客户端会在后续启动检查时发现 1.0.4。本次没有实际从公网用旧版客户端点击升级；1.0.3 首发时的本机回环升级验证保留在下方历史记录中。
 
 ### 自建镜像、调试与测试入口
 
@@ -180,7 +180,7 @@ cargo test --offline
 
 ## 验证记录（2026-12-20，Windows 11；1.0.4 见下方首条）
 
-- **1.0.4 版本提升与发行构建（2026-12-21）：** `Cargo.toml` / `Cargo.lock` 更新为 1.0.4，`build.bat` 提示与更新器当前版本断言同步；`cargo test --offline --locked` **98 项通过**，编译器无警告。`cargo build --release --offline --locked --features bundled` 用时 **25.22 秒**成功，生成并暂存 `target\release\av1_batch_converter.exe` / `dist\av1_batch_converter.exe`：**118,343,168 字节，SHA-256 `efc9a4ffdcd117b459189e9c29198b29b5966c1e209b811ab998541e6a13d564`**，PowerShell 读回两者 `FileVersion = ProductVersion = 1.0.4`。`dist\` 同时带 MIT、FFmpeg GPLv3 许可与构建说明；`update.json` 的三语说明、大小、哈希与版本已按同一个最终 exe 填写。本次只做本地构建与提交，未上传 Release 资产、未打标签、未推送，也未重新启动该 release 做界面或在线更新端到端；冻结引擎的真实编码测试结果见上方「暂停机制实测」。
+- **1.0.4 版本提升与发行构建（2026-12-21）：** `Cargo.toml` / `Cargo.lock` 更新为 1.0.4，`build.bat` 提示与更新器当前版本断言同步；`cargo test --offline --locked` **98 项通过**，编译器无警告。`cargo build --release --offline --locked --features bundled` 用时 **25.22 秒**成功，生成并暂存 `target\release\av1_batch_converter.exe` / `dist\av1_batch_converter.exe`：**118,343,168 字节，SHA-256 `efc9a4ffdcd117b459189e9c29198b29b5966c1e209b811ab998541e6a13d564`**，PowerShell 读回两者 `FileVersion = ProductVersion = 1.0.4`。`dist\` 同时带 MIT、FFmpeg GPLv3 许可与构建说明；`update.json` 的三语说明、大小、哈希与版本已按同一个最终 exe 填写。随后已发布 GitHub Release v1.0.4 并推送 `main`，远端资产大小与 SHA-256 读回一致，默认 raw 清单已生效；未重新启动该 release 做界面或公网在线更新端到端验收。冻结引擎的真实编码测试结果见上方「暂停机制实测」。
 - 最终代码 `cargo test --offline`：**76 个测试全部通过**（库内单元测试 22：命名 2 + 发布路径 3 + 更新器 17；集成测试 `tests/core.rs` 54），编译器无警告。更新器测试真实走回环 TCP/HTTP 与磁盘哈希/改名，包含失败回滚，不以 mock 代替文件系统操作。
 - 在开发机上真实试跑：NVIDIA NVENC 与 AMD AMF 不可用（本机没有对应可用硬件/驱动），Intel QSV 可用并被自动选中，捆绑的 gyan.dev essentials 不含 libsvtav1 故 SVT 不可用，CPU libaom AV1 可用。其他 GPU 厂商的编码参数由单元测试逐字节核对，未在对应硬件上实跑。
 - 用真实素材 `alpha.mkv`、`bravo.mov`、`charlie.mp4`、`delta.webm` 验证了成功批次、CPU libaom 的真实中途百分比与 ETA、运行中切换到高档显示“下一批生效”、Intel QSV + 高档 + 720P 实际产出 1280×720 AV1/AAC MP4。
