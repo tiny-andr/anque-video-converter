@@ -93,7 +93,7 @@ See [DEVELOPMENT.md](DEVELOPMENT.md) for the Rust module map, design notes, and 
 
 ## More screenshots
 
-All captures show three real videos converted by the packaged release build.
+All captures show the packaged release build in its start state.
 
 | Dark | Light |
 | --- | --- |
