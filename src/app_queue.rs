@@ -528,7 +528,9 @@ impl ConverterApp {
                     // right-hand status column: while a file is running that column
                     // holds the percentage, ETA and progress track, so a long path
                     // must elide here instead of running underneath the bar.
-                    let name_font = theme::font_semibold(13.0);
+                    // Names stay regular weight in both troughs so the list reads
+                    // as calm rows, not a wall of bold titles.
+                    let name_font = theme::font(13.0);
                     let text_w = row_text_width(width, text_x_off, right_w, 24.0);
                     let shown_name = self.elide(&painter, &self.queue[idx].name, &name_font, text_w);
                     let name_truncated = shown_name.ends_with('…') && shown_name != self.queue[idx].name;
@@ -839,7 +841,9 @@ impl ConverterApp {
                     let ext_font = theme::font_display(if ext.len() >= 4 { 9.5 } else { 10.5 });
                     painter.text(badge.center(), Align2::CENTER_CENTER, ext, ext_font, badge_fg);
 
-                    let name_font = theme::font_semibold(13.0);
+                    // Same regular 13 px name as the pending trough; status chips keep
+                    // their semibold weight, the file name does not compete with them.
+                    let name_font = theme::font(13.0);
                     let text_w = row_text_width(width, text_x_off, right_w, 24.0);
                     let shown_name = self.elide(&painter, &self.completed[idx].name, &name_font, text_w);
                     let name_truncated = shown_name.ends_with('…') && shown_name != self.completed[idx].name;

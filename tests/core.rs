@@ -566,6 +566,7 @@ fn settings_record_persists_the_filename_mode() {
     let restored = SavedState::from_map(&map);
     assert_eq!(restored.file_name_mode, FileNameMode::RandomSuffix);
     assert_eq!(restored.output_template.id, "av1-webm");
+    assert!(restored.output_template_remembered, "the saved template is restored and can be marked as last used");
     assert_eq!(restored.prores_profile, ProResProfile::Four4444);
 }
 

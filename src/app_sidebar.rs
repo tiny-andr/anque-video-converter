@@ -19,6 +19,32 @@ const TEMPLATE_CARD_CHEVRON_SIZE: f32 = 11.0;
 const TEMPLATE_CARD_CHEVRON_GAP: f32 = 5.0;
 const TEMPLATE_CARD_HEADER_CENTER_Y: f32 = 21.0;
 
+// "Last used" stamp that follows the restored template's title inside the
+// label card. A quiet tonal tag in the label's own cream family — never the
+// safelight amber, which belongs to live work and the current UI selection.
+const LAST_USED_TAG_H: f32 = 18.0;
+const LAST_USED_TAG_PAD_X: f32 = 6.0;
+const LAST_USED_TAG_GAP: f32 = 8.0;
+const LAST_USED_TAG_FILL_ALPHA: f32 = 0.10;
+const LAST_USED_TAG_BORDER_ALPHA: f32 = 0.30;
+
+// Acceleration header band. The 26 px control and the heading share one
+// centre line; rows begin below a clear 8 px gap, and the band keeps its
+// height while the button gives way to the checking status.
+const ACCEL_HEADER_H: f32 = 26.0;
+const ACCEL_HEADER_GAP: f32 = 8.0;
+const ACCEL_HEADER_CENTER_Y: f32 = 13.0;
+const REDETECT_BUTTON_H: f32 = ACCEL_HEADER_H;
+const REDETECT_BUTTON_PAD_X: f32 = 9.0;
+
+/// Rect of the last-used tag, tucked 8 px after the measured title rect and
+/// optically centred on the same line as the large display label.
+fn last_used_tag_rect(title: Rect, text_w: f32) -> Rect {
+    let size = vec2(text_w + LAST_USED_TAG_PAD_X * 2.0, LAST_USED_TAG_H);
+    let center = pos2(title.right() + LAST_USED_TAG_GAP + size.x / 2.0, title.center().y);
+    Rect::from_center_size(center, size)
+}
+
 fn template_card_chevron_rect(card: Rect) -> Rect {
     let center = pos2(
         card.right() - TEMPLATE_CARD_CHEVRON_RIGHT - TEMPLATE_CARD_CHEVRON_SIZE / 2.0,
@@ -54,7 +80,7 @@ impl ConverterApp {
         y += 20.0 + 12.0; // title row
         y += 68.0 + 16.0; // target-format / output-template card
         let backend_rows = backends_for(self.template.video).count() as f32;
-        y += 18.0 + 6.0 + 26.0 * backend_rows + 12.0; // encoder header + rows of this codec + gap
+        y += ACCEL_HEADER_H + ACCEL_HEADER_GAP + 26.0 * backend_rows + 12.0; // encoder header + rows of this codec + gap
         if self.template.video == VideoCodec::ProRes {
             y += 18.0 + 6.0 + 61.0 + 6.0 + 16.0 + 14.0; // two-row ProRes profile grid
         } else {
@@ -168,7 +194,22 @@ impl ConverterApp {
                 // with a colored thumbs-up. There is no subtitle: the format
                 // is the whole message, and fixed audio details are not shown.
                 let choice = template_choice_label(template);
-                painter.text(pos2(x + 16.0, y + 39.0), Align2::LEFT_CENTER, choice, theme::font_display(26.0), p.label_text);
+                let title_rect = painter.text(pos2(x + 16.0, y + 39.0), Align2::LEFT_CENTER, choice, theme::font_display(26.0), p.label_text);
+                // A template carried over from the last session says so,
+                // right beside its name, until another one is chosen. The tag
+                // is drawn only when it fits wholly inside the card's padding.
+                if self.template_from_last_session {
+                    let tag_text = tr(lang, "template_last_used");
+                    let tag_font = theme::font_semibold(10.5);
+                    let tag_w = painter.layout_no_wrap(tag_text.to_string(), tag_font.clone(), p.label_dim).size().x;
+                    let tag = last_used_tag_rect(title_rect, tag_w);
+                    if tag.right() <= card.right() - 16.0 {
+                        let radius = CornerRadius::same(6);
+                        painter.rect_filled(tag, radius, with_alpha(p.label_text, LAST_USED_TAG_FILL_ALPHA));
+                        painter.rect_stroke(tag, radius, Stroke::new(1.0, with_alpha(p.label_text, LAST_USED_TAG_BORDER_ALPHA)), StrokeKind::Inside);
+                        painter.text(tag.center(), Align2::CENTER_CENTER, tag_text, tag_font, p.label_dim);
+                    }
+                }
                 let key_click = card_resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space));
                 // Enter/Space on the card opens the menu. While the menu is
                 // already open those keys belong to the highlighted row, so
@@ -186,17 +227,32 @@ impl ConverterApp {
 
                 // ---------------------------------------------------------- acceleration / encoder
                 let sec_font = theme::font_semibold(12.5);
-                painter.text(pos2(x, y + 9.0), Align2::LEFT_CENTER, tr(lang, "encoder_section"), sec_font.clone(), p.muted);
+                let header_cy = y + ACCEL_HEADER_CENTER_Y;
+                painter.text(pos2(x, header_cy), Align2::LEFT_CENTER, tr(lang, "encoder_section"), sec_font.clone(), p.muted);
                 if self.codec_probe_running(video) {
+                    // While a pass is in flight (startup, first use of a codec
+                    // or a manual re-detect) the right side is a status, not a
+                    // button: the action is already running and cannot repeat.
                     let a = 0.55 + 0.45 * (0.5 + 0.5 * (time * 4.5).sin());
-                    painter.text(pos2(x + w, y + 9.0), Align2::RIGHT_CENTER, tr(lang, "probing"), theme::font(11.5), with_alpha(p.accent_text, a));
-                } else if let Some((_, bk, ..)) = active {
-                    if Some(bk) != self.selected_backend {
-                        let badge = tr(lang, "next_batch_badge");
-                        painter.text(pos2(x + w, y + 9.0), Align2::RIGHT_CENTER, badge, theme::font_semibold(11.0), p.accent_text);
+                    painter.text(pos2(x + w, header_cy), Align2::RIGHT_CENTER, tr(lang, "probing"), theme::font(11.5), with_alpha(p.accent_text, a));
+                } else {
+                    let redetect_label = tr(lang, "redetect_encoders");
+                    let redetect_font = theme::font_semibold(11.5);
+                    let redetect_w = self.measure_button(ui, redetect_label, Some(Icon::Refresh), redetect_font.clone(), REDETECT_BUTTON_PAD_X);
+                    let redetect_rect = Rect::from_min_size(pos2(x + w - redetect_w, y), vec2(redetect_w, REDETECT_BUTTON_H));
+                    if let Some((_, bk, ..)) = active {
+                        if Some(bk) != self.selected_backend {
+                            let badge = tr(lang, "next_batch_badge");
+                            painter.text(pos2(redetect_rect.left() - 10.0, header_cy), Align2::RIGHT_CENTER, badge, theme::font_semibold(11.0), p.accent_text);
+                        }
+                    }
+                    let (rr, clicked) = self.button(ui, redetect_rect, Id::new("btn_redetect_encoders"), redetect_label, Some(Icon::Refresh), BtnKind::Secondary, true, redetect_font, 8);
+                    let _ = rr.on_hover_text(tr(lang, "tip_redetect"));
+                    if clicked {
+                        actions.push(Action::RedetectEncoders);
                     }
                 }
-                y += 18.0 + 6.0;
+                y += ACCEL_HEADER_H + ACCEL_HEADER_GAP;
                 // Only backends for the template's video codec are listed. AV1
                 // keeps its five rows; H.264/H.265 show four; VP9/ProRes one.
                 for (row_idx, backend) in backends.iter().enumerate() {
@@ -842,5 +898,33 @@ mod template_picker_layout_tests {
         let below_heading = TEMPLATE_MENU_HEADER_H / 2.0;
         let above_later_heading = TEMPLATE_MENU_GROUP_GAP + below_heading;
         assert!(above_later_heading > below_heading);
+    }
+
+    #[test]
+    fn last_used_tag_follows_the_measured_title_and_stays_inside_the_card_padding() {
+        for card_w in [284.0, 300.0, 420.0] {
+            let card = Rect::from_min_size(pos2(880.0, 132.0), vec2(card_w, 68.0));
+            // Worst observed case: a display title with the colored emoji,
+            // roughly 170 px wide, starting at the card's 16 px text margin.
+            let title = Rect::from_center_size(pos2(card.left() + 16.0 + 85.0, card.top() + 39.0), vec2(170.0, 34.0));
+            for text_w in [42.0, 54.0] {
+                let tag = last_used_tag_rect(title, text_w);
+                assert!((tag.left() - title.right() - LAST_USED_TAG_GAP).abs() < 1e-4);
+                assert!((tag.center().y - title.center().y).abs() < 1e-4);
+                assert!((tag.width() - (text_w + 2.0 * LAST_USED_TAG_PAD_X)).abs() < 1e-4);
+                assert!((tag.height() - LAST_USED_TAG_H).abs() < 1e-4);
+                assert!(card.contains_rect(tag));
+                assert!(tag.right() <= card.right() - TEMPLATE_CARD_CHEVRON_RIGHT);
+            }
+        }
+    }
+
+    #[test]
+    fn acceleration_header_holds_a_full_height_button_with_clear_air_below() {
+        assert_eq!(ACCEL_HEADER_H, REDETECT_BUTTON_H);
+        assert!(ACCEL_HEADER_GAP >= 6.0, "rows must not crowd the button");
+        // The heading and the control share one optical centre line.
+        assert_eq!(ACCEL_HEADER_CENTER_Y, ACCEL_HEADER_H / 2.0);
+        assert!(REDETECT_BUTTON_PAD_X >= 8.0);
     }
 }

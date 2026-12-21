@@ -242,6 +242,62 @@ enum ProbeEvent {
     Done(VideoCodec),
 }
 
+// ------------------------------------------------------------------ probe ledger
+
+fn probe_state_in(availability: &[(&'static str, ProbeState)], key: &str) -> ProbeState {
+    availability.iter().find(|(k, _)| *k == key).map(|(_, s)| *s).unwrap_or(ProbeState::Pending)
+}
+
+/// First available backend for `video` in fixed preference order.
+fn preferred_backend_in(availability: &[(&'static str, ProbeState)], video: VideoCodec) -> Option<&'static str> {
+    backends_for(video)
+        .find(|b| probe_state_in(availability, b.key) == ProbeState::Available)
+        .map(|b| b.key)
+}
+
+/// Record one real trial-run verdict. A newly usable backend may be
+/// auto-selected only for the codec currently shown and only during an
+/// ordinary first probe: a manual re-detect keeps the previous pick until
+/// its whole pass finishes, so rows arriving one by one cannot take over.
+/// If the selected backend is reported unusable, it stops being selected.
+fn record_probe_verdict(
+    availability: &mut [(&'static str, ProbeState)],
+    selected_backend: &mut Option<&'static str>,
+    template_video: VideoCodec,
+    manual_reprobes: &[VideoCodec],
+    key: &'static str,
+    available: bool,
+) {
+    if let Some(slot) = availability.iter_mut().find(|(k, _)| *k == key) {
+        slot.1 = if available { ProbeState::Available } else { ProbeState::Unavailable };
+    }
+    let Some(backend) = backend_by_key(key) else { return };
+    if available {
+        // Background results for another codec never hijack the selection.
+        if backend.video == template_video && selected_backend.is_none() && !manual_reprobes.contains(&backend.video) {
+            *selected_backend = Some(key);
+        }
+    } else if *selected_backend == Some(key) {
+        *selected_backend = None;
+    }
+}
+
+/// What should be selected once `video`'s pass is complete: the incumbent
+/// if it still belongs to this codec and passed its fresh trial run, else
+/// the first usable backend in preference order (or none).
+fn settle_probe_selection(
+    availability: &[(&'static str, ProbeState)],
+    selected_backend: Option<&'static str>,
+    video: VideoCodec,
+) -> Option<&'static str> {
+    if let Some(backend) = selected_backend.and_then(backend_by_key) {
+        if backend.video == video && probe_state_in(availability, backend.key) == ProbeState::Available {
+            return Some(backend.key);
+        }
+    }
+    preferred_backend_in(availability, video)
+}
+
 #[derive(Clone, Debug)]
 enum Action {
     AddFiles,
@@ -274,6 +330,8 @@ enum Action {
     ChooseOutput,
     ResetOutput,
     SelectBackend(&'static str),
+    /// Run the real trial encodes again from the Acceleration heading.
+    RedetectEncoders,
     SelectTemplate(&'static OutputTemplate),
     SetProResProfile(ProResProfile),
     SetQuality(Quality),
@@ -311,6 +369,7 @@ enum Icon {
     Pause,
     Stop,
     Copy,
+    Refresh,
 }
 
 impl Icon {
@@ -325,6 +384,7 @@ impl Icon {
             Icon::Pause => icons::pause(p, rect, color, w),
             Icon::Stop => icons::stop(p, rect, color, w),
             Icon::Copy => icons::copy(p, rect, color, w),
+            Icon::Refresh => icons::refresh(p, rect, color, w),
         }
     }
 }
@@ -419,6 +479,10 @@ pub struct ConverterApp {
     /// Selected built-in output template. Changing it while a batch runs only
     /// affects the next batch; the active batch keeps its latched template.
     template: &'static OutputTemplate,
+    /// True while the shown template is the one restored from the previous
+    /// session's saved settings. Drives the "Last used" tag on the label card;
+    /// choosing a different template this session clears it.
+    template_from_last_session: bool,
     /// Remembered ProRes profile. Ignored by lossy codecs, which use `quality`.
     prores_profile: ProResProfile,
     /// Whether the template picker popup is open.
@@ -429,11 +493,17 @@ pub struct ConverterApp {
 
     availability: Vec<(&'static str, ProbeState)>,
     selected_backend: Option<&'static str>,
-    /// Codecs whose real trial-run probe has been launched / completed this
-    /// session. AV1 starts at launch; other codecs are probed lazily on first
-    /// use and their results cached for the rest of the session.
+    /// Codecs whose real trial-run probe has been launched / completed since
+    /// their last check. The restored template starts at launch; other codecs
+    /// are probed lazily on first use and their results cached until the user
+    /// asks for a re-detect.
     probe_started: Vec<VideoCodec>,
     probe_done: Vec<VideoCodec>,
+    /// Codecs whose encoders are being re-tested by hand. Their current
+    /// selection is kept while rows return to "Checking…" and is only
+    /// re-picked once every backend has reported, so an in-flight refresh
+    /// cannot hijack the user's choice or fall back too early.
+    manual_reprobes: Vec<VideoCodec>,
     probe_tx: mpsc::Sender<ProbeEvent>,
     probe_rx: Receiver<ProbeEvent>,
     ffmpeg_cmd: String,
@@ -520,6 +590,7 @@ impl ConverterApp {
             resolution: saved.resolution,
             file_name_mode: saved.file_name_mode,
             template: saved.output_template,
+            template_from_last_session: saved.output_template_remembered,
             prores_profile: saved.prores_profile,
             template_menu_open: false,
             template_menu_highlight: 0,
@@ -527,6 +598,7 @@ impl ConverterApp {
             selected_backend: None,
             probe_started: Vec::new(),
             probe_done: Vec::new(),
+            manual_reprobes: Vec::new(),
             probe_tx,
             probe_rx,
             ffmpeg_cmd,
@@ -686,7 +758,7 @@ impl ConverterApp {
     }
 
     fn probe_state(&self, key: &str) -> ProbeState {
-        self.availability.iter().find(|(k, _)| *k == key).map(|(_, s)| *s).unwrap_or(ProbeState::Pending)
+        probe_state_in(&self.availability, key)
     }
 
     // ---------------------------------------------------------------- probing
@@ -701,9 +773,10 @@ impl ConverterApp {
         self.log(text, LogTone::Dim);
     }
 
-    /// Launch real trial encodes for one codec's backends. Each codec is
-    /// probed at most once per session; a dedicated tiny thread keeps startup
-    /// and template switching non-blocking.
+    /// Launch real trial encodes for one codec's backends. A codec is probed
+    /// at most once until its cached verdicts are invalidated by a manual
+    /// re-detect; a dedicated tiny thread keeps startup and template switching
+    /// non-blocking.
     fn start_probing_codec(&mut self, video: VideoCodec, log_version: bool) {
         if self.probe_started.contains(&video) {
             return;
@@ -728,9 +801,51 @@ impl ConverterApp {
 
     /// First available backend for the current codec in preference order.
     fn preferred_backend(&self, video: VideoCodec) -> Option<&'static str> {
-        backends_for(video)
-            .find(|b| self.probe_state(b.key) == ProbeState::Available)
-            .map(|b| b.key)
+        preferred_backend_in(&self.availability, video)
+    }
+
+    /// Manual re-detect from the Acceleration heading. The current codec's
+    /// rows go back to "Checking…" and are trial-encoded again on a worker
+    /// thread. Cached verdicts for the other codecs are dropped as well (any
+    /// codec already mid-probe finishes its fresh pass on its own), so the
+    /// next template switch re-tests them instead of reusing stale results.
+    /// The running batch, if any, is untouched: it already latched its encoder.
+    fn redetect_backends(&mut self, ctx: &egui::Context) {
+        let video = self.template.video;
+        if self.codec_probe_running(video) {
+            return;
+        }
+        let still_probing: Vec<VideoCodec> = VideoCodec::ALL
+            .iter()
+            .copied()
+            .filter(|v| *v != video && self.codec_probe_running(*v))
+            .collect();
+        for v in VideoCodec::ALL.iter().copied() {
+            if v == video || still_probing.contains(&v) {
+                continue;
+            }
+            for backend in backends_for(v) {
+                if let Some(slot) = self.availability.iter_mut().find(|(k, _)| *k == backend.key) {
+                    slot.1 = ProbeState::Pending;
+                }
+            }
+            self.probe_done.retain(|d| *d != v);
+            self.probe_started.retain(|s| *s != v);
+        }
+        for backend in backends_for(video) {
+            if let Some(slot) = self.availability.iter_mut().find(|(k, _)| *k == backend.key) {
+                slot.1 = ProbeState::Pending;
+            }
+        }
+        self.probe_done.retain(|d| *d != video);
+        self.probe_started.retain(|s| *s != video);
+        if !self.manual_reprobes.contains(&video) {
+            self.manual_reprobes.push(video);
+        }
+        let line = tf(self.lang, "log_redetect_encoders", &[]);
+        self.log(line, LogTone::Accent);
+        self.start_probing_codec(video, false);
+        ctx.request_repaint();
     }
 
     fn poll_probe(&mut self, ctx: &egui::Context) {
@@ -751,30 +866,26 @@ impl ConverterApp {
                     }
                 }
                 ProbeEvent::Backend { key, available } => {
-                    if let Some(slot) = self.availability.iter_mut().find(|(k, _)| *k == key) {
-                        slot.1 = if available { ProbeState::Available } else { ProbeState::Unavailable };
-                    }
-                    if available {
-                        if let Some(b) = backend_by_key(key) {
-                            // Only a backend for the codec currently shown can
-                            // become the selection. A probe that finishes in
-                            // the background never hijacks another codec.
-                            if b.video == self.template.video && self.selected_backend.is_none() {
-                                self.selected_backend = Some(key);
-                            }
-                        }
-                    }
+                    record_probe_verdict(
+                        &mut self.availability,
+                        &mut self.selected_backend,
+                        self.template.video,
+                        &self.manual_reprobes,
+                        key,
+                        available,
+                    );
                 }
                 ProbeEvent::Done(video) => {
+                    self.manual_reprobes.retain(|v| *v != video);
                     if !self.probe_done.contains(&video) {
                         self.probe_done.push(video);
                     }
                     if self.template.video != video {
                         continue;
                     }
-                    if self.backend().is_none() {
-                        self.selected_backend = self.preferred_backend(video);
-                    }
+                    // Keep the user's pick if it passed again; otherwise fall
+                    // back to the first usable backend of this family.
+                    self.selected_backend = settle_probe_selection(&self.availability, self.selected_backend, video);
                     match self.backend() {
                         Some(b) => {
                             let line = tf(lang, "log_acceleration", &[("label", b.label)]);
@@ -1707,6 +1818,7 @@ impl ConverterApp {
                 self.log_encoder_info();
                 self.save_now();
             }
+            Action::RedetectEncoders => self.redetect_backends(ctx),
             Action::SelectTemplate(next) => {
                 if self.template.id == next.id {
                     self.template_menu_open = false;
@@ -1714,6 +1826,9 @@ impl ConverterApp {
                 }
                 let previous_codec = self.template.video;
                 self.template = next;
+                // A template chosen now is this session's choice, no longer
+                // merely the one carried over from the last session.
+                self.template_from_last_session = false;
                 self.template_menu_open = false;
                 // Encoder keys are codec-specific. Staying on the same codec
                 // (AV1 MP4 -> AV1 MKV) keeps the chosen backend; switching
@@ -2664,6 +2779,130 @@ fn draw_dashed_round_rect(painter: &egui::Painter, rect: Rect, radius: f32, dash
             }
         }
         prev = next;
+    }
+}
+
+#[cfg(test)]
+mod probe_logic_tests {
+    use super::{
+        backends_for, preferred_backend_in, probe_state_in, record_probe_verdict, settle_probe_selection, ProbeState,
+        VideoCodec, ALL_BACKENDS,
+    };
+
+    fn table(available: &[&'static str]) -> Vec<(&'static str, ProbeState)> {
+        ALL_BACKENDS.iter().map(|b| (b.key, if available.contains(&b.key) { ProbeState::Available } else { ProbeState::Pending })).collect()
+    }
+
+    fn reset_codec(avail: &mut [(&'static str, ProbeState)], video: VideoCodec) {
+        for backend in backends_for(video) {
+            if let Some(slot) = avail.iter_mut().find(|(k, _)| *k == backend.key) {
+                slot.1 = ProbeState::Pending;
+            }
+        }
+    }
+
+    fn feed(
+        avail: &mut [(&'static str, ProbeState)],
+        selected: &mut Option<&'static str>,
+        template: VideoCodec,
+        manual: &[VideoCodec],
+        results: &[(&'static str, bool)],
+    ) {
+        for (key, ok) in results {
+            record_probe_verdict(avail, selected, template, manual, key, *ok);
+        }
+    }
+
+    #[test]
+    fn first_probe_auto_selects_the_first_usable_backend_of_the_shown_codec() {
+        let mut avail = table(&[]);
+        let mut selected = None;
+        // A background codec reporting first must not hijack the selection.
+        feed(&mut avail, &mut selected, VideoCodec::H264, &[], &[("hevc_nvidia", true)]);
+        assert_eq!(selected, None);
+        assert_eq!(preferred_backend_in(&avail, VideoCodec::Hevc), Some("hevc_nvidia"));
+
+        feed(
+            &mut avail,
+            &mut selected,
+            VideoCodec::H264,
+            &[],
+            &[("h264_nvidia", false), ("h264_amd", false), ("h264_intel", true), ("h264_cpu", true)],
+        );
+        // Intel arrives first and stays even though CPU is also ready.
+        assert_eq!(selected, Some("h264_intel"));
+        assert_eq!(settle_probe_selection(&avail, selected, VideoCodec::H264), Some("h264_intel"));
+    }
+
+    #[test]
+    fn manual_redetect_keeps_the_users_choice_even_when_better_hardware_appears() {
+        // Last session: only CPU passed, user's pick is CPU.
+        let mut avail = table(&["h264_cpu"]);
+        let mut selected = Some("h264_cpu");
+        reset_codec(&mut avail, VideoCodec::H264);
+        assert_eq!(probe_state_in(&avail, "h264_cpu"), ProbeState::Pending);
+        assert!(avail.iter().filter(|(k, _)| backends_for(VideoCodec::H264).any(|b| b.key == *k)).all(|(_, s)| *s == ProbeState::Pending));
+
+        let manual = [VideoCodec::H264];
+        feed(
+            &mut avail,
+            &mut selected,
+            VideoCodec::H264,
+            &manual,
+            &[("h264_nvidia", true), ("h264_amd", false), ("h264_intel", true), ("h264_cpu", true)],
+        );
+        // No row flipped the pick while the pass was in flight.
+        assert_eq!(selected, Some("h264_cpu"));
+        assert_eq!(settle_probe_selection(&avail, selected, VideoCodec::H264), Some("h264_cpu"));
+    }
+
+    #[test]
+    fn manual_redetect_falls_back_in_preference_order_only_after_all_rows_report() {
+        // The chosen Intel QSV disappears after re-testing; NVIDIA now works.
+        let mut avail = table(&["h264_intel", "h264_cpu"]);
+        let mut selected = Some("h264_intel");
+        reset_codec(&mut avail, VideoCodec::H264);
+        let manual = [VideoCodec::H264];
+        feed(
+            &mut avail,
+            &mut selected,
+            VideoCodec::H264,
+            &manual,
+            &[("h264_nvidia", true), ("h264_amd", false), ("h264_intel", false)],
+        );
+        // The vanished pick is dropped, but CPU's later "available" must not
+        // be auto-selected while NVIDIA is already waiting to be chosen.
+        assert_eq!(selected, None);
+        feed(&mut avail, &mut selected, VideoCodec::H264, &manual, &[("h264_cpu", true)]);
+        assert_eq!(selected, None);
+        assert_eq!(settle_probe_selection(&avail, selected, VideoCodec::H264), Some("h264_nvidia"));
+
+        // If no hardware passes, the same rule lands on CPU.
+        let mut avail = table(&["h264_intel", "h264_cpu"]);
+        let mut selected = Some("h264_intel");
+        reset_codec(&mut avail, VideoCodec::H264);
+        feed(
+            &mut avail,
+            &mut selected,
+            VideoCodec::H264,
+            &manual,
+            &[("h264_nvidia", false), ("h264_amd", false), ("h264_intel", false), ("h264_cpu", true)],
+        );
+        assert_eq!(selected, None);
+        assert_eq!(settle_probe_selection(&avail, selected, VideoCodec::H264), Some("h264_cpu"));
+    }
+
+    #[test]
+    fn settle_never_keeps_a_backend_from_another_codec_or_a_still_pending_one() {
+        let avail = table(&["h264_intel", "h264_cpu", "hevc_cpu"]);
+        // Selected belongs to H.264 while HEVC is shown: HEVC gets its own pick.
+        assert_eq!(settle_probe_selection(&avail, Some("h264_intel"), VideoCodec::Hevc), Some("hevc_cpu"));
+        // A pending row is not usable even if its key is still selected.
+        assert_eq!(settle_probe_selection(&avail, Some("h264_amd"), VideoCodec::H264), Some("h264_intel"));
+        // Nothing available at all settles to no selection.
+        let none = table(&[]);
+        assert_eq!(preferred_backend_in(&none, VideoCodec::Av1), None);
+        assert_eq!(settle_probe_selection(&none, Some("nvidia"), VideoCodec::Av1), None);
     }
 }
 

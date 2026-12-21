@@ -221,6 +221,9 @@ strings! {
     "file_name_original_blocked_tip" => { en: "Output folder is the same as a task's source folder, so original-name output is disabled.", zh: "输出目录与任务来源目录相同，原文件名输出已被禁用。", ja: "出力先がタスクの元ファイルと同じフォルダのため、元のファイル名では出力できません。" },
     "format_av1_blurb" => { en: "Next-generation codec, roughly half the size of H.264 at the same quality.", zh: "新一代编码，同画质下体积约为 H.264 的一半。", ja: "次世代コーデック。同じ画質なら H.264 の約半分のサイズ。" },
     "encoder_section" => { en: "Acceleration", zh: "编码加速", ja: "エンコード支援" },
+    "redetect_encoders" => { en: "Re-detect", zh: "重新检测", ja: "再検出" },
+    "tip_redetect" => { en: "Test this template's encoders again — useful after installing or updating a GPU driver", zh: "重新实测当前模板的编码器 —— 安装或更新显卡驱动后可以点这里", ja: "このテンプレートのエンコーダーをもう一度試します — GPU ドライバーのインストールや更新後にお使いください" },
+    "log_redetect_encoders" => { en: "Re-detecting encoders…", zh: "正在重新检测编码器…", ja: "エンコーダーを再検出中…" },
     "probing" => { en: "Checking encoders…", zh: "正在检测编码器…", ja: "エンコーダーを確認中…" },
     "encoder_unavailable_hint" => { en: "Not usable on this machine", zh: "这台机器上不可用", ja: "この環境では使用できません" },
     "encoder_ready" => { en: "Ready", zh: "就绪", ja: "使用可能" },
@@ -313,6 +316,7 @@ strings! {
 
     // ------------------------------------------------------------ output templates
     "output_template" => { en: "Output template", zh: "输出模板", ja: "出力テンプレート" },
+    "template_last_used" => { en: "Last used", zh: "上次选用", ja: "前回使用" },
     "tip_template" => { en: "Choose an output template: video codec and container", zh: "选择输出模板：视频编码与封装", ja: "出力テンプレートを選択: ビデオコーデックとコンテナ" },
     "log_template_switched" => { en: "Output template switched to {target}", zh: "输出模板切换为 {target}", ja: "出力テンプレートを {target} に切り替えました" },
     "log_no_encoder_codec" => { en: "No usable encoder found for {codec}; none of its listed encoders could start.", zh: "未找到可用的 {codec} 编码器 —— 该编码下列出的编码器都无法启动。", ja: "使用可能な {codec} エンコーダーが見つかりません - 一覧のエンコーダーはどれも起動できませんでした。" },

@@ -177,6 +177,31 @@ pub fn chevron_up(p: &Painter, r: Rect, color: Color32, w: f32) {
     line(p, r, 0.5, 0.34, 0.78, 0.62, color, w);
 }
 
+/// Trial-run again: one open clockwise ring with its arrowhead at the
+/// upper-right gap. Drawn in the same rounded stroke language as the others.
+pub fn refresh(p: &Painter, r: Rect, color: Color32, w: f32) {
+    let stroke = Stroke::new(w, color);
+    let c = r.center();
+    let radius = r.width() * 0.30;
+    let start = -24.0f32.to_radians();
+    let end = 284.0f32.to_radians();
+    let steps = 24;
+    let mut pts: Vec<Pos2> = Vec::with_capacity(steps + 1);
+    for i in 0..=steps {
+        let angle = start + (end - start) * i as f32 / steps as f32;
+        pts.push(c + Vec2::new(angle.cos() * radius, angle.sin() * radius));
+    }
+    let tip = *pts.last().unwrap();
+    // Clockwise tangent at the end of the arc; the two barbs trail behind it.
+    let tangent = Vec2::new((-end).sin(), end.cos());
+    let normal = Vec2::new(-tangent.y, tangent.x);
+    for side in [-1.0f32, 1.0] {
+        let wing = tip - tangent * (r.width() * 0.17) + normal * side * (r.width() * 0.16);
+        p.line_segment([tip, wing], stroke);
+    }
+    p.add(egui::Shape::line(pts, stroke));
+}
+
 pub fn minus(p: &Painter, r: Rect, color: Color32, _w: f32) {
     let t = 0.085;
     bar(p, r, 0.2, 0.5 - t, 0.8, 0.5 + t, color, 1.0);

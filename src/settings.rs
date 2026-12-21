@@ -137,6 +137,10 @@ pub struct SavedState {
     /// Built-in output template id; older configs without the key restore the
     /// product default, H.264→MP4 (AAC).
     pub output_template: &'static OutputTemplate,
+    /// True only when `output_template` was present in the file and named a
+    /// real built-in template. The card says "Last used" in that case; a
+    /// fresh/old config falling back to the default is not labelled as such.
+    pub output_template_remembered: bool,
     /// ProRes profile, remembered independently from the lossy quality tier.
     pub prores_profile: ProResProfile,
     pub language: Option<String>,
@@ -146,13 +150,21 @@ pub struct SavedState {
 impl SavedState {
     pub fn from_map(settings: &Map<String, Value>) -> Self {
         let saved_dir = saved_path(settings, "output_dir");
+        let (output_template, output_template_remembered) = match settings.get("output_template") {
+            Some(Value::String(id)) => match template_by_id(id) {
+                Some(template) => (template, true),
+                None => (default_template(), false),
+            },
+            _ => (default_template(), false),
+        };
         SavedState {
             output_dir: if saved_dir.is_empty() { default_output_dir() } else { saved_dir },
             concurrency: saved_int(settings, "concurrency", 1, 1, 16),
             quality: saved_choice(settings, "quality", Quality::from_key, Quality::DEFAULT),
             resolution: saved_choice(settings, "resolution", Resolution::from_key, Resolution::DEFAULT),
             file_name_mode: saved_choice(settings, "file_name_mode", FileNameMode::from_key, FileNameMode::DEFAULT),
-            output_template: saved_choice(settings, "output_template", template_by_id, default_template()),
+            output_template,
+            output_template_remembered,
             prores_profile: saved_choice(settings, "prores_profile", ProResProfile::from_key, ProResProfile::DEFAULT),
             language: saved_string(settings, "language", &["zh", "ja", "en"]),
             theme: saved_string(settings, "theme", &["dark", "light"]),
