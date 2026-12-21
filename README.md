@@ -4,7 +4,7 @@
 
 A Windows desktop app that batch-converts videos to multiple output formats. Version 1.0.4 is the published native **Rust + egui** release; the current `multiple-encoding-formats` branch (unreleased, still version 1.0.4) adds multiple codecs, containers and an **Output template** picker, with **H.264/AVC + AAC + MP4** as the new default. Renaming the product is deferred.
 
-![AV1 Batch Converter, dark theme](docs/screenshot-dark-en.png)
+![AV1 Batch Converter, light theme](docs/screenshot-light-en.png)
 
 ## What it does
 
