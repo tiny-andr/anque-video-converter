@@ -4,7 +4,7 @@
 
 一个把视频批量转成多种格式的 Windows 桌面应用。1.0.4 是已发布的 **Rust + egui** 原生版本；当前 `multiple-encoding-formats` 分支（尚未发布、版本号仍为 1.0.4）增加多编码、多封装与**输出模板**，默认改为 **H.264/AVC + AAC + MP4**，产品改名另行处理。
 
-![AV1 Batch Converter 深色主题](docs/screenshot-dark-zh.png)
+![AV1 Batch Converter 浅色主题](docs/screenshot-light-en.png)
 
 ## 能做什么
 

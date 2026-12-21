@@ -4,7 +4,7 @@
 
 動画をまとめて複数の形式へ変換する Windows デスクトップ アプリです。1.0.4 は公開済みの **Rust + egui** ネイティブ版です。現在の `multiple-encoding-formats` ブランチ（未公開、バージョンは 1.0.4 のまま）では複数のコーデック・コンテナと **出力テンプレート** の選択を追加し、既定を **H.264/AVC + AAC + MP4** に変更しました。製品名の変更は別途対応します。
 
-![AV1 Batch Converter ダークテーマ](docs/screenshot-dark-ja.png)
+![AV1 Batch Converter ライトテーマ](docs/screenshot-light-en.png)
 
 ## できること
 
