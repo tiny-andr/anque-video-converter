@@ -2,7 +2,7 @@
 
 [English](README.md) | **简体中文** | [日本語](README.ja.md)
 
-一个把视频批量转成多种格式的 Windows 桌面应用。1.0.4 是已发布的 **Rust + egui** 原生版本；当前 `multiple-encoding-formats` 分支（尚未发布、版本号仍为 1.0.4）增加多编码、多封装与**输出模板**，默认改为 **H.264/AVC + AAC + MP4**。产品和仓库名称为 **Anque Video Converter** / `anque-video-converter`。
+一个把视频批量转成多种格式的 Windows 桌面应用。1.0.5 是最新的 **Rust + egui** 原生版本：支持多编码、多封装与**输出模板**，默认 **H.264/AVC + AAC + MP4**，并提供标准 Windows 安装器。产品和仓库名称为 **Anque Video Converter** / `anque-video-converter`。
 
 ![Anque Video Converter 浅色主题](docs/screenshot-light-en.png)
 
