@@ -12,12 +12,16 @@ cargo run
 python vendor\fetch_ffmpeg.py
 cargo build --release --offline --features bundled
 
+# 一条命令完成发行构建：原始 exe + 许可说明 + Windows 安装器
+build.bat
+
 # 核心不变量
 cargo test --offline
 ```
 
 - `vendor\fetch_ffmpeg.py` 下载固定版本的 gyan.dev essentials 构建并校验 SHA-256；`vendor/ffmpeg/` 被 git 忽略。二进制缺省时不能带 `--features bundled` 构建，`build.rs` 会直接报错，避免悄悄产出没有 ffmpeg 的“完整版”。
 - `build.rs` 通过 winresource 写入图标与版本资源，`FileVersion` / `ProductVersion` 取自 `CARGO_PKG_VERSION`；`assets/app.ico` 是 `python tools\make_icon.py` 生成的 16–256 px 多尺寸图标，几何与 `src/main.rs::make_icon()` 相同。运行时窗口图标由 Rust 现场绘制。
+- Windows 安装器由 Inno Setup 6 脚本 `installer\anque-video-converter.iss` 生成；`build.bat` 把 `Cargo.toml` 的版本号作为 `/DMyAppVersion` 传入，最终产物是 `dist\AnqueVideoConverter-Setup-<版本>.exe`。安装器按当前用户装到 `%LOCALAPPDATA%\Programs\Anque Video Converter`（不弹 UAC、目录可写，应用内更新仍可原地替换 exe），安装 exe 与三份许可说明，创建开始菜单项、可选桌面快捷方式和卸载项。`dist\anque_video_converter.exe` 同时保留，作为应用内自动更新的下载载荷。
 - 发行配置启用 `opt-level=3`、thin LTO、strip；当前工作区 `dist` 中的 1.0.4 release exe 为 **118,343,168 字节**（约 112.9 MiB；其中内嵌 ffmpeg 约 105.5 MiB），SHA-256 为 `efc9a4ffdcd117b459189e9c29198b29b5966c1e209b811ab998541e6a13d564`，与 `target\release\anque_video_converter.exe` 和根目录 `update.json` 一致（见下文发布流程）。
 - 更新器新增的依赖：`ureq 2.12.1`（`default-features = false, features = ["tls"]`，rustls + webpki roots，不走系统 schannel）、`semver 1.0`、`sha2 0.10`、`url 2.5`。`Cargo.lock` 锁定全部传递依赖。
 - 离线构建需要 Cargo 缓存中已有依赖；首次构建去掉 `--offline`。
@@ -213,10 +217,10 @@ cargo test --offline
 
 ### 发布流程（维护者）
 
-1. **改一处版本号。** 编辑 `Cargo.toml` 的 `version`；`cargo check`/构建会同步 `Cargo.lock`、Windows 资源、标题栏、升级比较基准。`build.bat` 的提示文案也写着当前版本，随发版修改即可。
-2. **测试与打包。** `cargo test --offline` 全绿后运行 `build.bat`（或等价 `cargo build --release --offline --locked --features bundled`），得到 `dist\anque_video_converter.exe`。
-3. **先上传不可变资产。** 把最终 exe 发布到清单 `downloads.windows-x86_64.url` 指定的静态地址。当前清单使用 GitHub Releases 的普通下载 URL（v1.0.4 既有资产仍为 `github.com/.../releases/download/v1.0.4/av1_batch_converter.exe`，下一个版本改用 `anque_video_converter.exe`），它是 CDN 静态文件而非 API；也可替换成任意 HTTPS 静态主机、对象存储或自建 nginx。上传动作由维护者手工或发布流水线完成，运行中的应用只做 GET。
-4. **再更新清单。** 用**最终要分发的那一个 exe** 计算 `sha256` 与 `size`，填写新的 SemVer、`published_at` 和三语面向用户的 notes。PowerShell 7：`(Get-FileHash dist\anque_video_converter.exe -Algorithm SHA256).Hash.ToLower()` 与 `(Get-Item dist\anque_video_converter.exe).Length`；或 Python `hashlib.sha256(...).hexdigest()`。资产地址建议带版本号且不复用；覆盖同名 release asset 会导致已缓存旧长度/哈希的客户端校验失败。
+1. **改一处版本号。** 编辑 `Cargo.toml` 的 `version`；`cargo check`/构建会同步 `Cargo.lock`、Windows 资源、标题栏、升级比较基准。`build.bat` 会自动从 `Cargo.toml` 读取版本号，同时写入安装器文件名和版本资源，不需要在脚本里另改版本。
+2. **测试与打包。** `cargo test --offline` 全绿后运行 `build.bat`（或等价 `cargo build --release --offline --locked --features bundled`），得到 `dist\anque_video_converter.exe`，并在最后一步用 Inno Setup 6 生成 `dist\AnqueVideoConverter-Setup-<版本>.exe`。`build.bat` 按 `ISCC` 环境变量、`PATH`、`%USERPROFILE%\InnoSetup6\` 和常见安装目录寻找 `ISCC.exe`；找不到或编译失败会直接报错退出。安装器脚本在 `installer\anque-video-converter.iss`，按当前用户安装到 `%LOCALAPPDATA%\Programs\Anque Video Converter`（不弹 UAC，程序目录可写，应用内自动更新可继续替换 exe），带开始菜单快捷方式、可选桌面快捷方式、卸载项和三份许可说明；主程序与许可说明同时留在 `dist\`。
+3. **先上传不可变资产。** 每次发版上传两个文件：`dist\anque_video_converter.exe` 发布到清单 `downloads.windows-x86_64.url` 指定的静态地址，给应用内自动更新使用；`dist\AnqueVideoConverter-Setup-<版本>.exe` 也给新用户下载。安装器里的 exe 与原始 exe 是同一个构建产物；安装器用户以后仍由应用内更新下载原始 exe 并原地替换。当前清单使用 GitHub Releases 的普通下载 URL（v1.0.4 既有资产仍为 `github.com/.../releases/download/v1.0.4/av1_batch_converter.exe`，下一个版本改用 `anque_video_converter.exe`），它是 CDN 静态文件而非 API；也可替换成任意 HTTPS 静态主机、对象存储或自建 nginx。上传动作由维护者手工或发布流水线完成，运行中的应用只做 GET。
+4. **再更新清单。** 用**最终要分发的那一个 exe（原始 `dist\anque_video_converter.exe`，不是安装器）** 计算 `sha256` 与 `size`，填写新的 SemVer、`published_at` 和三语面向用户的 notes。PowerShell 7：`(Get-FileHash dist\anque_video_converter.exe -Algorithm SHA256).Hash.ToLower()` 与 `(Get-Item dist\anque_video_converter.exe).Length`；或 Python `hashlib.sha256(...).hexdigest()`。资产地址建议带版本号且不复用；覆盖同名 release asset 会导致已缓存旧长度/哈希的客户端校验失败。
 5. **顺序与回滚。** 先让资产可下载，再提交/推送 `update.json` 到默认分支；清单最后生效。若出错，把清单恢复到上一个可用版本即可停止向旧客户端提示新版本（已升级到更高 SemVer 的客户端不会被“降级”）。raw CDN 可能缓存数分钟；应用发送 `no-cache`，但发布后仍应预留传播时间，不把刚推送的清单当作立即可见。
 6. **不要改已发布版本的清单语义。** notes 可以按新版本追加，旧客户端看到的应是当前最新版的说明；用户从任意较旧版本直接升到最新版时显示的是最新版的 notes，而不是逐版本累积路径。
 

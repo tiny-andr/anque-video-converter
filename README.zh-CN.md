@@ -77,7 +77,7 @@ ffmpeg 的查找顺序：应用旁边的 `ffmpeg\ffmpeg.exe` → 内嵌副本 �
 
 ## 从源码构建
 
-需要较新的 Rust 工具链（stable，1.85+；本版用 1.100 开发）、MSVC C++ 生成工具，以及仅用于获取 ffmpeg 的 Python 3。
+需要较新的 Rust 工具链（stable，1.85+；本版用 1.100 开发）、MSVC C++ 生成工具、仅用于获取 ffmpeg 的 Python 3，以及供 `build.bat` 生成 Windows 安装器的 Inno Setup 6。
 
 ```bat
 python vendor\fetch_ffmpeg.py
@@ -86,7 +86,7 @@ cargo run --release --features bundled
 
 - `--features bundled` 会把 `vendor\ffmpeg\ffmpeg.exe` 嵌进可执行文件。获取脚本下载固定版本并校验 SHA-256。
 - 不带该特性的 `cargo run`（调试）或 `cargo build --release` 生成较小的程序：开发时使用校验过的 vendor 二进制，运行时也可找 exe 旁边的 `ffmpeg\` 或 `PATH`。
-- `build.bat` 会获取 ffmpeg、以 `bundled` 构建，并把 `dist\anque_video_converter.exe` 与许可说明整理到 `dist\`。
+- `build.bat` 会获取 ffmpeg、以 `bundled` 构建，把 `dist\anque_video_converter.exe` 与许可说明整理到 `dist\`，并用 Inno Setup 6 生成 Windows 安装器 `dist\AnqueVideoConverter-Setup-<版本>.exe`（按当前用户安装、带开始菜单快捷方式、可选桌面快捷方式和卸载程序）。
 - `cargo test --offline` 运行单元与集成测试（核心 ffmpeg 参数、命名、进度解析、设置、i18n、不覆盖已有文件的发布路径，以及更新器的静态清单、流式下载、校验、原子替换、回滚与结果报告）。
 
 Rust 模块划分、设计说明与验证记录见 [DEVELOPMENT.md](DEVELOPMENT.md)。
