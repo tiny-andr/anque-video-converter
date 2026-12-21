@@ -598,7 +598,14 @@ impl ConverterApp {
                             let frac = if pct.is_some() { displayed.clamp(0.0, 1.0) } else { 0.0 };
                             let pct_text = format!("{}%", (frac * 100.0).floor() as i64);
                             let eta_text = if *finalizing {
-                                tr(lang, "finalizing_mp4").to_string()
+                                // The latched batch template names the real target
+                                // container (MP4, MKV, WebM, MOV).
+                                let container = self
+                                    .batch
+                                    .as_ref()
+                                    .map(|b| b.template.container.display())
+                                    .unwrap_or("");
+                                tf(lang, "finalizing_container", &[("container", container)])
                             } else {
                                 match eta {
                                     Some(e) => tf(lang, "eta_left", &[("eta", &progress::format_seconds(*e))]),

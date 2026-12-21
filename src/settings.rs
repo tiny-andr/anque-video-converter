@@ -4,7 +4,9 @@ use serde_json::{Map, Value};
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crate::presets::{FileNameMode, Quality, Resolution};
+use crate::formats::{
+    default_template, template_by_id, FileNameMode, OutputTemplate, ProResProfile, Quality, Resolution,
+};
 
 /// The default output folder: `%USERPROFILE%\Videos` as a full real path.
 pub fn default_output_dir() -> String {
@@ -132,6 +134,11 @@ pub struct SavedState {
     pub quality: Quality,
     pub resolution: Resolution,
     pub file_name_mode: FileNameMode,
+    /// Built-in output template id; older configs without the key restore the
+    /// product default, H.264→MP4 (AAC).
+    pub output_template: &'static OutputTemplate,
+    /// ProRes profile, remembered independently from the lossy quality tier.
+    pub prores_profile: ProResProfile,
     pub language: Option<String>,
     pub theme: Option<String>,
 }
@@ -145,6 +152,8 @@ impl SavedState {
             quality: saved_choice(settings, "quality", Quality::from_key, Quality::DEFAULT),
             resolution: saved_choice(settings, "resolution", Resolution::from_key, Resolution::DEFAULT),
             file_name_mode: saved_choice(settings, "file_name_mode", FileNameMode::from_key, FileNameMode::DEFAULT),
+            output_template: saved_choice(settings, "output_template", template_by_id, default_template()),
+            prores_profile: saved_choice(settings, "prores_profile", ProResProfile::from_key, ProResProfile::DEFAULT),
             language: saved_string(settings, "language", &["zh", "ja", "en"]),
             theme: saved_string(settings, "theme", &["dark", "light"]),
         }
@@ -166,6 +175,8 @@ pub struct SettingsRecord<'a> {
     pub quality: Quality,
     pub resolution: Resolution,
     pub file_name_mode: FileNameMode,
+    pub output_template: &'a str,
+    pub prores_profile: ProResProfile,
     pub language: &'a str,
     pub theme: &'a str,
 }
@@ -179,6 +190,8 @@ impl SettingsRecord<'_> {
         map.insert("quality".into(), Value::String(self.quality.key().to_string()));
         map.insert("resolution".into(), Value::String(self.resolution.key().to_string()));
         map.insert("file_name_mode".into(), Value::String(self.file_name_mode.key().to_string()));
+        map.insert("output_template".into(), Value::String(self.output_template.to_string()));
+        map.insert("prores_profile".into(), Value::String(self.prores_profile.key().to_string()));
         map.insert("language".into(), Value::String(self.language.to_string()));
         map.insert("theme".into(), Value::String(self.theme.to_string()));
         map

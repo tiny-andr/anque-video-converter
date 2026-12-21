@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
-use crate::presets::{quality_args, Backend, Quality};
+use crate::formats::{
+    audio_encode_args_for, quality_args, AudioCodec, Backend, Container, ProResProfile, Quality, VideoCodec,
+};
 use crate::progress::parse_duration;
 
 #[cfg(windows)]
@@ -171,7 +173,13 @@ pub fn probe_backend(ffmpeg: &str, backend: &Backend) -> bool {
     cmd.args(["-hide_banner", "-loglevel", "error"]);
     cmd.args(PROBE_INPUT);
     cmd.args(["-c:v", backend.codec]);
-    cmd.args(quality_args(backend, Quality::Medium));
+    if backend.video == VideoCodec::ProRes {
+        // ProRes has no lossy quality tier; probe with the default profile.
+        let profile = ProResProfile::DEFAULT;
+        cmd.args(["-profile:v", profile.ffmpeg_profile(), "-vendor", "apl0", "-pix_fmt", profile.pixel_format()]);
+    } else {
+        cmd.args(quality_args(backend, Quality::Medium));
+    }
     cmd.args(["-f", "null", "-"]);
     matches!(run_collect(cmd, Duration::from_secs(20)), Some((true, _, _)))
 }
@@ -213,10 +221,18 @@ pub fn ffmpeg_command(ffmpeg: &str, source: &str, backend_args: &[String], work_
 /// running encoder and does not depend on any segment having closed.
 pub const SEGMENT_TARGET_SECS: &str = "8";
 
-/// One uninterrupted AAC pass for the whole source. Audio is deliberately not
-/// segmented: repeated AAC priming at joins produces small gaps and bad
-/// timestamps when copied back together.
-pub fn audio_command(ffmpeg: &str, source: &str, quality: crate::presets::Quality, audio_path: &str) -> Vec<String> {
+/// One uninterrupted audio pass for the whole source, in the codec the chosen
+/// template requires (AAC, Opus or PCM). Audio is deliberately not segmented:
+/// repeated priming at joins produces gaps and bad timestamps when copied back
+/// together. The output container is private to the work folder; final
+/// assembly stream-copies the track into the deliverable.
+pub fn audio_command_for(
+    ffmpeg: &str,
+    source: &str,
+    codec: AudioCodec,
+    quality: Quality,
+    audio_path: &str,
+) -> Vec<String> {
     let mut cmd = vec![
         ffmpeg.to_string(),
         "-hide_banner".into(),
@@ -227,9 +243,14 @@ pub fn audio_command(ffmpeg: &str, source: &str, quality: crate::presets::Qualit
         "-i".into(),
         source.to_string(),
     ];
-    cmd.extend(crate::presets::audio_encode_args(quality));
-    cmd.extend(["-f".into(), "mp4".into(), audio_path.to_string()]);
+    cmd.extend(audio_encode_args_for(codec, quality));
+    cmd.extend(["-f".into(), codec.work_muxer().into(), audio_path.to_string()]);
     cmd
+}
+
+/// Original AAC pass into an `.m4a`, pinned by the 1.0.4 tests.
+pub fn audio_command(ffmpeg: &str, source: &str, quality: Quality, audio_path: &str) -> Vec<String> {
+    audio_command_for(ffmpeg, source, AudioCodec::Aac, quality, audio_path)
 }
 
 /// Arguments for one video-only segmented run. `start` is an optional output
@@ -241,15 +262,17 @@ pub fn audio_command(ffmpeg: &str, source: &str, quality: crate::presets::Qualit
 /// The output goes through the standard segment muxer. `-y` only ever targets
 /// files inside our private work folder; the final published name is never in
 /// this command until [`finalize_command`], which writes the `.av1part`.
-pub fn video_run_command(
+pub fn video_run_command_for(
     ffmpeg: &str,
     source: &str,
     video_args: &[String],
     start: Option<f64>,
     run_dir: &str,
     list_path: &str,
+    video: VideoCodec,
 ) -> Vec<String> {
-    let pattern = Path::new(run_dir).join("seg_%05d.mp4").to_string_lossy().into_owned();
+    let (segment_muxer, segment_ext) = video.segment_format();
+    let pattern = Path::new(run_dir).join(format!("seg_%05d{segment_ext}")).to_string_lossy().into_owned();
     let mut cmd = vec![
         ffmpeg.to_string(),
         "-hide_banner".into(),
@@ -276,7 +299,7 @@ pub fn video_run_command(
         "-reset_timestamps".into(),
         "1".into(),
         "-segment_format".into(),
-        "mp4".into(),
+        segment_muxer.into(),
         "-segment_list".into(),
         list_path.to_string(),
         "-segment_list_type".into(),
@@ -286,11 +309,31 @@ pub fn video_run_command(
     cmd
 }
 
+/// Original AV1→MP4 intermediate segments, pinned by the 1.0.4 tests.
+pub fn video_run_command(
+    ffmpeg: &str,
+    source: &str,
+    video_args: &[String],
+    start: Option<f64>,
+    run_dir: &str,
+    list_path: &str,
+) -> Vec<String> {
+    video_run_command_for(ffmpeg, source, video_args, start, run_dir, list_path, VideoCodec::Av1)
+}
+
 /// Lossless final assembly: concatenate the independently closed video parts
-/// (stream copy, no second encode), copy the single AAC track when the source
-/// has one, and write the faststart MP4 to the `.av1part` that the existing
-/// publisher will expose. Video-only sources have no audio input to map.
-pub fn finalize_command(ffmpeg: &str, concat_list: &str, audio_path: Option<&str>, work_path: &str) -> Vec<String> {
+/// (stream copy, no second encode), copy the single prepared audio track when
+/// the source has one, and mux into the template's container. Only MP4/MOV
+/// take `+faststart`; MKV and WebM use their own muxers without those flags.
+/// The work file is published under the final extension only after this exits
+/// successfully. Video-only sources have no audio input to map.
+pub fn finalize_command_for(
+    ffmpeg: &str,
+    concat_list: &str,
+    audio_path: Option<&str>,
+    work_path: &str,
+    container: Container,
+) -> Vec<String> {
     let mut cmd = vec![
         ffmpeg.to_string(),
         "-hide_banner".into(),
@@ -312,16 +355,17 @@ pub fn finalize_command(ffmpeg: &str, concat_list: &str, audio_path: Option<&str
     if audio_path.is_some() {
         cmd.extend(["-map".into(), "1:a:0".into()]);
     }
-    cmd.extend([
-        "-c".into(),
-        "copy".into(),
-        "-movflags".into(),
-        "+faststart".into(),
-        "-f".into(),
-        "mp4".into(),
-        work_path.to_string(),
-    ]);
+    cmd.extend(["-c".into(), "copy".into()]);
+    if container.faststart() {
+        cmd.extend(["-movflags".into(), "+faststart".into()]);
+    }
+    cmd.extend(["-f".into(), container.muxer().into(), work_path.to_string()]);
     cmd
+}
+
+/// Original AV1+AAC→MP4 final assembly, pinned by the 1.0.4 tests.
+pub fn finalize_command(ffmpeg: &str, concat_list: &str, audio_path: Option<&str>, work_path: &str) -> Vec<String> {
+    finalize_command_for(ffmpeg, concat_list, audio_path, work_path, Container::Mp4)
 }
 
 /// Parse ffmpeg segment muxer CSV rows: `name,start_seconds,end_seconds`.

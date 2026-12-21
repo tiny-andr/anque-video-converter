@@ -9,6 +9,7 @@
 pub mod app;
 pub mod explorer;
 pub mod ffmpeg;
+pub mod formats;
 pub mod i18n;
 pub mod icons;
 pub mod naming;

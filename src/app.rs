@@ -13,7 +13,11 @@ use eframe::egui::{
 
 use crate::ffmpeg::FfmpegSource;
 use crate::i18n::{tf, tr, Lang};
-use crate::presets::{audio_kbps, backend_by_key, build_ffmpeg_args, common_tail, knob_summary, scale_filter, Backend, FileNameMode, Quality, Resolution, ENCODER_BACKENDS};
+use crate::formats::{
+    backend_by_key, backends_for, build_video_args_for, first_backend_for, knob_summary_for, scale_filter,
+    staged_common_args, Backend, FileNameMode, OutputTemplate, ProResProfile, Quality, Resolution, VideoCodec,
+    ALL_BACKENDS, OUTPUT_TEMPLATES,
+};
 use crate::theme::{self, Palette, ThemeKind};
 use crate::update::{self, ReleaseManifest, UpdateReport, UpdateStage, UpdaterEvent};
 use crate::worker::{BatchControl, BatchJob, FailKind, FileOutcome, WorkerEvent};
@@ -185,7 +189,11 @@ struct BatchRun {
     active_since: Option<Instant>,
     phase: BatchPhase,
     backend_key: &'static str,
+    /// Output template latched for the whole batch.
+    template: &'static OutputTemplate,
     quality: Quality,
+    /// ProRes profile latched for this batch; only used with a ProRes template.
+    prores_profile: ProResProfile,
     resolution: Resolution,
     /// Filename mode latched for this batch. Changing the sidebar setting
     /// while running or paused only affects the next batch.
@@ -230,7 +238,8 @@ struct Completion {
 enum ProbeEvent {
     Version(String),
     Backend { key: &'static str, available: bool },
-    Done,
+    /// One codec's backends finished their trial runs.
+    Done(VideoCodec),
 }
 
 #[derive(Clone, Debug)]
@@ -265,6 +274,8 @@ enum Action {
     ChooseOutput,
     ResetOutput,
     SelectBackend(&'static str),
+    SelectTemplate(&'static OutputTemplate),
+    SetProResProfile(ProResProfile),
     SetQuality(Quality),
     SetResolution(Resolution),
     SetFileNameMode(FileNameMode),
@@ -405,11 +416,26 @@ pub struct ConverterApp {
     /// RandomSuffix and stays there after the conflict clears; Original simply
     /// becomes selectable again. It never switches back automatically.
     file_name_mode: FileNameMode,
+    /// Selected built-in output template. Changing it while a batch runs only
+    /// affects the next batch; the active batch keeps its latched template.
+    template: &'static OutputTemplate,
+    /// Remembered ProRes profile. Ignored by lossy codecs, which use `quality`.
+    prores_profile: ProResProfile,
+    /// Whether the template picker popup is open.
+    template_menu_open: bool,
+    /// Keyboard/hover highlight inside the open template picker, indexing
+    /// `OUTPUT_TEMPLATES`.
+    template_menu_highlight: usize,
 
     availability: Vec<(&'static str, ProbeState)>,
     selected_backend: Option<&'static str>,
-    probing_done: bool,
-    probe_rx: Option<Receiver<ProbeEvent>>,
+    /// Codecs whose real trial-run probe has been launched / completed this
+    /// session. AV1 starts at launch; other codecs are probed lazily on first
+    /// use and their results cached for the rest of the session.
+    probe_started: Vec<VideoCodec>,
+    probe_done: Vec<VideoCodec>,
+    probe_tx: mpsc::Sender<ProbeEvent>,
+    probe_rx: Receiver<ProbeEvent>,
     ffmpeg_cmd: String,
     ffmpeg_source: FfmpegSource,
 
@@ -483,6 +509,7 @@ impl ConverterApp {
         }));
 
         let (ffmpeg_cmd, ffmpeg_source) = ffmpeg::resolve_ffmpeg();
+        let (probe_tx, probe_rx) = mpsc::channel();
         let mut app = ConverterApp {
             lang,
             theme: th,
@@ -492,10 +519,16 @@ impl ConverterApp {
             quality: saved.quality,
             resolution: saved.resolution,
             file_name_mode: saved.file_name_mode,
-            availability: ENCODER_BACKENDS.iter().map(|b| (b.key, ProbeState::Pending)).collect(),
+            template: saved.output_template,
+            prores_profile: saved.prores_profile,
+            template_menu_open: false,
+            template_menu_highlight: 0,
+            availability: ALL_BACKENDS.iter().map(|b| (b.key, ProbeState::Pending)).collect(),
             selected_backend: None,
-            probing_done: false,
-            probe_rx: None,
+            probe_started: Vec::new(),
+            probe_done: Vec::new(),
+            probe_tx,
+            probe_rx,
             ffmpeg_cmd,
             ffmpeg_source,
             queue: Vec::new(),
@@ -532,7 +565,11 @@ impl ConverterApp {
             update_report: restored_report,
         };
         app.log_ffmpeg_source();
-        app.start_probing();
+        // Probe the restored template's codec at launch (H.264/AVC on a fresh
+        // config). Other codecs wait until a template asks for them, so their
+        // trial encodes never slow down or clutter the default startup.
+        let startup_video = app.template.video;
+        app.start_probing_codec(startup_video, true);
         app.start_update_check();
         update::cleanup_old_binaries();
         // Paused encoders live only in memory. There is deliberately no
@@ -576,6 +613,8 @@ impl ConverterApp {
             quality: self.quality,
             resolution: self.resolution,
             file_name_mode: self.file_name_mode,
+            output_template: self.template.id,
+            prores_profile: self.prores_profile,
             language: self.lang.key(),
             theme: self.theme.key(),
         };
@@ -627,8 +666,23 @@ impl ConverterApp {
         }
     }
 
+    /// Selected backend, only when it belongs to the current template's codec.
     fn backend(&self) -> Option<&'static Backend> {
-        self.selected_backend.and_then(backend_by_key)
+        self.selected_backend
+            .and_then(backend_by_key)
+            .filter(|b| b.video == self.template.video)
+    }
+
+    fn codec_probe_done(&self, video: VideoCodec) -> bool {
+        self.probe_done.contains(&video)
+    }
+
+    fn codec_probe_running(&self, video: VideoCodec) -> bool {
+        self.probe_started.contains(&video) && !self.probe_done.contains(&video)
+    }
+
+    fn current_codec_probing(&self) -> bool {
+        self.codec_probe_running(self.template.video)
     }
 
     fn probe_state(&self, key: &str) -> ProbeState {
@@ -647,38 +701,52 @@ impl ConverterApp {
         self.log(text, LogTone::Dim);
     }
 
-    fn start_probing(&mut self) {
-        let (tx, rx) = mpsc::channel();
+    /// Launch real trial encodes for one codec's backends. Each codec is
+    /// probed at most once per session; a dedicated tiny thread keeps startup
+    /// and template switching non-blocking.
+    fn start_probing_codec(&mut self, video: VideoCodec, log_version: bool) {
+        if self.probe_started.contains(&video) {
+            return;
+        }
+        self.probe_started.push(video);
+        let tx = self.probe_tx.clone();
         let cmd = self.ffmpeg_cmd.clone();
         std::thread::spawn(move || {
-            let version = ffmpeg::ffmpeg_version(&cmd);
-            let _ = tx.send(ProbeEvent::Version(version));
-            for backend in ENCODER_BACKENDS {
+            if log_version {
+                let version = ffmpeg::ffmpeg_version(&cmd);
+                let _ = tx.send(ProbeEvent::Version(version));
+            }
+            for backend in backends_for(video) {
                 let ok = ffmpeg::probe_backend(&cmd, backend);
                 if tx.send(ProbeEvent::Backend { key: backend.key, available: ok }).is_err() {
                     return;
                 }
             }
-            let _ = tx.send(ProbeEvent::Done);
+            let _ = tx.send(ProbeEvent::Done(video));
         });
-        self.probe_rx = Some(rx);
+    }
+
+    /// First available backend for the current codec in preference order.
+    fn preferred_backend(&self, video: VideoCodec) -> Option<&'static str> {
+        backends_for(video)
+            .find(|b| self.probe_state(b.key) == ProbeState::Available)
+            .map(|b| b.key)
     }
 
     fn poll_probe(&mut self, ctx: &egui::Context) {
         let mut events = Vec::new();
-        if let Some(rx) = &self.probe_rx {
-            while let Ok(ev) = rx.try_recv() {
-                events.push(ev);
-            }
+        while let Ok(ev) = self.probe_rx.try_recv() {
+            events.push(ev);
         }
         if events.is_empty() {
             return;
         }
+        let lang = self.lang;
         for ev in events {
             match ev {
                 ProbeEvent::Version(v) => {
                     if !v.is_empty() {
-                        let line = tf(self.lang, "log_ffmpeg_version", &[("ver", &v)]);
+                        let line = tf(lang, "log_ffmpeg_version", &[("ver", &v)]);
                         self.log(line, LogTone::Dim);
                     }
                 }
@@ -686,30 +754,45 @@ impl ConverterApp {
                     if let Some(slot) = self.availability.iter_mut().find(|(k, _)| *k == key) {
                         slot.1 = if available { ProbeState::Available } else { ProbeState::Unavailable };
                     }
-                    if available && self.selected_backend.is_none() {
-                        self.selected_backend = Some(key);
+                    if available {
+                        if let Some(b) = backend_by_key(key) {
+                            // Only a backend for the codec currently shown can
+                            // become the selection. A probe that finishes in
+                            // the background never hijacks another codec.
+                            if b.video == self.template.video && self.selected_backend.is_none() {
+                                self.selected_backend = Some(key);
+                            }
+                        }
                     }
                 }
-                ProbeEvent::Done => {
-                    self.probing_done = true;
-                    self.probe_rx = None;
-                    match self.selected_backend.and_then(backend_by_key) {
+                ProbeEvent::Done(video) => {
+                    if !self.probe_done.contains(&video) {
+                        self.probe_done.push(video);
+                    }
+                    if self.template.video != video {
+                        continue;
+                    }
+                    if self.backend().is_none() {
+                        self.selected_backend = self.preferred_backend(video);
+                    }
+                    match self.backend() {
                         Some(b) => {
-                            let line = tf(self.lang, "log_acceleration", &[("label", b.label)]);
+                            let line = tf(lang, "log_acceleration", &[("label", b.label)]);
                             self.log(line, LogTone::Accent);
                         }
                         None => {
-                            let line = tf(self.lang, "log_no_encoder", &[]);
+                            let line = tf(lang, "log_no_encoder_codec", &[("codec", video.display())]);
                             self.log(line, LogTone::Bad);
                         }
                     }
-                    let lang = self.lang;
-                    for backend in ENCODER_BACKENDS {
+                    for backend in backends_for(video) {
                         let ok = self.probe_state(backend.key) == ProbeState::Available;
                         let status = tr(lang, if ok { "log_available" } else { "log_unavailable" });
                         self.log_normal(format!("  {:<22} {}", backend.label, status));
                     }
-                    self.log_encoder_info();
+                    if self.backend().is_some() {
+                        self.log_encoder_info();
+                    }
                 }
             }
         }
@@ -719,17 +802,11 @@ impl ConverterApp {
     fn log_encoder_info(&mut self) {
         let Some(backend) = self.backend() else { return };
         let lang = self.lang;
+        let template = self.template;
         let codec = tf(lang, "log_encoder_codec", &[("codec", backend.codec)]);
-        let qargs = build_ffmpeg_args(backend.key, self.quality, Resolution::Source);
-        // The tier's whole tail: common flags plus the AAC audio flags.
-        let tail = common_tail(self.quality);
-        // Only the encoder-specific arguments, not the tail.
-        let specific: Vec<String> = qargs
-            .iter()
-            .skip(2)
-            .take(qargs.len().saturating_sub(2 + tail.len()))
-            .cloned()
-            .collect();
+        let args = build_video_args_for(backend.key, self.quality, self.prores_profile, Resolution::Source);
+        // Everything between "-c:v <name>" and the fixed trailing "-g 240".
+        let specific: Vec<String> = args.iter().skip(2).take(args.len().saturating_sub(4)).cloned().collect();
         let qtext = specific.join(" ");
         let qline = tf(lang, "log_quality_args", &[("args", &qtext)]);
         let value = match self.resolution.size() {
@@ -746,6 +823,7 @@ impl ConverterApp {
             None => tf(lang, "log_resolution_source", &[]),
         };
         let rline = tf(lang, "log_resolution", &[("value", &value)]);
+        let tail = staged_common_args(template, self.quality);
         let cline = tf(lang, "log_common_args", &[("args", &tail.join(" "))]);
         for line in [codec, qline, rline, cline] {
             self.log(line, LogTone::Normal);
@@ -1071,15 +1149,22 @@ impl ConverterApp {
             self.set_notice(NoticeKind::Warn, self.t("mb_no_files_title").into(), self.t("mb_no_files_msg").into());
             return;
         }
-        if !self.probing_done {
+        let video = self.template.video;
+        if !self.codec_probe_done(video) {
+            // Normally the probe was launched when the template was chosen.
+            // Starting here is a defensive fallback; the notice matches the
+            // existing "Checking encoders…" state.
+            self.start_probing_codec(video, false);
             self.set_notice(NoticeKind::Info, self.t("probing").into(), String::new());
             return;
         }
         let Some(backend) = self.backend() else {
-            self.set_notice(NoticeKind::Error, self.t("mb_no_encoder_title").into(), self.t("mb_no_encoder_msg").into());
+            let body = tf(self.lang, "mb_no_encoder_msg", &[("codec", video.display())]);
+            self.set_notice(NoticeKind::Error, self.t("mb_no_encoder_title").into(), body);
             return;
         };
         let backend_key = backend.key;
+        let template = self.template;
 
         let output_dir = settings::resolve_output_dir(&self.output_text);
         let output_dir = clean_path(&output_dir);
@@ -1125,7 +1210,7 @@ impl ConverterApp {
         // folder. `plan_outputs` enforces the same gate independently.
         self.enforce_file_name_policy();
         let file_name_mode = self.effective_file_name_mode();
-        let plan = naming::plan_outputs(&sources, &output_dir, file_name_mode);
+        let plan = naming::plan_outputs_for(&sources, &output_dir, file_name_mode, template.extension());
         let finals: Vec<String> = plan.iter().map(|(_, dst)| dst.clone()).collect();
         for (item, dst) in self.queue.iter_mut().zip(finals.iter()) {
             item.planned = Some(dst.clone());
@@ -1136,6 +1221,7 @@ impl ConverterApp {
         self.anchor_idx = None;
 
         let quality = self.quality;
+        let prores_profile = self.prores_profile;
         let resolution = self.resolution;
         let concurrency = self.concurrency.clamp(1, 16) as usize;
         let batch_id = self.next_batch_id;
@@ -1145,7 +1231,9 @@ impl ConverterApp {
             batch_id,
             ffmpeg: self.ffmpeg_cmd.clone(),
             backend_key: backend.key.to_string(),
+            template,
             quality,
+            prores_profile,
             resolution,
             file_name_mode,
             concurrency,
@@ -1162,7 +1250,9 @@ impl ConverterApp {
             active_since: Some(Instant::now()),
             phase: BatchPhase::Running,
             backend_key,
+            template,
             quality,
+            prores_profile,
             resolution,
             file_name_mode,
             item_ids,
@@ -1180,8 +1270,13 @@ impl ConverterApp {
 
         // Log the run exactly the way 1.0.2 did.
         let lang = self.lang;
-        let qlabel = tr(lang, quality.label_key());
+        let grade = if template.video == VideoCodec::ProRes {
+            prores_profile.display().to_string()
+        } else {
+            tr(lang, quality.label_key()).to_string()
+        };
         let rlabel = tr(lang, resolution.label_key());
+        let target = template.label();
         let start_line = tf(
             lang,
             "log_start",
@@ -1189,7 +1284,8 @@ impl ConverterApp {
                 ("total", &total.to_string()),
                 ("n", &concurrency.to_string()),
                 ("label", backend.label),
-                ("quality", qlabel),
+                ("target", &target),
+                ("quality", &grade),
                 ("resolution", rlabel),
             ],
         );
@@ -1370,7 +1466,8 @@ impl ConverterApp {
                     let Some(file) = self.queue.iter_mut().find(|f| f.id == id) else { continue };
                     file.status = RowStatus::Running { pct: Some(100.0), eta: None, finalizing: true };
                     let path = file.path.clone();
-                    let line = tf(lang, "log_finalizing", &[("path", &path)]);
+                    let container = batch.template.container.display();
+                    let line = tf(lang, "log_finalizing", &[("path", &path), ("container", container)]);
                     self.log(line, LogTone::Dim);
                 }
                 WorkerEvent::FileFinished { batch_id, idx, outcome } => {
@@ -1596,6 +1693,9 @@ impl ConverterApp {
                 if self.probe_state(key) != ProbeState::Available {
                     return;
                 }
+                if backend_by_key(key).map(|b| b.video) != Some(self.template.video) {
+                    return;
+                }
                 if self.selected_backend == Some(key) {
                     return;
                 }
@@ -1606,6 +1706,49 @@ impl ConverterApp {
                 }
                 self.log_encoder_info();
                 self.save_now();
+            }
+            Action::SelectTemplate(next) => {
+                if self.template.id == next.id {
+                    self.template_menu_open = false;
+                    return;
+                }
+                let previous_codec = self.template.video;
+                self.template = next;
+                self.template_menu_open = false;
+                // Encoder keys are codec-specific. Staying on the same codec
+                // (AV1 MP4 -> AV1 MKV) keeps the chosen backend; switching
+                // codecs auto-selects the first already-probed available one.
+                if previous_codec != next.video {
+                    self.selected_backend = self.preferred_backend(next.video);
+                    self.start_probing_codec(next.video, false);
+                }
+                let target = next.label();
+                let line = tf(self.lang, "log_template_switched", &[("target", &target)]);
+                self.log(line, LogTone::Accent);
+                if previous_codec != next.video {
+                    if let Some(b) = self.backend() {
+                        let line = tf(self.lang, "log_acceleration", &[("label", b.label)]);
+                        self.log(line, LogTone::Accent);
+                    }
+                }
+                if self.backend().is_some() {
+                    self.log_encoder_info();
+                }
+                self.save_now();
+                ctx.request_repaint();
+            }
+            Action::SetProResProfile(profile) => {
+                if self.prores_profile == profile {
+                    return;
+                }
+                self.prores_profile = profile;
+                let line = tf(self.lang, "log_profile_switched", &[("label", profile.display())]);
+                self.log(line, LogTone::Accent);
+                if self.backend().is_some() {
+                    self.log_encoder_info();
+                }
+                self.save_now();
+                ctx.request_repaint();
             }
             Action::SetQuality(q) => {
                 if self.quality == q {
@@ -2010,7 +2153,7 @@ impl ConverterApp {
         let batch_phase = self.batch.as_ref().map(|b| (b.phase, b.stopping));
         let animating = matches!(batch_phase, Some((BatchPhase::Running, _)) | Some((BatchPhase::Paused, true)));
         let poll_paused = matches!(batch_phase, Some((BatchPhase::Paused, false)));
-        let needs_clock = animating || !self.probing_done || self.queue.is_empty() || self.close_dialog || self.update_needs_poll();
+        let needs_clock = animating || self.current_codec_probing() || self.queue.is_empty() || self.close_dialog || self.update_needs_poll();
         if needs_clock {
             ctx.request_repaint_after(Duration::from_millis(50));
         } else if poll_paused {
@@ -2255,10 +2398,16 @@ impl ConverterApp {
             let title_font = theme::font_semibold(13.5);
             painter.text(pos2(mid_left, top + 23.0), Align2::LEFT_CENTER, &title, title_font.clone(), p.text);
             let backend = backend_by_key(batch.backend_key);
+            let grade = if batch.template.video == VideoCodec::ProRes {
+                batch.prores_profile.display().to_string()
+            } else {
+                tr(lang, batch.quality.label_key()).to_string()
+            };
             let detail = format!(
-                "{} · {} · {}",
+                "{} · {} · {} · {}",
                 backend.map(|b| b.label).unwrap_or("?"),
-                tr(lang, batch.quality.label_key()),
+                batch.template.label(),
+                grade,
                 tr(lang, batch.resolution.label_key())
             );
             let title_w = painter.layout_no_wrap(title, title_font, Color32::WHITE).size().x;

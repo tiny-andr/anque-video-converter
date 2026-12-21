@@ -1,5 +1,48 @@
 // Included in app.rs: the output-settings sidebar.
 
+// Template picker rhythm. Group headings sit closer to their own options
+// than to the previous group; every option is inset beneath its heading with
+// a reserved leading slot for the selected tick.
+const TEMPLATE_MENU_HEADER_H: f32 = 24.0;
+const TEMPLATE_MENU_ROW_H: f32 = 32.0;
+const TEMPLATE_MENU_GROUP_GAP: f32 = 6.0;
+const TEMPLATE_MENU_HEADING_X: f32 = 12.0;
+const TEMPLATE_MENU_ROW_INSET_X: f32 = 12.0;
+const TEMPLATE_MENU_TICK_CENTER_X: f32 = 13.0;
+const TEMPLATE_MENU_LABEL_X: f32 = 26.0;
+
+// The card's disclosure chevron is laid out from the inside edge, never from
+// the end of the translated micro label. The whole icon box therefore stays
+// inside the label with the same 16 px side bearing as the title and summary.
+const TEMPLATE_CARD_CHEVRON_RIGHT: f32 = 16.0;
+const TEMPLATE_CARD_CHEVRON_SIZE: f32 = 11.0;
+const TEMPLATE_CARD_CHEVRON_GAP: f32 = 5.0;
+const TEMPLATE_CARD_HEADER_CENTER_Y: f32 = 21.0;
+
+fn template_card_chevron_rect(card: Rect) -> Rect {
+    let center = pos2(
+        card.right() - TEMPLATE_CARD_CHEVRON_RIGHT - TEMPLATE_CARD_CHEVRON_SIZE / 2.0,
+        card.top() + TEMPLATE_CARD_HEADER_CENTER_Y,
+    );
+    Rect::from_center_size(center, Vec2::splat(TEMPLATE_CARD_CHEVRON_SIZE))
+}
+
+/// The recommendation mark is a colored emoji, not a hand-drawn icon. It
+/// follows the container in normal text flow on recommended templates only.
+const RECOMMENDED_MARK: &str = "👍";
+
+/// What a person sees for a template: just the codec and container names,
+/// with a thumbs-up after the container when this built-in pairing is
+/// recommended. No connector arrow and no audio detail: the audio track is
+/// fixed by the template and is not a choice on this surface.
+fn template_choice_label(template: &OutputTemplate) -> String {
+    if template.recommended {
+        format!("{} {RECOMMENDED_MARK}", template.label())
+    } else {
+        template.label()
+    }
+}
+
 impl ConverterApp {
     fn output_path_valid(&self) -> bool {
         let t = self.output_text.trim();
@@ -9,11 +52,19 @@ impl ConverterApp {
     fn sidebar_content_height(&self) -> f32 {
         let mut y = 0.0f32;
         y += 20.0 + 12.0; // title row
-        y += 68.0 + 16.0; // target format card
-        y += 18.0 + 6.0 + 26.0 * 5.0 + 12.0; // encoder header + five rows + gap
-        y += 18.0 + 6.0 + 32.0 + 6.0 + 16.0 + 14.0; // quality
-        y += 18.0 + 6.0 + 32.0 + 6.0 + 16.0 + 14.0; // resolution
-        y += 18.0 + 6.0 + 32.0 + 6.0 + 16.0 + 14.0; // file name
+        y += 68.0 + 16.0; // target-format / output-template card
+        let backend_rows = backends_for(self.template.video).count() as f32;
+        y += 18.0 + 6.0 + 26.0 * backend_rows + 12.0; // encoder header + rows of this codec + gap
+        if self.template.video == VideoCodec::ProRes {
+            y += 18.0 + 6.0 + 61.0 + 6.0 + 16.0 + 14.0; // two-row ProRes profile grid
+        } else {
+            y += 18.0 + 6.0 + 32.0 + 6.0 + 16.0 + 14.0; // quality
+        }
+        y += 18.0 + 6.0 + 32.0 + 12.0; // resolution (no helper caption)
+        y += 18.0 + 6.0 + 32.0; // file name
+        // Normal modes have no helper caption either; only the forced-suffix
+        // warning still occupies a line beneath the selector.
+        y += if self.original_file_name_blocked() { 6.0 + 16.0 + 14.0 } else { 12.0 };
         y += 32.0 + 14.0; // parallel files
         y += 18.0 + 6.0 + 34.0; // save-to header + path well
         y += if self.output_path_valid() { 6.0 } else { 6.0 + 16.0 };
@@ -21,7 +72,7 @@ impl ConverterApp {
         y
     }
 
-    fn draw_sidebar(&mut self, ui: &mut Ui, _ctx: &egui::Context, rect: Rect, actions: &mut Vec<Action>) {
+    fn draw_sidebar(&mut self, ui: &mut Ui, ctx: &egui::Context, rect: Rect, actions: &mut Vec<Action>) {
         let p = self.pal.clone();
         let lang = self.lang;
         let time = ui.input(|i| i.time) as f32;
@@ -37,7 +88,26 @@ impl ConverterApp {
         let gutter = if content_h > inner.height() { 16.0 } else { 0.0 };
         let content_w = (inner.width() - gutter).max(120.0);
         let busy = self.is_busy();
-        let active = self.batch.as_ref().map(|b| (b.backend_key, b.quality, b.resolution, b.file_name_mode));
+        let video = self.template.video;
+        let template = self.template;
+        let is_prores = video == VideoCodec::ProRes;
+        let backends: Vec<&'static Backend> = backends_for(video).collect();
+        // Everything the running batch latched, for "next batch" badges.
+        let active = self.batch.as_ref().map(|b| {
+            (
+                b.template.id,
+                b.backend_key,
+                b.quality,
+                b.prores_profile,
+                b.resolution,
+                b.file_name_mode,
+            )
+        });
+        // The popup is rendered after the scroll area from the card's actual
+        // screen rect. It only appears from the next frame so the click or key
+        // that opened the card can never also activate a row.
+        let menu_was_open = self.template_menu_open;
+        let mut menu_anchor: Option<Rect> = None;
 
         ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
             ScrollArea::vertical().id_salt("settings_scroll").auto_shrink([false, false]).show(ui, |ui| {
@@ -55,39 +125,82 @@ impl ConverterApp {
                 painter.text(pos2(x + w, y + 10.0), Align2::RIGHT_CENTER, format!("v{}", update::CURRENT_VERSION), theme::font_mono(10.0), p.faint);
                 y += 20.0 + 12.0;
 
-                // ---------------------------------------------------------- target format label card
+                // ---------------------------------------------------------- output template label card
+                // The oxidized-red label is the single place that answers
+                // "what is this batch making?". It is now the template picker.
                 let card = Rect::from_min_size(pos2(x, y), vec2(w, 68.0));
+                menu_anchor = Some(card);
                 let card_fill = icons::lerp_color(p.label_bg_top, p.label_bg_bottom, 0.45);
                 painter.rect_filled(card, CornerRadius::same(12), card_fill);
                 painter.rect_stroke(card, CornerRadius::same(12), Stroke::new(1.0, p.label_border), StrokeKind::Inside);
                 // Lighter upper lip, like light catching the top of a film label.
                 painter.hline(egui::Rangef::new(card.left() + 14.0, card.right() - 14.0), card.top() + 1.5, Stroke::new(1.0, with_alpha(p.label_text, if p.dark { 0.22 } else { 0.18 })));
-                painter.text(pos2(x + w - 16.0, y + 21.0), Align2::RIGHT_CENTER, tr(lang, "target_format"), theme::font_semibold(11.0), p.label_dim);
-                let r_av1 = painter.text(pos2(x + 16.0, y + 27.0), Align2::LEFT_CENTER, "AV1", theme::font_display(28.0), p.label_text);
-                let arrow = Rect::from_center_size(pos2(r_av1.right() + 17.0, y + 28.0), Vec2::splat(14.0));
-                icons::arrow_right(&painter, arrow, p.label_dim, 1.8);
-                painter.text(pos2(arrow.right() + 9.0, y + 28.0), Align2::LEFT_CENTER, "MP4", theme::font_display(17.0), p.label_dim);
-                let desc_font = theme::font(11.0);
-                let desc = tf(lang, "target_codec_desc", &[("kbps", audio_kbps(self.quality))]);
-                let desc = self.elide(&painter, &desc, &desc_font, w - 32.0);
-                painter.text(pos2(x + 16.0, y + 53.0), Align2::LEFT_CENTER, desc, desc_font, p.label_dim);
+                let mut card_resp = ui
+                    .interact(card, Id::new("template_card"), Sense::click())
+                    .on_hover_cursor(CursorIcon::PointingHand);
+                if card_resp.hovered() {
+                    painter.rect_stroke(card, CornerRadius::same(12), Stroke::new(1.0, with_alpha(p.accent, 0.75)), StrokeKind::Inside);
+                }
+                if card_resp.has_focus() {
+                    painter.rect_stroke(card.expand(1.0), CornerRadius::same(13), Stroke::new(1.5, p.accent), StrokeKind::Inside);
+                }
+                let next_batch = active.map(|(tid, ..)| tid != template.id).unwrap_or(false);
+                if next_batch {
+                    let badge = tr(lang, "next_batch_badge");
+                    painter.text(pos2(card.right() - 16.0, y + 21.0), Align2::RIGHT_CENTER, badge, theme::font_semibold(11.0), p.accent_text);
+                } else {
+                    // Keep the affordance wholly inside the label: the chevron
+                    // is anchored to the card's padding box, and the micro
+                    // label sits a short gap to its left. Long translations
+                    // grow leftward instead of pushing the arrow over the edge.
+                    let micro = tr(lang, "output_template");
+                    let mf = theme::font_semibold(11.0);
+                    let chev = template_card_chevron_rect(card);
+                    painter.text(pos2(chev.left() - TEMPLATE_CARD_CHEVRON_GAP, chev.center().y), Align2::RIGHT_CENTER, micro, mf, p.label_dim);
+                    if self.template_menu_open {
+                        icons::chevron_up(&painter, chev, p.label_dim, 1.7);
+                    } else {
+                        icons::chevron_down(&painter, chev, p.label_dim, 1.7);
+                    }
+                }
+                // One plain phrase: codec and container are peers in a single
+                // label, never "codec → container". Recommended pairings end
+                // with a colored thumbs-up. There is no subtitle: the format
+                // is the whole message, and fixed audio details are not shown.
+                let choice = template_choice_label(template);
+                painter.text(pos2(x + 16.0, y + 39.0), Align2::LEFT_CENTER, choice, theme::font_display(26.0), p.label_text);
+                let key_click = card_resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space));
+                // Enter/Space on the card opens the menu. While the menu is
+                // already open those keys belong to the highlighted row, so
+                // the card must not also toggle it closed.
+                if card_resp.clicked() || (key_click && !self.template_menu_open) {
+                    self.template_menu_open = !self.template_menu_open;
+                    if self.template_menu_open {
+                        self.template_menu_highlight =
+                            OUTPUT_TEMPLATES.iter().position(|t| t.id == template.id).unwrap_or(0);
+                    }
+                }
+                card_resp = card_resp.on_hover_text(tr(lang, "tip_template"));
+                let _ = card_resp;
                 y += 68.0 + 16.0;
 
-                // ---------------------------------------------------------- acceleration
+                // ---------------------------------------------------------- acceleration / encoder
                 let sec_font = theme::font_semibold(12.5);
                 painter.text(pos2(x, y + 9.0), Align2::LEFT_CENTER, tr(lang, "encoder_section"), sec_font.clone(), p.muted);
-                if !self.probing_done {
+                if self.codec_probe_running(video) {
                     let a = 0.55 + 0.45 * (0.5 + 0.5 * (time * 4.5).sin());
                     painter.text(pos2(x + w, y + 9.0), Align2::RIGHT_CENTER, tr(lang, "probing"), theme::font(11.5), with_alpha(p.accent_text, a));
-                } else if let Some((bk, _, _, _)) = active {
+                } else if let Some((_, bk, ..)) = active {
                     if Some(bk) != self.selected_backend {
                         let badge = tr(lang, "next_batch_badge");
                         painter.text(pos2(x + w, y + 9.0), Align2::RIGHT_CENTER, badge, theme::font_semibold(11.0), p.accent_text);
                     }
                 }
                 y += 18.0 + 6.0;
-                let keys: Vec<&'static str> = ENCODER_BACKENDS.iter().map(|b| b.key).collect();
-                for backend in ENCODER_BACKENDS {
+                // Only backends for the template's video codec are listed. AV1
+                // keeps its five rows; H.264/H.265 show four; VP9/ProRes one.
+                for (row_idx, backend) in backends.iter().enumerate() {
+                    let backend: &Backend = backend;
                     let row = Rect::from_min_size(pos2(x, y), vec2(w, 26.0));
                     let state = self.probe_state(backend.key);
                     let available = state == ProbeState::Available;
@@ -121,7 +234,7 @@ impl ConverterApp {
                             painter.circle_stroke(center, 7.0, Stroke::new(1.2, p.line));
                         }
                         ProbeState::Pending => {
-                            let a = 0.4 + 0.4 * (0.5 + 0.5 * (time * 4.5 - keys.iter().position(|k| *k == backend.key).unwrap_or(0) as f32 * 0.6).sin());
+                            let a = 0.4 + 0.4 * (0.5 + 0.5 * (time * 4.5 - row_idx as f32 * 0.6).sin());
                             painter.circle_stroke(center, 7.0, Stroke::new(1.2, with_alpha(p.faint, a)));
                         }
                     }
@@ -136,7 +249,13 @@ impl ConverterApp {
                         ProbeState::Unavailable => (p.disabled, theme::font(13.0)),
                         ProbeState::Pending => (p.faint, theme::font(13.0)),
                     };
-                    painter.text(pos2(row.left() + 31.0, row.center().y), Align2::LEFT_CENTER, backend.label, label_font, label_col);
+                    let label_rect = painter.text(pos2(row.left() + 31.0, row.center().y), Align2::LEFT_CENTER, backend.label, label_font, label_col);
+                    if let Some(note) = backend.speed_note() {
+                        // Quiet inline pace hint after the encoder name, never
+                        // a second right-hand status competing with readiness.
+                        let note_col = if state == ProbeState::Unavailable { p.disabled } else { p.faint };
+                        painter.text(pos2(label_rect.right() + 8.0, row.center().y), Align2::LEFT_CENTER, note, theme::font(11.0), note_col);
+                    }
                     let status_col = match state {
                         ProbeState::Available => {
                             if selected {
@@ -147,7 +266,7 @@ impl ConverterApp {
                         }
                         ProbeState::Unavailable => p.disabled,
                         ProbeState::Pending => {
-                            let a = 0.55 + 0.45 * (0.5 + 0.5 * (time * 4.5 - keys.iter().position(|k| *k == backend.key).unwrap_or(0) as f32 * 0.6).sin());
+                            let a = 0.55 + 0.45 * (0.5 + 0.5 * (time * 4.5 - row_idx as f32 * 0.6).sin());
                             with_alpha(p.accent_text, a)
                         }
                     };
@@ -171,66 +290,117 @@ impl ConverterApp {
                 }
                 y += 12.0;
 
-                // ---------------------------------------------------------- quality
-                painter.text(pos2(x, y + 9.0), Align2::LEFT_CENTER, tr(lang, "quality"), sec_font.clone(), p.muted);
+                // ---------------------------------------------------------- quality / ProRes profile
+                let grade_title = if is_prores { tr(lang, "prores_profile_section") } else { tr(lang, "quality") };
+                painter.text(pos2(x, y + 9.0), Align2::LEFT_CENTER, grade_title, sec_font.clone(), p.muted);
                 let mut knob_right = x + w;
-                if let Some((bk, aq, _, _)) = active {
-                    if aq != self.quality {
-                        let badge = tr(lang, "next_batch_badge");
-                        let bw = painter.layout_no_wrap(badge.to_string(), theme::font_semibold(11.0), Color32::WHITE).size().x;
-                        painter.text(pos2(x + w, y + 9.0), Align2::RIGHT_CENTER, badge, theme::font_semibold(11.0), p.accent_text);
-                        knob_right -= bw + 10.0;
-                        let _ = bk;
+                let grade_changed = match active {
+                    Some((_, _, aq, ap, _, _)) => {
+                        if is_prores {
+                            ap != self.prores_profile
+                        } else {
+                            aq != self.quality
+                        }
                     }
+                    None => false,
+                };
+                if grade_changed {
+                    let badge = tr(lang, "next_batch_badge");
+                    let bw = painter.layout_no_wrap(badge.to_string(), theme::font_semibold(11.0), Color32::WHITE).size().x;
+                    painter.text(pos2(x + w, y + 9.0), Align2::RIGHT_CENTER, badge, theme::font_semibold(11.0), p.accent_text);
+                    knob_right -= bw + 10.0;
                 }
-                let knob_key = self.selected_backend.unwrap_or("nvidia");
-                let knob = knob_summary(knob_key, self.quality);
+                let knob_key = self.backend().map(|b| b.key).unwrap_or_else(|| first_backend_for(video).key);
+                let knob = knob_summary_for(knob_key, self.quality, self.prores_profile);
                 painter.text(pos2(knob_right, y + 9.0), Align2::RIGHT_CENTER, knob, theme::font_mono(10.5), p.faint);
                 y += 18.0 + 6.0;
-                // Segmented: High / Medium / Low.
-                let seg = Rect::from_min_size(pos2(x, y), vec2(w, 32.0));
-                painter.rect_filled(seg, CornerRadius::same(9), p.well);
-                painter.rect_stroke(seg, CornerRadius::same(9), Stroke::new(1.0, p.line), StrokeKind::Inside);
-                let qf = theme::font_semibold(12.5);
-                let qfu = theme::font(12.5);
-                let cell_w = (w - 6.0) / 3.0;
-                for (i, q) in Quality::ALL.iter().enumerate() {
-                    let cell = Rect::from_min_size(pos2(x + 3.0 + i as f32 * cell_w, y + 3.0), vec2(cell_w, 26.0));
-                    let content = tr(lang, q.label_key());
-                    let tw = painter.layout_no_wrap(content.to_string(), qf.clone(), Color32::WHITE).size().x;
-                    let hit_r = Rect::from_center_size(cell.center(), vec2((tw + 24.0).max(cell_w), 26.0));
-                    let r = ui.interact(hit_r, Id::new(("seg_quality", q.key())), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-                    let active_cell = *q == self.quality;
-                    if active_cell {
-                        painter.rect_filled(cell, CornerRadius::same(7), p.accent_tint);
-                        painter.rect_stroke(cell, CornerRadius::same(7), Stroke::new(1.0, p.accent_border), StrokeKind::Inside);
-                        painter.text(cell.center(), Align2::CENTER_CENTER, content, qf.clone(), p.accent_text);
-                    } else {
-                        if r.hovered() {
-                            painter.rect_filled(cell, CornerRadius::same(7), p.raised);
+                if is_prores {
+                    // ProRes is intra-only and chosen by profile, not by a
+                    // lossy CRF/CQ tier. Six real names in a 3 × 2 tonal grid.
+                    let seg = Rect::from_min_size(pos2(x, y), vec2(w, 61.0));
+                    painter.rect_filled(seg, CornerRadius::same(9), p.well);
+                    painter.rect_stroke(seg, CornerRadius::same(9), Stroke::new(1.0, p.line), StrokeKind::Inside);
+                    let gap = 3.0;
+                    let cell_w = (w - 6.0 - gap * 2.0) / 3.0;
+                    for (i, profile) in ProResProfile::ALL.iter().enumerate() {
+                        let col = i % 3;
+                        let row = i / 3;
+                        let cell = Rect::from_min_size(
+                            pos2(x + 3.0 + col as f32 * (cell_w + gap), y + 3.0 + row as f32 * (26.0 + gap)),
+                            vec2(cell_w, 26.0),
+                        );
+                        let content = profile.display();
+                        let r = ui
+                            .interact(cell, Id::new(("seg_prores", profile.key())), Sense::click())
+                            .on_hover_cursor(CursorIcon::PointingHand);
+                        let active_cell = *profile == self.prores_profile;
+                        if active_cell {
+                            painter.rect_filled(cell, CornerRadius::same(7), p.accent_tint);
+                            painter.rect_stroke(cell, CornerRadius::same(7), Stroke::new(1.0, p.accent_border), StrokeKind::Inside);
+                            painter.text(cell.center(), Align2::CENTER_CENTER, content, theme::font_semibold(12.0), p.accent_text);
+                        } else {
+                            if r.hovered() {
+                                painter.rect_filled(cell, CornerRadius::same(7), p.raised);
+                            }
+                            painter.text(cell.center(), Align2::CENTER_CENTER, content, theme::font(12.0), if r.hovered() { p.text } else { p.muted });
                         }
-                        painter.text(cell.center(), Align2::CENTER_CENTER, content, qfu.clone(), if r.hovered() { p.text } else { p.muted });
+                        if r.has_focus() {
+                            painter.rect_stroke(cell.expand(1.0), CornerRadius::same(8), Stroke::new(1.5, p.accent), StrokeKind::Inside);
+                        }
+                        if r.clicked() {
+                            actions.push(Action::SetProResProfile(*profile));
+                        }
                     }
-                    if r.has_focus() {
-                        painter.rect_stroke(cell.expand(1.0), CornerRadius::same(8), Stroke::new(1.5, p.accent), StrokeKind::Inside);
+                    y += 61.0 + 6.0;
+                    let pdesc = tr(lang, self.prores_profile.label_key());
+                    painter.text(pos2(x + 2.0, y + 8.0), Align2::LEFT_CENTER, pdesc, theme::font(12.0), p.muted);
+                    y += 16.0 + 14.0;
+                } else {
+                    // Segmented: High / Medium / Low.
+                    let seg = Rect::from_min_size(pos2(x, y), vec2(w, 32.0));
+                    painter.rect_filled(seg, CornerRadius::same(9), p.well);
+                    painter.rect_stroke(seg, CornerRadius::same(9), Stroke::new(1.0, p.line), StrokeKind::Inside);
+                    let qf = theme::font_semibold(12.5);
+                    let qfu = theme::font(12.5);
+                    let cell_w = (w - 6.0) / 3.0;
+                    for (i, q) in Quality::ALL.iter().enumerate() {
+                        let cell = Rect::from_min_size(pos2(x + 3.0 + i as f32 * cell_w, y + 3.0), vec2(cell_w, 26.0));
+                        let content = tr(lang, q.label_key());
+                        let tw = painter.layout_no_wrap(content.to_string(), qf.clone(), Color32::WHITE).size().x;
+                        let hit_r = Rect::from_center_size(cell.center(), vec2((tw + 24.0).max(cell_w), 26.0));
+                        let r = ui.interact(hit_r, Id::new(("seg_quality", q.key())), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                        let active_cell = *q == self.quality;
+                        if active_cell {
+                            painter.rect_filled(cell, CornerRadius::same(7), p.accent_tint);
+                            painter.rect_stroke(cell, CornerRadius::same(7), Stroke::new(1.0, p.accent_border), StrokeKind::Inside);
+                            painter.text(cell.center(), Align2::CENTER_CENTER, content, qf.clone(), p.accent_text);
+                        } else {
+                            if r.hovered() {
+                                painter.rect_filled(cell, CornerRadius::same(7), p.raised);
+                            }
+                            painter.text(cell.center(), Align2::CENTER_CENTER, content, qfu.clone(), if r.hovered() { p.text } else { p.muted });
+                        }
+                        if r.has_focus() {
+                            painter.rect_stroke(cell.expand(1.0), CornerRadius::same(8), Stroke::new(1.5, p.accent), StrokeKind::Inside);
+                        }
+                        if r.clicked() {
+                            actions.push(Action::SetQuality(*q));
+                        }
                     }
-                    if r.clicked() {
-                        actions.push(Action::SetQuality(*q));
-                    }
+                    y += 32.0 + 6.0;
+                    let qdesc_key = match self.quality {
+                        Quality::High => "quality_desc_high",
+                        Quality::Medium => "quality_desc_medium",
+                        Quality::Low => "quality_desc_low",
+                    };
+                    painter.text(pos2(x + 2.0, y + 8.0), Align2::LEFT_CENTER, tr(lang, qdesc_key), theme::font(12.0), p.muted);
+                    y += 16.0 + 14.0;
                 }
-                y += 32.0 + 6.0;
-                let qdesc_key = match self.quality {
-                    Quality::High => "quality_desc_high",
-                    Quality::Medium => "quality_desc_medium",
-                    Quality::Low => "quality_desc_low",
-                };
-                painter.text(pos2(x + 2.0, y + 8.0), Align2::LEFT_CENTER, tr(lang, qdesc_key), theme::font(12.0), p.muted);
-                y += 16.0 + 14.0;
 
                 // ---------------------------------------------------------- resolution
                 painter.text(pos2(x, y + 9.0), Align2::LEFT_CENTER, tr(lang, "resolution"), sec_font.clone(), p.muted);
                 let mut res_right = x + w;
-                if let Some((_, _, ar, _)) = active {
+                if let Some((_, _, _, _, ar, _)) = active {
                     if ar != self.resolution {
                         let badge = tr(lang, "next_batch_badge");
                         let bw = painter.layout_no_wrap(badge.to_string(), theme::font_semibold(11.0), Color32::WHITE).size().x;
@@ -273,12 +443,9 @@ impl ConverterApp {
                         actions.push(Action::SetResolution(*res));
                     }
                 }
-                y += 32.0 + 6.0;
-                let rdesc = if self.resolution == Resolution::Source { tr(lang, "log_resolution_source") } else { tr(lang, "resolution_desc") };
-                let rdesc_font = theme::font(12.0);
-                let rdesc = self.elide(&painter, rdesc, &rdesc_font, w - 4.0);
-                painter.text(pos2(x + 2.0, y + 8.0), Align2::LEFT_CENTER, rdesc, rdesc_font, p.muted);
-                y += 16.0 + 14.0;
+                // No helper caption under the resolution track: the selected
+                // cell and the optional "≤ W × H" readout already say enough.
+                y += 32.0 + 12.0;
 
                 // ---------------------------------------------------------- file name
                 // Same hairline track + tonal selected cell as Resolution.
@@ -289,7 +456,7 @@ impl ConverterApp {
                 let name_blocked = self.original_file_name_blocked();
                 let effective_name_mode = self.effective_file_name_mode();
                 painter.text(pos2(x, y + 9.0), Align2::LEFT_CENTER, tr(lang, "file_name_section"), sec_font.clone(), p.muted);
-                if let Some((_, _, _, am)) = active {
+                if let Some((_, _, _, _, _, am)) = active {
                     if am != effective_name_mode {
                         let badge = tr(lang, "next_batch_badge");
                         painter.text(pos2(x + w, y + 9.0), Align2::RIGHT_CENTER, badge, theme::font_semibold(11.0), p.accent_text);
@@ -341,18 +508,19 @@ impl ConverterApp {
                         actions.push(Action::SetFileNameMode(*mode));
                     }
                 }
-                y += 32.0 + 6.0;
-                let fdesc_key = if name_blocked {
-                    "file_name_desc_blocked"
-                } else if effective_name_mode == FileNameMode::Original {
-                    "file_name_desc_original"
+                if name_blocked {
+                    // The only caption kept under either track: a real conflict
+                    // that changed the mode and needs to stay visible.
+                    y += 32.0 + 6.0;
+                    let warn_font = theme::font(12.0);
+                    let warn = self.elide(&painter, tr(lang, "file_name_desc_blocked"), &warn_font, w - 4.0);
+                    painter.text(pos2(x + 2.0, y + 8.0), Align2::LEFT_CENTER, warn, warn_font, p.accent_text);
+                    y += 16.0 + 14.0;
                 } else {
-                    "file_name_desc_random_suffix"
-                };
-                let fdesc_font = theme::font(12.0);
-                let fdesc = self.elide(&painter, tr(lang, fdesc_key), &fdesc_font, w - 4.0);
-                painter.text(pos2(x + 2.0, y + 8.0), Align2::LEFT_CENTER, fdesc, fdesc_font, if name_blocked { p.accent_text } else { p.muted });
-                y += 16.0 + 14.0;
+                    // No helper caption for Original or Random suffix: the
+                    // extension readout above and the mode names are enough.
+                    y += 32.0 + 12.0;
+                }
 
                 // ---------------------------------------------------------- parallel files
                 painter.text(pos2(x + 2.0, y + 16.0), Align2::LEFT_CENTER, tr(lang, "parallel"), sec_font.clone(), p.muted);
@@ -464,5 +632,215 @@ impl ConverterApp {
                 let _ = y;
             });
         });
+
+        // Anchored beneath the label card. `menu_was_open` suppresses drawing
+        // on the very frame the card toggled it, so the opening click/key is
+        // never mistaken for a row selection.
+        if menu_was_open && self.template_menu_open {
+            if let Some(anchor) = menu_anchor {
+                self.draw_template_menu(ctx, anchor, actions);
+            }
+        }
+    }
+
+    /// Floating output-template picker. Built-in templates are grouped by
+    /// video codec in registry order. Each row is only the codec and container
+    /// as one plain phrase (`H.264 MP4`), with a thumbs-up after the container
+    /// on the few recommended pairings. Audio is fixed and intentionally not
+    /// shown here; nothing on this surface suggests it can be tuned.
+    ///
+    /// Hierarchy is carried by position as well as type: headings sit at the
+    /// popup's text margin, while the options live inside inset rows beneath
+    /// them with a reserved leading slot for the selected tick. The current
+    /// template stays amber-tinted; the single hover/keyboard highlight is a
+    /// quiet neutral pill so it can never be mistaken for a second selection.
+    /// Arrow keys move that highlight with wrap-around, a moving pointer hands
+    /// it to the row under the cursor, Enter/Space or a click chooses, and
+    /// Escape, Tab or a press outside closes without changing anything.
+    fn draw_template_menu(&mut self, ctx: &egui::Context, anchor: Rect, actions: &mut Vec<Action>) {
+        let p = self.pal.clone();
+        let menu_w = anchor.width();
+        let mut choose: Option<&'static OutputTemplate> = None;
+        let mut close = false;
+        let mut highlight = self.template_menu_highlight.min(OUTPUT_TEMPLATES.len().saturating_sub(1));
+        let pointer_moved = ctx.input(|i| i.pointer.delta() != Vec2::ZERO);
+
+        let area = egui::Area::new(Id::new("output_template_menu"))
+            .order(egui::Order::Foreground)
+            .fixed_pos(pos2(anchor.left(), anchor.bottom() + 6.0))
+            .constrain(true)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(p.raised)
+                    .stroke(Stroke::new(1.0, p.line_strong))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(egui::Margin::same(6))
+                    .shadow(ui.style().visuals.popup_shadow)
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing = vec2(0.0, 0.0);
+                        let inner_w = (menu_w - 12.0).max(180.0);
+                        ui.set_width(inner_w);
+                        let painter = ui.painter().clone();
+
+                        let (down, up, enter, escape, tab) = ctx.input(|i| {
+                            (
+                                i.key_pressed(Key::ArrowDown),
+                                i.key_pressed(Key::ArrowUp),
+                                i.key_pressed(Key::Enter) || i.key_pressed(Key::Space),
+                                i.key_pressed(Key::Escape),
+                                i.key_pressed(Key::Tab),
+                            )
+                        });
+                        let count = OUTPUT_TEMPLATES.len();
+                        if count > 0 {
+                            if down {
+                                highlight = (highlight + 1) % count;
+                            }
+                            if up {
+                                highlight = (highlight + count - 1) % count;
+                            }
+                        }
+                        if escape || tab {
+                            close = true;
+                        }
+                        if enter && count > 0 {
+                            choose = Some(&OUTPUT_TEMPLATES[highlight]);
+                        }
+
+                        let mut last_video: Option<VideoCodec> = None;
+                        for (idx, template) in OUTPUT_TEMPLATES.iter().enumerate() {
+                            if last_video != Some(template.video) {
+                                // A little more air above a heading than below it
+                                // keeps each heading bound to the options it names.
+                                if last_video.is_some() {
+                                    let _ = ui.allocate_exact_size(vec2(inner_w, TEMPLATE_MENU_GROUP_GAP), Sense::hover());
+                                }
+                                last_video = Some(template.video);
+                                let (head, _) = ui.allocate_exact_size(vec2(inner_w, TEMPLATE_MENU_HEADER_H), Sense::hover());
+                                let heading_col = if template.video == self.template.video { p.accent_text } else { p.muted };
+                                painter.text(
+                                    pos2(head.left() + TEMPLATE_MENU_HEADING_X, head.center().y),
+                                    Align2::LEFT_CENTER,
+                                    template.video.heading(),
+                                    theme::font_semibold(11.0),
+                                    heading_col,
+                                );
+                            }
+                            let (slot, resp) = ui.allocate_exact_size(vec2(inner_w, TEMPLATE_MENU_ROW_H), Sense::click());
+                            let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                            // Hover only claims the highlight when the pointer
+                            // actually moves. A pointer parked over a row must
+                            // not cancel the arrow keys while they step through.
+                            if resp.hovered() && pointer_moved {
+                                highlight = idx;
+                            }
+                            let selected = template.id == self.template.id;
+                            let lit = idx == highlight;
+                            let row = slot.shrink2(vec2(TEMPLATE_MENU_ROW_INSET_X, 0.0));
+                            let row_radius = CornerRadius::same(8);
+                            if selected {
+                                painter.rect_filled(row, row_radius, p.accent_tint);
+                                painter.rect_stroke(row, row_radius, Stroke::new(1.0, p.accent_border), StrokeKind::Inside);
+                                let tick = Rect::from_center_size(
+                                    pos2(row.left() + TEMPLATE_MENU_TICK_CENTER_X, row.center().y),
+                                    Vec2::splat(12.0),
+                                );
+                                icons::check(&painter, tick, p.accent_text, 1.8);
+                            } else if lit {
+                                painter.rect_filled(row, row_radius, p.raised_hover);
+                                painter.rect_stroke(row, row_radius, Stroke::new(1.0, p.line_strong), StrokeKind::Inside);
+                            }
+                            let label_font = if selected { theme::font_semibold(13.0) } else { theme::font(13.0) };
+                            let label_col = if selected { p.accent_text } else { p.text };
+                            painter.text(
+                                pos2(row.left() + TEMPLATE_MENU_LABEL_X, row.center().y),
+                                Align2::LEFT_CENTER,
+                                template_choice_label(template),
+                                label_font,
+                                label_col,
+                            );
+                            if resp.clicked() {
+                                choose = Some(template);
+                            }
+                        }
+                    });
+            });
+
+        self.template_menu_highlight = highlight;
+        // A press anywhere outside the popup (except the card, which toggles on
+        // its own) dismisses it without changing the selection.
+        if choose.is_none() && !close {
+            let pressed = ctx.input(|i| i.pointer.any_pressed());
+            if pressed {
+                if let Some(pos) = ctx.input(|i| i.pointer.interact_pos()) {
+                    let menu_rect = area.response.rect;
+                    if !menu_rect.contains(pos) && !anchor.contains(pos) {
+                        close = true;
+                    }
+                }
+            }
+        }
+        if let Some(template) = choose {
+            actions.push(Action::SelectTemplate(template));
+            close = true;
+        }
+        if close {
+            self.template_menu_open = false;
+        }
+    }
+}
+
+#[cfg(test)]
+mod template_picker_layout_tests {
+    use super::*;
+    use crate::formats::template_by_id;
+
+    #[test]
+    fn recommendation_emoji_follows_the_container_only_on_recommended_templates() {
+        let shown = |id: &str| template_choice_label(template_by_id(id).unwrap());
+        assert_eq!(shown("h264-mp4"), "H.264 MP4 👍");
+        assert_eq!(shown("hevc-mp4"), "H.265 MP4 👍");
+        assert_eq!(shown("av1-mp4"), "AV1 MP4 👍");
+        assert_eq!(shown("vp9-mkv"), "VP9 MKV 👍");
+        for id in ["h264-mkv", "hevc-mkv", "av1-mkv", "av1-webm", "vp9-webm", "prores-mov"] {
+            let text = shown(id);
+            assert!(!text.contains(RECOMMENDED_MARK), "{id} must not carry the recommendation mark");
+            assert!(!text.contains("→"));
+        }
+        assert_eq!(shown("prores-mov"), "ProRes MOV");
+    }
+
+    #[test]
+    fn card_chevron_keeps_its_full_padding_inside_the_label() {
+        for width in [284.0, 300.0, 420.0] {
+            let card = Rect::from_min_size(pos2(880.0, 132.0), vec2(width, 68.0));
+            let chevron = template_card_chevron_rect(card);
+            assert!(card.contains_rect(chevron));
+            assert!((card.right() - chevron.right() - TEMPLATE_CARD_CHEVRON_RIGHT).abs() < 1e-4);
+            assert!((chevron.left() - TEMPLATE_CARD_CHEVRON_GAP) > card.left());
+            assert!(chevron.top() > card.top() && chevron.bottom() < card.bottom());
+        }
+    }
+
+    #[test]
+    fn template_options_are_inset_and_rhythm_binds_each_group_to_its_heading() {
+        // Heading and row pill share an inner margin; the option label and
+        // tick slot then step inward beneath the heading.
+        let heading_x = TEMPLATE_MENU_HEADING_X;
+        let row_left = TEMPLATE_MENU_ROW_INSET_X;
+        let label_x = row_left + TEMPLATE_MENU_LABEL_X;
+        assert!((heading_x - row_left).abs() < 1e-4);
+        assert!(label_x - heading_x >= 24.0);
+
+        // The tick sits wholly inside the row's leading slot and clears the label.
+        let tick_half = 6.0;
+        let tick_center = row_left + TEMPLATE_MENU_TICK_CENTER_X;
+        assert!(tick_center - tick_half > row_left);
+        assert!(tick_center + tick_half + 6.0 <= label_x);
+
+        // More air above each heading than between a heading and its options.
+        let below_heading = TEMPLATE_MENU_HEADER_H / 2.0;
+        let above_later_heading = TEMPLATE_MENU_GROUP_GAP + below_heading;
+        assert!(above_later_heading > below_heading);
     }
 }

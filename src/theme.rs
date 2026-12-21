@@ -313,6 +313,13 @@ pub fn install_fonts(ctx: &egui::Context, lang: crate::i18n::Lang) {
     if mono.is_empty() && add_face(&mut defs, "consola", "consola.ttf", 0, FontTweak::default()) {
         mono.push("consola".to_string());
     }
+    // Windows' color emoji face, used only as a last-resort fallback for the
+    // thumbs-up recommendation mark. epaint 0.38 rasterizes its COLR glyph in
+    // colour, which the custom interface faces above cannot do themselves.
+    let mut emoji = Vec::new();
+    if add_face(&mut defs, "segoe_emoji", "seguiemj.ttf", 0, FontTweak::default()) {
+        emoji.push("segoe_emoji".to_string());
+    }
 
     // CJK faces: (name, regular file, bold file). msyh.ttc face 0 is Microsoft
     // YaHei; YuGoth*.ttc face 0 is Yu Gothic.
@@ -339,23 +346,27 @@ pub fn install_fonts(ctx: &egui::Context, lang: crate::i18n::Lang) {
         ("proportional", {
             let mut v = latin.clone();
             v.extend(cjk_regular.iter().cloned());
+            v.extend(emoji.iter().cloned());
             v
         }),
         ("semibold", {
             let mut v = latin_sb.clone();
             v.extend(cjk_bold.iter().cloned());
             v.extend(cjk_regular.iter().cloned());
+            v.extend(emoji.iter().cloned());
             v
         }),
         ("display", {
             let mut v = display.clone();
             v.extend(cjk_bold.iter().cloned());
             v.extend(cjk_regular.iter().cloned());
+            v.extend(emoji.iter().cloned());
             v
         }),
         ("mono", {
             let mut v = mono.clone();
             v.extend(cjk_regular.iter().cloned());
+            v.extend(emoji.iter().cloned());
             v
         }),
     ];

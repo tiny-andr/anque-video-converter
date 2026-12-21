@@ -1,6 +1,6 @@
 # 开发说明
 
-AV1 Batch Converter 1.0.4 是纯 Rust 桌面应用：界面用 eframe/egui 0.38（glow 渲染），转码内核是独立库模块，自带 ffmpeg 负责编码。版本号在 `Cargo.toml` 中定义（当前 **1.0.4**，用户指定的新打包版本号），代码通过 `env!("CARGO_PKG_VERSION")` 读取，`build.rs` 写入 Windows 版本资源时也读取同一个 `CARGO_PKG_VERSION`，不存在第二份硬编码版本。旧 Python / tkinter 实现、PyInstaller 配置和 Python 测试已从工作树移除，只留在 git 历史里。产品事实见 [PRODUCT.md](PRODUCT.md)，视觉系统见 [DESIGN.md](DESIGN.md)。
+AV1 Batch Converter 1.0.4 是纯 Rust 桌面应用：界面用 eframe/egui 0.38（glow 渲染），转码内核是独立库模块，自带 ffmpeg 负责编码。版本号在 `Cargo.toml` 中定义（当前 **1.0.4**，多格式分支未升版本、尚未发布），代码通过 `env!("CARGO_PKG_VERSION")` 读取，`build.rs` 写入 Windows 版本资源时也读取同一个 `CARGO_PKG_VERSION`，不存在第二份硬编码版本。当前分支 `multiple-encoding-formats` 已实现 H.264 / H.265 / AV1 / VP9 / Apple ProRes 多输出模板（默认 H.264 MP4 👍，VVC 不做）；下文标注 1.0.4 基线的内容仍适用于 AV1→MP4 路径与既有安全/暂停/更新机制，格式相关的新事实见「多格式输出实现」。旧 Python / tkinter 实现、PyInstaller 配置和 Python 测试已从工作树移除，只留在 git 历史里。产品事实见 [PRODUCT.md](PRODUCT.md)，视觉系统见 [DESIGN.md](DESIGN.md)。
 
 ## 构建与测试
 
@@ -28,23 +28,25 @@ cargo test --offline
 | --- | --- |
 | `src/main.rs` | Windows 入口、内部 `--update-result <report>` 参数解析、窗口选项、运行时图标（预乘 alpha 超采样） |
 | `src/lib.rs` | 库入口，导出可测试的核心模块 |
-| `src/presets.rs` | 五种后端、三档质量、四档分辨率的不可变定义与 `build_ffmpeg_args` / `scale_filter` / `knob_summary` |
+| `src/formats.rs` | **格式注册表**：`Quality` / `FileNameMode` / `Resolution`、`VideoCodec`、`Container`、`AudioCodec`、`OutputTemplate`、`ProResProfile`、`Backend` 与 `ENCODER_BACKENDS`（原 AV1 五项）/`ALL_BACKENDS`（15 项）、各编码参数构建、`staged_common_args`；`src/presets.rs` 只是 `pub use crate::formats::*` 兼容门面 |
 | `src/ffmpeg.rs` | ffmpeg 定位与解包、版本、真实试跑探测、时长探测、隐藏控制台创建进程 |
-| `src/worker.rs` | 并发批次调度、受控 FFmpeg 子进程注册、整批进程冻结/解冻/终止、音轨一次 + 分段视频 + 无损装配、进度/ETA 事件、`.av1part` 清理与不覆盖发布 |
+| `src/worker.rs` | 并发批次调度、受控 FFmpeg 子进程注册、整批进程冻结/解冻/终止；`BatchJob` 锁存 `template` 与 `prores_profile`；按模板编码一次音轨（AAC→`.m4a`/MP4、Opus→`.ogg`/Ogg、PCM→`.wav`/WAV）、分段视频（AV1/H.264/H.265→MP4；VP9/ProRes→Matroska）、`finalize_command_for` 流复制到模板容器、`.part` 清理与不覆盖发布 |
 | `src/progress.rs` | ffmpeg `-progress` 解析、`ProgressTracker`、时长/剩余时间/体积格式化 |
-| `src/naming.rs` | 输出扩展名、`FileNameMode`（原文件名 / `-` + 4 位随机小写字母）、同目录冲突判定、随机抽字、不覆盖计划与发布后补名、`.av1part` 工作名 |
-| `src/settings.rs` | JSON 设置读写、校验与回退、`%APPDATA%` 路径与 `AV1BC_CONFIG` 覆盖 |
+| `src/naming.rs` | 扩展名跟随模板；`plan_outputs_for` / `next_free_output_path_for` / `original_output_name_with_ext` / `suffixed_output_name_with_ext`，无后缀旧函数默认 `.mp4`；`FileNameMode` 两档、同目录冲突、随机抽字、不覆盖与发布后补名；中性临时后缀 `PART_SUFFIX=".part"` |
+| `src/settings.rs` | JSON 设置读写、校验与回退、`%APPDATA%` 路径与 `AV1BC_CONFIG` 覆盖；新增 `output_template`（默认 `h264-mp4`，旧配置无键也回落默认）与 `prores_profile`（默认 `422_hq`） |
 | `src/i18n.rs` | 中 / 日 / 英全部界面与日志文案；`tf` 负责占位符 |
 | `src/theme.rs` | Safelight 暗房调色板（深/浅）、系统字体与 Bahnschrift 可变字重、egui 样式 |
 | `src/icons.rs` | 全部手绘矢量图标、品牌胶片标记、空状态显影盘插画 |
-| `src/app.rs` | `ConverterApp` 状态机、探测与批次事件轮询、设置保存、自绘标题栏/底栏/进度尺/关闭确认框、通用按钮 |
+| `src/app.rs` | `ConverterApp` 状态机、按编码族懒探测与共享 channel、模板/ProRes 档位动作与持久化、批次事件轮询、动态页脚摘要、自绘标题栏/底栏/进度尺/关闭确认框、通用按钮 |
 | `src/app_queue.rs` | 待转换队列与已完成双列表：工具栏与选择上下文、通知横幅、紧凑行布局、自适应高度分配 `split_troughs`、待转换键盘导航、已完成右键菜单与失败展开、日志抽屉 |
-| `src/app_sidebar.rs` | 输出设置面板：目标格式标签卡、后端、质量、分辨率、并行步进器、保存到输入框 |
+| `src/app_sidebar.rs` | 输出设置面板：可交互的输出模板红卡 + 鼠标/键盘浮层菜单（顺序 H.264→H.265→AV1→VP9→ProRes）、按编码族过滤的编码器列表（`CPU (libx264)` 行内 `low speed`）、有损质量三档或 ProRes 3×2 档位网格、无正常说明句的分辨率与文件名分段、并行、保存位置 |
 | `src/explorer.rs` | 在资源管理器中显示或打开文件夹 |
 | `src/update.rs` | 静态清单解析/校验、SemVer 判断、HTTPS 获取与安全重定向、流式下载与 SHA-256、原子替换/回滚、重新启动、结果报告、旧备份清理；含 17 个本地回环 HTTP 单元测试 |
 | `src/app_update.rs` | 更新 UI 状态机、标题栏版本章与升级徽标、后台轮询、成功结果 + Release notes 弹窗、失败原因 + 重试弹窗 |
 | `update.json` | 仓库根目录的静态版本清单（schema v1），由 raw 静态 CDN 提供；不经过 GitHub API |
 | `tests/core.rs` | 从旧测试移植并扩充的 65 个集成测试；另有 33 个模块内单元测试（共 98 个默认测试，含列表布局、文件名两档、受控发布与更新器） |
+| `tests/formats_core.rs` | 11 个多格式纯测试：默认与顺序、组合合法性（WebM 拒绝 AAC）、各音频与封装命令、分段载体、命名扩展名、ProRes profile、后端矩阵、设置迁移 |
+| `tests/formats_e2e.rs` | 1 个默认纯参数测试 + 4 个 `#[ignore]` 真实 FFmpeg 端到端测试（10 模板全流程、仅视频源、六种 ProRes profile、本机可用硬件后端） |
 
 ## 一次批处理的生命周期
 
@@ -88,9 +90,53 @@ cargo test --offline
 - 分辨率非“原始”时追加 `-vf scale=w='min({w},iw)':h='min({h},ih)':force_original_aspect_ratio=decrease:force_divisible_by=2:flags=lanczos`，w/h 分别是 3840/2160、1920/1080、1280/720。未知后端键回退 nvidia（与旧实现一致）。
 - 输出命名（2026-12-21 起）：`Original` → `<stem>.mp4`，不再自动插 `.av1`，任何源扩展名都只保留主名并输出 `.mp4`；同目录或本批重名从 ` (2)` 递增。`RandomSuffix` → `<stem>-<4 位 a-z>.mp4`，用 `getrandom` 取系统随机字节、拒绝采样保证 26 个字母等概率，批内或磁盘撞名重新抽，不编号。任一未完成源（`queue`）的父目录与输出目录相同（Windows 忽略大小写、斜杠方向、末尾分隔符）时 `effective_file_name_mode` 强制 `RandomSuffix`；应用把存储选择改为 `random_suffix` 并保存，解除冲突只让原选项重新可选，不自动切回。`plan_outputs` 自己重新执行该门槛，发布时 `next_free_output_path` 按锁存模式编号或重抽；原文件只读，永不覆盖。
 
+## 多格式输出实现（2026-12-21，multiple-encoding-formats 分支，未发布）
+
+### 模型与不变量
+
+- **模板**：`OutputTemplate { id, video, container, audio, recommended }`，只有 `OUTPUT_TEMPLATES` 内置表能产生界面可选项，所以 WebM+AAC、ProRes+MP4 这类非法组合不可表示。顺序与显示分组都由表/`VideoCodec::ALL` 决定：H.264 / H.265 / AV1 / VP9 / Apple ProRes。默认 `default_template()` = `template_by_id("h264-mp4")`。`recommended` 只是展示建议，不影响探测、参数或持久化；恰好 `h264-mp4`、`hevc-mp4`、`av1-mp4`、`vp9-mkv` 四项为真。`OutputTemplate::label()` 返回不带箭头的平等短语（`"H.264 MP4"`），不包含音频；音频字段仍供引擎使用。
+- **不破坏 AV1 基线**：`ENCODER_BACKENDS` 仍是原五个 AV1 后端及原参数，`build_ffmpeg_args` / `build_video_args` / `audio_command` / `video_run_command` / `finalize_command` 是 1.0.4 兼容入口，`tests/core.rs` 65 项逐字节断言全部原样通过。应用默认改走 `build_video_args_for` 与 `*_for` 泛化命令。
+- **后端矩阵**（`ALL_BACKENDS` 15 项，`backends_for(codec)` 保序过滤）：
+  - AV1：`nvidia`(av1_nvenc) → `amd`(av1_amf) → `intel`(av1_qsv) → `cpu`(libsvtav1) → `cpu_aom`(libaom-av1)，参数与 1.0.4 完全相同。
+  - H.264：`h264_nvidia` → `h264_amd` → `h264_intel` → `h264_cpu`(libx264)。
+  - H.265：`hevc_nvidia` → `hevc_amd` → `hevc_intel` → `hevc_cpu`(libx265)。
+  - VP9：`vp9_cpu`(libvpx-vp9)；ProRes：`prores_cpu`(prores_ks)。
+- **有损参数**：只改质量旋钮，速度预设不变。libx264 `-preset medium -crf {18,23,28}`；libx265 `-preset medium -crf {22,26,32}`；libvpx-vp9 `-row-mt 1 -deadline good -cpu-used 2 -crf {24,31,38} -b:v 0`；H.264/H.265 NVENC 镜像 AV1 的 `p7/vbr/cq{22,28,34}/b:v 0/tune hq`；QSV `-preset 7 -global_quality {22,28,34}`；H.264 AMF `-quality quality -rc cqp -qp_i/-qp_p/-qp_b` 同值，H.265 AMF 无 `-qp_b`。具体数组见 `formats.rs::ALL_BACKENDS`。本机仅实测 CPU 与 QSV H.264/H.265；NVENC/AMF 因探测不可用未实跑。
+- **ProRes**：`ProResProfile::ALL = Proxy, LT, 422, 422 HQ, 4444, 4444 XQ`，默认 `Hq`；`-c:v prores_ks -profile:v {proxy,lt,standard,hq,4444,4444xq} -vendor apl0 -pix_fmt {yuv422p10le|yuv444p10le}` + 可选缩放 + `-g 240`。`knob_summary_for` 对 422 家族标 `10-bit 4:2:2`；4444 家族请求 `yuv444p10le` 输入，但自带 FFmpeg 9.1 实际输出并被解码器报告为 **yuv444p12le 12-bit 4:4:4**，界面据此写 `12-bit 4:4:4`。`Quality` 在 ProRes 下不进入任何参数，只保留给 AAC/Opus（ProRes 模板实际用 PCM，不读码率）。设置 `prores_profile` 与 `quality` 分开持久化。
+- **音频一次**：`AudioCodec::work_extension/work_muxer/encoder`：AAC→`audio.m4a`/mp4/`aac`（码率同旧），Opus→`audio.ogg`/ogg/`libopus`（192/128/96k），PCM→`audio.wav`/wav/`pcm_s24le`（无码率）。`audio_command_for` 不带 `-progress`，由 worker 作为受跟踪子进程运行。最终只 `-c copy`。
+- **视频分段**：AV1/H.264/H.265 保持 `seg_%05d.mp4` + `-segment_format mp4`；VP9/ProRes 用 `seg_%05d.mkv` + `-segment_format matroska`。分段仍是 8 秒关键帧边界，只作装配/完整性，不用于暂停检查点。`-g 240` 保留；ProRes 帧内每帧关键帧。
+- **最终装配**：`finalize_command_for(..., container)`：concat 输入、`-map 0:v:0`、有音轨才 `-map 1:a:0`、`-c copy`；仅 `Container::faststart()`（MP4/MOV）加 `-movflags +faststart`；`-f matroska` 给 MKV，`-f webm` 给 WebM，`-f mov` 给 MOV，MP4 原样。写入 `<final>.part` 后走原硬链接/不覆盖移动发布；工作根仍 `.av1-batch-converter/work/<uid>`，结束时清理。
+- **命名**：最终扩展名 = `template.extension()`。`begin_batch` 调 `plan_outputs_for(..., template.extension())`；worker 晚发布撞名用 `next_free_output_path_for(..., ext)`。`PART_SUFFIX` 改 `.part`。同目录强制随机后缀、原名编号 `(2)`、重启不改回原选择等规则原样。
+- **锁存**：`BatchJob` 和 `BatchRun` 都有 `template: &'static OutputTemplate`、`prores_profile`；`begin_batch` 从当前选择复制，运行中/暂停时 UI 选模板只改下一批，完成/失败路径来自 worker 的 `final_path`，反馈文案用 `batch.template.container.display()`。切模板同视频编码保后端；换族清为 `preferred_backend`（已探测可用第一项）并调 `start_probing_codec`。
+
+### 探测与界面状态
+
+- `ConverterApp` 持有共享 `probe_tx/probe_rx`、`probe_started: Vec<VideoCodec>`、`probe_done: Vec<VideoCodec>`；每个编码族至多启动一次线程，发送 `ProbeEvent::Version`（仅启动那一次）、`Backend { key, available }`、`Done(video)`。AV1 启动时探测的旧行为改为探测**当前恢复模板的编码族**（默认 H.264）。
+- `availability` 仍含全部 15 个后端，初始 Pending。`ProbeEvent::Backend` 的可用结果写入表，仅当 `b.video == self.template.video && selected_backend.is_none()` 才选它；后台结束的别族探测不能抢占。`Done(video)` 只在当前族时写加速日志、逐个列可用性并调用泛化 `log_encoder_info`。无可用时 `log_no_encoder_codec`；开始按钮检查 `codec_probe_done(video)`，没有后端用 `mb_no_encoder_msg {codec}`。
+- `Action::SelectTemplate(&'static OutputTemplate)`、`Action::SetProResProfile(ProResProfile)`；持久化 `save_now` 写 `output_template`/`prores_profile`。`SettingsRecord.to_map` 与 `SavedState::from_map` 已覆盖并测试。
+- 侧栏：顶部卡命中区 `template_card`，整卡可点、可聚焦、hover/cursor/focus 环；打开时下一帧才绘制浮层避免同一击选中行。右上角箭头由 `template_card_chevron_rect(card)` 固定在卡内右侧留白 16px 处，说明文字在箭头左侧留 5px，长翻译只向左扩展，不再压住卡片右边框。浮层 `egui::Area` Foreground + `Frame` `raised`/`line_strong`/radius8/popup_shadow，宽同卡；`TEMPLATE_MENU_*` 定义层级节奏：24px 分组标题在内部 12px 文本边线，32px 选项行是左右各内缩 12px 的独立胶囊，标题与选项间距 26px（标签在行左 +26px），组间额外留 6px，上方留白大于下方。标题 semibold 11px `muted`，当前组用 `accent_text`；当前行 amber tint + amber border + 前导槽内手绘 1.8px `accent_text` 勾；唯一键盘/悬停高亮用中性 `raised_hover` + `line_strong` 边框，绝不再用第二套 amber 边框，避免两个“选中”同时出现。`template_menu_highlight` 记高亮索引；Down/Up 环绕、Enter/Space 选定、Esc/Tab 或外部 press 关闭；菜单打开时卡片不再抢 Enter/Space。鼠标点击行仍发 `SelectTemplate`；只有指针本帧真实移动且悬停在行上才把高亮交给该行，指针停在某行不会阻断方向键。
+- **标签与推荐（2026-12-21 用户设计返工）**：红卡不再画 `icons::arrow_right` 或把编码/封装拆成大小两段，也不再显示 `target_summary_*` 副标题。`template_choice_label(template)` 生成唯一展示文本：`template.label()`（编码 + 空格 + 封装，如 `H.264 MP4`），仅 `recommended` 项末尾追加一个空格和真实 emoji `👍`。浮层行同样只画这一个标签，右侧不再画音频编码/码率/PCM 位深；`tip_template` 文案改为只提视频编码与封装，旧的 `target_codec_desc`/`target_summary_lossy`/`target_summary_pcm` 键已删除。红卡主行统一用 `theme::font_display(26.0)`、`label_text`，中心在卡顶 +39px；右上微标签和卡内下拉箭头不变，卡高仍 68px、侧栏其余节奏不变。`theme::install_fonts` 额外加载 Windows `seguiemj.ttf`，把 `segoe_emoji` 作为 proportional/semibold/display/mono 各族的最后后备；epaint 0.38 的 `color_fonts` 已由 system-fonts 路径启用，会按彩色 COLR 位图绘制，勿把它误当作可着色的单色轮廓字。音频编码与码率能力保留在引擎和日志，不在红卡/浮层/侧栏作为设置展示。
+- 侧栏高度 `sidebar_content_height` 按 `backends_for(video).count()` 与 ProRes 61px 网格动态算；编码器行仅当前族；`knob_summary_for` 为各族出摘要；ProRes 网格 ID `("seg_prores", profile.key())`，发 `SetProResProfile`。其余分辨率/文件名/并行/保存控件交互未改；两类控件下方的正常说明句已在后续返工中删除，`active` 六元组 `(template.id, backend_key, quality, prores_profile, resolution, file_name_mode)` 控制下批徽标。
+- **侧栏再精简（2026-12-21 用户截图指示）**：删除分辨率轨道下的全部正常说明（Source 的「跟随源文件（保持原尺寸，不缩放）」及缩放选项的「只缩小，不放大 · 保持宽高比」）和文件名轨道下的正常说明（Original 的动态扩展名句、RandomSuffix 的「主名后加连字符和 4 位随机小写字母」）；`resolution_desc`、`file_name_desc_random_suffix`、`file_name_desc_original_ext` 三个 i18n 键删除。`log_resolution_source` 仍用于技术日志，不删。只有 `name_blocked` 时保留 12px `accent_text` 强制随机后缀警告。两段正常状态都从「底边 +6 → 画说明 → +16+14」改为「底边 +12」直接进入下一节，`sidebar_content_height` 同步按 `original_file_name_blocked()` 分支；默认布局每处净收紧18px、下游整体上移36px，警告状态仍保留说明行高度。质量轨道下的说明保持原样。编码器行新增 `Backend::speed_note()`，匹配表仅 `h264_cpu` → `Some("low speed")`；UI 用 `painter.text` 返回的实际标签矩形，在其右 8px 画 11px `faint`（不可用时 `disabled`）小字，右侧就绪状态不动。其余14个后端返回 `None`；探测、顺序、编码参数完全不受影响。
+- i18n 新增输出模板/日志/ProRes 描述等键，中英日占位符一致；`tip_template` 仅描述编码与封装；`log_finalizing` 改 `{container}`，`finalizing_container` 给运行行；`log_start` 加 `{target}`；`tagline` 改中性。日志里的模板名随 `label()` 变成无箭头短语；底层 ffmpeg 日志仍如实列出实际音频参数。产品名与日志窗标题未改。
+
+### 验证记录（本机，Windows 11，自带 gyan.dev ffmpeg 9.1-essentials）
+
+- `cargo test --offline --locked`：默认 **114 项通过**（lib 36、core 65、formats_core 12、formats_e2e 纯参数 1；二进制入口 0；另有 7 项 ignored：pause_resume 3 + formats_e2e 4）。`app::template_picker_layout_tests` 有 3 项：推荐 emoji 只跟在四个推荐模板的封装后、非推荐六项不含它；284/300/420px 不同卡宽下整个下拉箭头盒及两侧留白都在红卡内；大分类到小项有至少 24px 的明确内缩、前导勾槽不压标签、标题上方留白大于下方。`tests/formats_core.rs` 新增推荐名单与纯标签测试：恰好 `h264-mp4`/`hevc-mp4`/`av1-mp4`/`vp9-mkv` 带推荐；每个 `label()` 等于 `视频编码 + 空格 + 封装`，无 `→`/`->`，且不含 AAC/Opus/PCM/kbps；默认标签断言改为 `H.264 MP4`。后端分组测试同时断言全部 15 个后端中只有 `("h264_cpu", "low speed")` 返回速度提示；侧栏删句后默认测试仍为 114 项全部通过（36+65+12+1）。原有 AV1 逐字节参数、命名、设置、更新器、布局测试不改断言通过；仅更新了 `SettingsRecord` 字面量新增字段、`.part` 后缀断言、pause_resume 测试 Job 显式锁 AV1 模板。
+- `cargo test --offline --locked --test formats_e2e -- --ignored --nocapture --test-threads=1`：
+  - 10 秒 160×90 24fps 有声源（跨 8 秒分段，真实 concat 多段）走全部 10 模板 CPU 路径全部成功、全解码无错：h264-mp4/h264-mkv `h264 (High)`，hevc-mp4/hevc-mkv `hevc (Main)`，av1-* `av1 (libaom-av1)`，vp9-* `vp9 (Profile 0)`，prores-mov `prores (HQ)`；AAC/Opus/`pcm_s24le (in24)` 与容器字节 DocType（webm/matroska）逐项核对。日志样本：h264-mp4 0.4s 320884B；h264-mkv 0.5s；hevc-mp4 0.6s；hevc-mkv 0.7s；av1-mp4 4.1s；av1-mkv 3.2s；av1-webm 3.1s；vp9-webm 1.3s；vp9-mkv 1.1s；prores-mov 0.3s 4,071,187B（小分辨率合成源，实际大分辨率文件按帧内码率大幅增长）。
+  - 仅视频 2 秒源：h264-mp4、vp9-webm、prores-mov 均无音频流、成功。
+  - 2 秒有声源六种 ProRes：Proxy/LT/422/422 HQ 解码 `yuv422p10le` 且 profile 标记 apco/apcs/apcn/apch；4444/4444 XQ 解码 `yuv444p12le`（ap4h/ap4x）。
+  - 硬件测试：`h264_nvenc`、`h264_amf`、`hevc_nvenc`、`hevc_amf`、`av1_nvenc`、`av1_amf`、`av1_qsv` 本机真实试跑不可用，按要求跳过；**`h264_qsv`（默认模板首选择）与 `hevc_qsv` 实际走完整音频+分段+装配+解码成功**。
+- `cargo test --offline --locked --test pause_resume -- --ignored --nocapture --test-threads=1`：3 项全过（25.19s），AV1 暂停/继续/冻结丢弃与清理未回归。
+- 历史轮次（旧箭头/音频标签，已被下方最终返工取代）：调试 GUI（隔离 `AV1BC_CONFIG`、debug exe）首轮实拍默认 H.264 → MP4；H.264 行 NVIDIA/AMD 不可用、Intel QSV 就绪并自动选中、CPU libx264 就绪；打开模板菜单见十行按用户指定顺序及音频标签；鼠标选 ProRes→MOV 见单行 prores_ks 就绪、六档网格默认 422 HQ、PCM 24-bit 与 `.mov` 文件名说明；方向键上移高亮、Enter 切到 VP9→MKV 后见 libvpx-vp9 就绪、CRF31 摘要、Opus 128 kbps、`.mkv` 说明。
+- 历史轮次：模板浮层排版返工后逐张检查 1222×952 实拍：浅色中文默认与打开、浅色英文打开、深色英文关上/打开；红卡右上「输出模板」与上/下箭头完全在卡内，英文较长标签仍与主行分开。浮层中分组标题与选项标签一眼可辨：标题贴外线，选项胶囊内缩且选中带勾；浅色与深色下都只有当前行是琥珀色，方向键移到非当前行时是克制的暖中性高亮，不会误认成两个选中。实际按键 Down 七次把高亮从 H.264→MP4 移到 VP9→WebM，Enter 选定后红卡、编码器、质量摘要、Opus 128 kbps、`.webm` 说明同步更新；随后鼠标点 ProRes→MOV 仍能正常切换出 prores_ks 与六档网格。未在 1040×660 最小尺寸重新实拍（浮层内容高度 476px，按最小窗口几何仍能容纳）；未做版本升级/在线更新端到端，产品名未改。
+- **最终文案/推荐返工（2026-12-21，源码最终版隔离 debug 实拍）**：去掉`编码 → 封装`连线与所有展示音频后，在 1222×952 逐张检查：浅色中文默认红卡 `H.264 MP4 👍`、打开菜单十项；浅色英文默认卡与打开菜单；鼠标点 VP9 MKV 后红卡变 `VP9 MKV 👍`、编码器切 libvpx-vp9、文件名说明 `.mkv`；再点 H.264 MKV 后红卡只写 `H.264 MKV`、无 👍；深色英文打开菜单与选中 H.264 MP4 后红卡也清晰。真实 Segoe UI Emoji 彩色字形在浅/深主题、红卡 26px 与菜单 13px 中都正常出图（非缺字方框、非单色线稿）；红卡与浮层无任何音频编码/码率/位深文案。逐项核对菜单里 👍 只出现在 H.264 MP4、H.265 MP4、AV1 MP4、VP9 MKV 后，其余六项无标记。`cargo build --release --offline --locked --features bundled` 成功（26.09s），`target/release/av1_batch_converter.exe` 118,377,472 字节；未替换 `dist/` 或 `update.json`。未重跑真实编码（仅展示层与字体后备变更，编码注册/参数测试全部通过）；未在 1040×660 实拍，产品名未改。
+- **侧栏删句与 `low speed`（2026-12-21，隔离 `AV1BC_CONFIG` 的最终 debug 构建，1222×952）**：用 H.264 MKV、原始分辨率、加4位字母随机后缀、并发3、浅色中文启动；实拍箭头所指两句均已消失，分辨率轨道下直接接「文件名配置」，文件名轨道下直接接「同时转换」，无空行残留；质量下「均衡 · 默认」仍在。 `CPU (libx264)` 未选中时行内显示 `CPU (libx264)  low speed`，右侧仍是「就绪」；鼠标点选后标签 semibold、整行琥珀选中，`low speed` 仍紧随标签且右侧「就绪」不重叠。切深色并切英文后选中 CPU 行显示 `CPU (libx264)  low speed` + `Ready`，完整可读；点 4K 后标题右出现 `≤ 3840 × 2160` 且轨道下仍无说明，点 Original name 后同样无说明。强制随机后缀警告分支未在 GUI 触发（需同目录未完成源），代码保留原样式与高度；产品不涉及新编码行为。`cargo build --release --offline --locked --features bundled` 成功（30.42s），`target/release/av1_batch_converter.exe` 118,376,960 字节；`dist/` 与 `update.json` 仍未替换。
+
 ## 设置
 
-`%APPDATA%\av1_batch_converter.json`（或环境变量 `AV1BC_CONFIG` 指定的路径）保存 `output_dir`、`concurrency`、`encoder`、`quality`、`resolution`、`file_name_mode`（旧设置缺省为 `original`）、`language`、`theme`。写入先 `.tmp` 再改名。加载时数字钳制到合法范围，损坏或未知值回退默认；保存的输出目录必须仍存在，否则用 `%USERPROFILE%\Videos`。编码器与旧版一样不跨重启恢复，而是每次启动重新探测后自动选择第一个可用项。界面中的输出路径输入有 550 ms 防抖保存。
+`%APPDATA%\av1_batch_converter.json`（或环境变量 `AV1BC_CONFIG` 指定的路径）保存 `output_dir`、`concurrency`、`encoder`、`quality`、`resolution`、`file_name_mode`（旧设置缺省为 `original`）、`output_template`（多格式分支新增；缺省/旧配置回落 `h264-mp4`）、`prores_profile`（新增；缺省 `422_hq`）、`language`、`theme`。写入先 `.tmp` 再改名。加载时数字钳制到合法范围，损坏或未知值回退默认；保存的输出目录必须仍存在，否则用 `%USERPROFILE%\Videos`。编码器与旧版一样不跨重启恢复，而是每次启动重新探测后自动选择第一个可用项。界面中的输出路径输入有 550 ms 防抖保存。
 
 ## 版本清单与发布
 

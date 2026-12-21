@@ -1,8 +1,8 @@
 //! The batch engine: whole-batch, in-session pause by freezing FFmpeg children.
 //!
-//! Each task encodes AAC once, then video through FFmpeg's standard segment
-//! muxer, and finally stream-copies the segments plus audio into the public
-//! MP4. Pause does not ask FFmpeg to flush or close anything: it suspends the
+//! Each task encodes its template's audio once, then video through FFmpeg's
+//! standard segment muxer, and finally stream-copies the segments plus audio
+//! into the template's public container. Pause does not ask FFmpeg to flush or close anything: it suspends the
 //! live encoder processes and every worker waits before it may start another
 //! child. Resume unfreezes those same processes, so encoder state, buffered
 //! frames and progress stay intact. Stop terminates the children and discards
@@ -21,11 +21,11 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::ffmpeg::{
-    audio_command, command_with_no_window, finalize_command, parse_media_banner, parse_segment_list,
-    video_run_command, MediaInfo,
+    audio_command_for, command_with_no_window, finalize_command_for, parse_media_banner, parse_segment_list,
+    video_run_command_for, MediaInfo,
 };
+use crate::formats::{build_video_args_for, FileNameMode, OutputTemplate, ProResProfile, Quality, Resolution};
 use crate::naming;
-use crate::presets::{build_video_args, FileNameMode, Quality, Resolution};
 use crate::progress::ProgressTracker;
 
 /// Settings latched when a batch starts; changing pickers mid-batch only
@@ -35,7 +35,13 @@ pub struct BatchJob {
     pub batch_id: u64,
     pub ffmpeg: String,
     pub backend_key: String,
+    /// Output template latched for the whole batch: video codec, container and
+    /// audio codec. Drives extension, audio pass, segments and final muxer.
+    pub template: &'static OutputTemplate,
     pub quality: Quality,
+    /// ProRes profile latched alongside the lossy quality tier. Only consulted
+    /// when the template's video codec is ProRes.
+    pub prores_profile: ProResProfile,
     pub resolution: Resolution,
     /// Latched filename mode; only needed if a finished output loses its
     /// planned name at publish time and must choose a fresh destination.
@@ -70,8 +76,8 @@ pub enum FileOutcome {
 pub enum WorkerEvent {
     FileStarted { batch_id: u64, idx: usize },
     FileProgress { batch_id: u64, idx: usize, pct: Option<f64>, eta: Option<f64>, position: f64 },
-    /// The video is complete and FFmpeg is assembling the final MP4. The task
-    /// is not done until it is published and a `Done` outcome arrives.
+    /// The video is complete and FFmpeg is assembling the final container.
+    /// The task is not done until it is published and a `Done` outcome arrives.
     FileFinalizing { batch_id: u64, idx: usize },
     FileFinished { batch_id: u64, idx: usize, outcome: FileOutcome },
     AllFinished { batch_id: u64, stopped: bool },
@@ -422,7 +428,7 @@ fn task_for(shared: &Arc<Shared>, slot: usize) -> Task {
 /// The returned receiver yields events until `AllFinished`.
 pub fn spawn_batch(job: BatchJob) -> (BatchControl, Receiver<WorkerEvent>) {
     let (tx, rx) = mpsc::channel();
-    let video_args = build_video_args(&job.backend_key, job.quality, job.resolution);
+    let video_args = build_video_args_for(&job.backend_key, job.quality, job.prores_profile, job.resolution);
     let uid = now_uid();
     let work_root = work_root(&job.output_dir, &uid);
     let order: Vec<usize> = (0..job.sources.len()).collect();
@@ -451,8 +457,8 @@ pub fn spawn_batch(job: BatchJob) -> (BatchControl, Receiver<WorkerEvent>) {
             let _ = handle.join();
         }
         // Every worker has joined, so no child needs the workspace any more.
-        // Only our private work root and the .av1part files it names are
-        // removed; published outputs and user files are untouched.
+        // Only our private work root and the unfinished work files it names
+        // are removed; published outputs and user files are untouched.
         let _ = fs::remove_dir_all(&shared.work_root);
         let base = hidden_work_base(&shared.job.output_dir);
         let _ = fs::remove_dir(base.join("work"));
@@ -638,8 +644,8 @@ fn closed_parts(list_path: &Path, run_dir: &Path, run_name: &str) -> Vec<ClosedP
     parts
 }
 
-/// Encode one file: probe, AAC once if present, video, lossless assembly and
-/// publish. A frozen child simply stops producing output; its blocking reader
+/// Encode one file: probe, template audio once if present, video, lossless
+/// assembly and publish. A frozen child simply stops producing output; its blocking reader
 /// and wait calls resume where they were, so there is no special paused path.
 fn run_one(shared: &Arc<Shared>, slot: usize) {
     let batch_id = shared.job.batch_id;
@@ -654,10 +660,11 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
         fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
         return;
     }
-    let audio_path = task.work_dir.join("audio.m4a");
+    let audio = shared.job.template.audio;
+    let audio_path = task.work_dir.join(format!("audio.{}", audio.work_extension()));
 
     // One input scan supplies both duration and whether an audio pass is
-    // needed. Video-only sources are valid and skip AAC completely.
+    // needed. Video-only sources are valid and skip audio completely.
     let info = probe_tracked(shared, &task.source);
     if shared.mode.load(Ordering::SeqCst) == MODE_STOP {
         canceled(shared, &task);
@@ -668,7 +675,13 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
 
     // ---------------------------------------------------------- audio once
     if !audio_absent {
-        let args = audio_command(&shared.job.ffmpeg, &task.source, shared.job.quality, &audio_path.to_string_lossy());
+        let args = audio_command_for(
+            &shared.job.ffmpeg,
+            &task.source,
+            audio,
+            shared.job.quality,
+            &audio_path.to_string_lossy(),
+        );
         let mut cmd = command_with_no_window(&args[0]);
         cmd.args(&args[1..]);
         cmd.current_dir(&task.work_dir);
@@ -714,13 +727,14 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
         return;
     }
     let list_path = run_dir.join("list.csv");
-    let args = video_run_command(
+    let args = video_run_command_for(
         &shared.job.ffmpeg,
         &task.source,
         &shared.video_args,
         None,
         &run_dir.to_string_lossy(),
         &list_path.to_string_lossy(),
+        shared.job.template.video,
     );
     let mut cmd = command_with_no_window(&args[0]);
     cmd.args(&args[1..]);
@@ -852,11 +866,12 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
     }
     let _ = fs::remove_file(&task.work_path);
     let audio_for_output = if audio_absent { None } else { Some(audio_path.to_string_lossy().into_owned()) };
-    let args = finalize_command(
+    let args = finalize_command_for(
         &shared.job.ffmpeg,
         &concat_path.to_string_lossy(),
         audio_for_output.as_deref(),
         &task.work_path,
+        shared.job.template.container,
     );
     let mut cmd = command_with_no_window(&args[0]);
     cmd.args(&args[1..]);
@@ -906,7 +921,13 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
         let Some(name) = Path::new(&actual_final).file_name().map(|n| n.to_string_lossy().into_owned()) else { break };
         let parent = Path::new(&actual_final).parent().map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from(&shared.job.output_dir));
         let planned_name = Path::new(&task.final_path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or(name);
-        let (next_final, _) = naming::next_free_output_path(&parent, &planned_name, &task.source, shared.job.file_name_mode);
+        let (next_final, _) = naming::next_free_output_path_for(
+            &parent,
+            &planned_name,
+            &task.source,
+            shared.job.file_name_mode,
+            shared.job.template.extension(),
+        );
         actual_final = next_final.to_string_lossy().into_owned();
         published = publish_finished(Path::new(&task.work_path), &next_final);
     }

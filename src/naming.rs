@@ -1,10 +1,14 @@
 //! Output naming rules. A source file is never a destination, and an existing
 //! finished file is never overwritten.
 //!
-//! Two user-facing modes live here:
-//! - `Original`: `<source base>.mp4` (the container extension changes to MP4,
-//!   but the main name is kept; no `.av1` is inserted).
-//! - `RandomSuffix`: `<source base>-<four lowercase ASCII letters>.mp4`.
+//! Two user-facing modes live here, both taking the extension from the chosen
+//! output template:
+//! - `Original`: `<source base><template extension>` (the extension changes to
+//!   the target container, but the main name is kept; no codec tag is inserted).
+//! - `RandomSuffix`: `<source base>-<four lowercase ASCII letters><ext>`.
+//!
+//! The extension-less wrappers (`original_output_name`, `plan_outputs`, ...)
+//! default to `.mp4` and preserve the 1.0.4 AV1→MP4 behaviour.
 //!
 //! If the output folder is also the source folder of any unfinished task,
 //! Original is unsafe and the effective mode is forced to RandomSuffix. The
@@ -19,7 +23,8 @@ use std::path::{Path, PathBuf};
 use crate::presets::FileNameMode;
 
 pub const OUTPUT_EXT: &str = ".mp4";
-pub const PART_SUFFIX: &str = ".av1part";
+/// Neutral suffix for unfinished work files, whatever their final container.
+pub const PART_SUFFIX: &str = ".part";
 pub const RANDOM_SUFFIX_LEN: usize = 4;
 const SUFFIX_ALPHABET: &[u8; 26] = b"abcdefghijklmnopqrstuvwxyz";
 /// 26 * 9 = 234. Accepting bytes below this and taking modulo 26 gives every
@@ -66,15 +71,26 @@ pub fn output_base_name(source: &str) -> String {
     split_ext(&name).0.to_string()
 }
 
-/// Mode 1: keep the main file name and write a normal MP4.
-/// `ep1.mp4` -> `ep1.mp4`, `ep1.mkv` -> `ep1.mp4`.
-pub fn original_output_name(source: &str) -> String {
-    format!("{}{OUTPUT_EXT}", output_base_name(source))
+/// Mode 1 with an explicit template extension:
+/// `ep1.mkv` -> `ep1<ext>`.
+pub fn original_output_name_with_ext(source: &str, ext: &str) -> String {
+    format!("{}{ext}", output_base_name(source))
 }
 
-/// Mode 2: main file name, a fixed hyphen, four letters and `.mp4`.
+/// Mode 2 with an explicit template extension.
+pub fn suffixed_output_name_with_ext(source: &str, suffix: &str, ext: &str) -> String {
+    format!("{}-{suffix}{ext}", output_base_name(source))
+}
+
+/// Mode 1 default: keep the main file name and write a normal MP4.
+/// `ep1.mp4` -> `ep1.mp4`, `ep1.mkv` -> `ep1.mp4`.
+pub fn original_output_name(source: &str) -> String {
+    original_output_name_with_ext(source, OUTPUT_EXT)
+}
+
+/// Mode 2 default: main file name, a fixed hyphen, four letters and `.mp4`.
 pub fn suffixed_output_name(source: &str, suffix: &str) -> String {
-    format!("{}-{suffix}{OUTPUT_EXT}", output_base_name(source))
+    suffixed_output_name_with_ext(source, suffix, OUTPUT_EXT)
 }
 
 fn suffix_from_bytes(bytes: &[u8]) -> String {
@@ -109,7 +125,7 @@ fn os_append(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(s)
 }
 
-/// A free `<final>.av1part` (or `<final> (2).av1part`) to encode into.
+/// A free `<final>.part` (or `<final> (2).part`) to encode into.
 pub fn unique_work_path(final_path: &Path) -> PathBuf {
     let raw = final_path.to_string_lossy();
     let (stem, ext) = split_ext(&raw);
@@ -123,7 +139,7 @@ pub fn unique_work_path(final_path: &Path) -> PathBuf {
 }
 
 /// Original-name collision rule: `(2)`, `(3)`, … Existing files are never
-/// replaced; the writing path is always a distinct `.av1part`.
+/// replaced; the writing path is always a distinct `.part`.
 pub fn unique_output_path(output_dir: &Path, name: &str) -> (PathBuf, PathBuf) {
     let (stem, ext) = split_ext(name);
     let mut candidate = name.to_string();
@@ -191,10 +207,11 @@ pub fn effective_file_name_mode(requested: FileNameMode, output_dir: &str, unfin
     }
 }
 
-fn plan_outputs_with<F: FnMut() -> String>(
+fn plan_outputs_with_ext<F: FnMut() -> String>(
     sources: &[String],
     output_dir: &str,
     requested: FileNameMode,
+    ext: &str,
     mut next_suffix: F,
 ) -> Vec<(String, String)> {
     let mode = effective_file_name_mode(requested, output_dir, sources);
@@ -220,7 +237,7 @@ fn plan_outputs_with<F: FnMut() -> String>(
         let is_taken = |name: &str| used.contains(&name.to_lowercase()) || taken.map(|t| t.contains(&name.to_lowercase())).unwrap_or(false);
         let candidate = match mode {
             FileNameMode::Original => {
-                let base = original_output_name(source);
+                let base = original_output_name_with_ext(source, ext);
                 let (stem, ext) = split_ext(&base);
                 let (stem, ext) = (stem.to_string(), ext.to_string());
                 let mut candidate = base;
@@ -232,7 +249,7 @@ fn plan_outputs_with<F: FnMut() -> String>(
                 candidate
             }
             FileNameMode::RandomSuffix => loop {
-                let candidate = suffixed_output_name(source, &next_suffix());
+                let candidate = suffixed_output_name_with_ext(source, &next_suffix(), ext);
                 if !is_taken(&candidate) {
                     break candidate;
                 }
@@ -244,29 +261,56 @@ fn plan_outputs_with<F: FnMut() -> String>(
     planned
 }
 
-/// Map each unfinished source to its final destination before a batch starts.
-/// The whole batch uses one effective mode: if ANY source shares the output
-/// folder, Original is disabled for every task in that plan. Rerolling on a
-/// random collision is deterministic with respect to existing files and the
-/// names already reserved in this batch; it never replaces a file.
+/// Test-only deterministic helper for the default `.mp4` extension.
+#[cfg(test)]
+fn plan_outputs_with<F: FnMut() -> String>(
+    sources: &[String],
+    output_dir: &str,
+    requested: FileNameMode,
+    next_suffix: F,
+) -> Vec<(String, String)> {
+    plan_outputs_with_ext(sources, output_dir, requested, OUTPUT_EXT, next_suffix)
+}
+
+/// Map each unfinished source to its final destination before a batch starts,
+/// using the chosen template's extension. The whole batch uses one effective
+/// mode: if ANY source shares the output folder, Original is disabled for
+/// every task in that plan. Existing files are never replaced.
+pub fn plan_outputs_for(sources: &[String], output_dir: &str, requested: FileNameMode, ext: &str) -> Vec<(String, String)> {
+    plan_outputs_with_ext(sources, output_dir, requested, ext, random_suffix)
+}
+
+/// Default `.mp4` planner kept for existing callers and tests.
 pub fn plan_outputs(sources: &[String], output_dir: &str, requested: FileNameMode) -> Vec<(String, String)> {
-    plan_outputs_with(sources, output_dir, requested, random_suffix)
+    plan_outputs_for(sources, output_dir, requested, OUTPUT_EXT)
 }
 
 /// Pick the next free destination when a finished file lost its planned name
-/// to an external file. Original mode numbers `(2)`, `(3)`; RandomSuffix mode
-/// keeps the base name and draws a fresh four-letter suffix instead.
-pub fn next_free_output_path(output_dir: &Path, planned_name: &str, source: &str, mode: FileNameMode) -> (PathBuf, PathBuf) {
+/// to an external file, for the batch's template extension. Original mode
+/// numbers `(2)`, `(3)`; RandomSuffix mode keeps the base name and draws a
+/// fresh four-letter suffix instead.
+pub fn next_free_output_path_for(
+    output_dir: &Path,
+    planned_name: &str,
+    source: &str,
+    mode: FileNameMode,
+    ext: &str,
+) -> (PathBuf, PathBuf) {
     match mode {
         FileNameMode::Original => unique_output_path(output_dir, planned_name),
         FileNameMode::RandomSuffix => loop {
-            let final_path = output_dir.join(suffixed_output_name(source, &random_suffix()));
+            let final_path = output_dir.join(suffixed_output_name_with_ext(source, &random_suffix(), ext));
             if !final_path.exists() {
                 let work = unique_work_path(&final_path);
                 return (final_path, work);
             }
         },
     }
+}
+
+/// Default `.mp4` late-publish helper, preserved for existing tests.
+pub fn next_free_output_path(output_dir: &Path, planned_name: &str, source: &str, mode: FileNameMode) -> (PathBuf, PathBuf) {
+    next_free_output_path_for(output_dir, planned_name, source, mode, OUTPUT_EXT)
 }
 
 #[cfg(test)]

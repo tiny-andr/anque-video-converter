@@ -464,9 +464,10 @@ fn work_name_never_collides_with_final() {
     let first = unique_work_path(&final_path);
     touch(&first);
     let second = unique_work_path(&final_path);
-    assert!(second.to_string_lossy().ends_with(".av1part"));
+    assert!(second.to_string_lossy().ends_with(PART_SUFFIX));
+    assert_eq!(PART_SUFFIX, ".part");
     assert_ne!(second, first);
-    assert!(second.to_string_lossy().contains("ep (2).mp4.av1part"));
+    assert!(second.to_string_lossy().contains(&format!("ep (2).mp4{PART_SUFFIX}")));
 }
 
 // ------------------------------------------------------------------ settings
@@ -553,13 +554,19 @@ fn settings_record_persists_the_filename_mode() {
         quality: Quality::Medium,
         resolution: Resolution::Source,
         file_name_mode: FileNameMode::RandomSuffix,
+        output_template: "av1-webm",
+        prores_profile: ProResProfile::Four4444,
         language: "zh",
         theme: "dark",
     };
     let map = rec.to_map();
     assert_eq!(map.get("file_name_mode"), Some(&json!("random_suffix")));
+    assert_eq!(map.get("output_template"), Some(&json!("av1-webm")));
+    assert_eq!(map.get("prores_profile"), Some(&json!("4444")));
     let restored = SavedState::from_map(&map);
     assert_eq!(restored.file_name_mode, FileNameMode::RandomSuffix);
+    assert_eq!(restored.output_template.id, "av1-webm");
+    assert_eq!(restored.prores_profile, ProResProfile::Four4444);
 }
 
 #[test]

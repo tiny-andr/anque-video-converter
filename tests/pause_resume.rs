@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use av1_batch_converter::presets::{FileNameMode, Quality, Resolution};
+use av1_batch_converter::formats::{template_by_id, FileNameMode, ProResProfile, Quality, Resolution};
 use av1_batch_converter::worker::{self, BatchJob, FileOutcome, WorkerEvent};
 
 static N: AtomicU32 = AtomicU32::new(0);
@@ -40,7 +40,9 @@ fn job(batch_id: u64, ff: &str, source: &Path, out_dir: &Path, final_path: &Path
         batch_id,
         ffmpeg: ff.to_string(),
         backend_key: "cpu_aom".into(),
+        template: template_by_id("av1-mp4").expect("AV1→MP4 template"),
         quality: Quality::Medium,
+        prores_profile: ProResProfile::DEFAULT,
         resolution: Resolution::Source,
         file_name_mode: FileNameMode::Original,
         concurrency: 1,
@@ -206,7 +208,7 @@ fn freeze_stops_live_encoder_and_resume_continues_same_process_to_complete_file(
         assert!(burned < 0.03, "frozen process kept consuming CPU: {burned:.3}s");
     }
     assert!(!final_path.exists(), "partial paused work must not be published");
-    assert!(!out_dir.join("clip.mp4.av1part").exists(), "no partial final container may exist yet");
+    assert!(!out_dir.join("clip.mp4.part").exists(), "no partial final container may exist yet");
 
     let t1 = Instant::now();
     control.resume().expect("the same live FFmpeg can be unfrozen");
@@ -241,7 +243,7 @@ fn freeze_stops_live_encoder_and_resume_continues_same_process_to_complete_file(
     drop(control);
     assert!(final_path.is_file());
     assert!(!out_dir.join(".av1-batch-converter").exists(), "finished work tree cleaned");
-    assert!(!out_dir.join("clip.mp4.av1part").exists());
+    assert!(!out_dir.join("clip.mp4.part").exists());
     validate_video(&final_path, &ff, "00:00:24.00", "frame=  720", true);
 
     let _ = fs::remove_dir_all(&dir);
@@ -324,7 +326,7 @@ fn short_seven_second_video_without_checkpoint_pauses_and_resumes_in_place() {
     drop(control);
     assert!(final_path.is_file());
     assert!(!out_dir.join(".av1-batch-converter").exists());
-    assert!(!out_dir.join("short.mp4.av1part").exists());
+    assert!(!out_dir.join("short.mp4.part").exists());
     validate_video(&final_path, &ff, "00:00:07.00", "frame=  210", false);
 
     let _ = fs::remove_dir_all(&dir);
@@ -380,7 +382,7 @@ fn dropping_control_while_paused_terminates_the_frozen_encoder_and_cleans_up() {
     }
     assert!(canceled, "frozen encoder should be reported as canceled");
     assert!(!final_path.exists(), "stopped work must never publish output");
-    assert!(!out_dir.join("never published.mp4.av1part").exists());
+    assert!(!out_dir.join("never published.mp4.part").exists());
     assert!(!out_dir.join(".av1-batch-converter").exists(), "stopped work tree cleaned");
     #[cfg(windows)]
     for pid in pids {
