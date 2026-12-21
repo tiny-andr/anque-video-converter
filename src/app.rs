@@ -133,7 +133,7 @@ impl LogLine {
 /// Native viewport id for the floating conversion log. It is a real top-level
 /// OS window owned by the same event loop, not an egui panel in the main UI.
 fn log_viewport_id() -> egui::ViewportId {
-    egui::ViewportId::from_hash_of("av1-batch-converter.log-window")
+    egui::ViewportId::from_hash_of("anque-video-converter.log-window")
 }
 
 const LOG_WINDOW_SIZE: [f32; 2] = [920.0, 560.0];
@@ -2298,8 +2298,8 @@ impl ConverterApp {
 
         let wx = logo_rect.right() + 13.0;
         let word_font = theme::font_display(21.0);
-        let r1 = painter.text(pos2(wx, cy - 7.0), Align2::LEFT_CENTER, "AV1", word_font.clone(), p.accent_text);
-        let r2 = painter.text(pos2(r1.right(), cy - 7.0), Align2::LEFT_CENTER, " Batch Converter", word_font, p.text);
+        let r1 = painter.text(pos2(wx, cy - 7.0), Align2::LEFT_CENTER, "Anque", word_font.clone(), p.accent_text);
+        let r2 = painter.text(pos2(r1.right(), cy - 7.0), Align2::LEFT_CENTER, " Video Converter", word_font, p.text);
         painter.text(pos2(wx + 1.0, cy + 11.5), Align2::LEFT_CENTER, tr(lang, "tagline"), theme::font(11.5), p.muted);
         self.draw_header_update(ui, &painter, r2.right(), cy - 7.0, actions);
 

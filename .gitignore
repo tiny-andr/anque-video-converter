@@ -14,7 +14,7 @@ __pycache__/
 # Deliberately no root-level *_shot*.png patterns: stray screenshots in the
 # repo root must show up as untracked so they get cleaned, not hidden.
 tmp/
-av1_batch_converter.json
+anque_video_converter.json
 
 # Local code index (codegraph); never part of the repository.
 .codegraph/

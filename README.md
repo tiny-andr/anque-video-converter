@@ -1,10 +1,10 @@
-# AV1 Batch Converter
+# Anque Video Converter
 
 **English** | [简体中文](README.zh-CN.md) | [日本語](README.ja.md)
 
-A Windows desktop app that batch-converts videos to multiple output formats. Version 1.0.4 is the published native **Rust + egui** release; the current `multiple-encoding-formats` branch (unreleased, still version 1.0.4) adds multiple codecs, containers and an **Output template** picker, with **H.264/AVC + AAC + MP4** as the new default. Renaming the product is deferred.
+A Windows desktop app that batch-converts videos to multiple output formats. Version 1.0.4 is the published native **Rust + egui** release; the current `multiple-encoding-formats` branch (unreleased, still version 1.0.4) adds multiple codecs, containers and an **Output template** picker, with **H.264/AVC + AAC + MP4** as the new default. The product and repository are named **Anque Video Converter** / `anque-video-converter`.
 
-![AV1 Batch Converter, light theme](docs/screenshot-light-en.png)
+![Anque Video Converter, light theme](docs/screenshot-light-en.png)
 
 ## What it does
 
@@ -25,10 +25,10 @@ A Windows desktop app that batch-converts videos to multiple output formats. Ver
 ## Requirements
 
 - Windows 10 or 11 (x86_64).
-- No separate ffmpeg install is needed with the packaged release: ffmpeg is embedded inside `av1_batch_converter.exe`.
+- No separate ffmpeg install is needed with the packaged release: ffmpeg is embedded inside `anque_video_converter.exe`.
 - Hardware acceleration needs a GPU and driver that ffmpeg can drive. H.264/H.265 NVENC, AMF and QSV normally work on more machines than AV1 hardware encoding, which still needs recent hardware (for example RTX 40 series, RX 7000 series or Intel Arc). VP9 and ProRes use CPU software encoders only in this round; ProRes is an intra-frame mastering codec with very large files, intended for editing and finishing. Each codec has CPU backends when hardware is unavailable (libx264, libx265, libaom and so on, depending on the ffmpeg build).
 
-ffmpeg is resolved in this order: `ffmpeg\ffmpeg.exe` beside the app → the embedded copy → the development vendor folder → `ffmpeg.exe` on `PATH`. The embedded copy is unpacked once under `%LOCALAPPDATA%\av1-batch-converter\runtime\`.
+ffmpeg is resolved in this order: `ffmpeg\ffmpeg.exe` beside the app → the embedded copy → the development vendor folder → `ffmpeg.exe` on `PATH`. The embedded copy is unpacked once under `%LOCALAPPDATA%\anque-video-converter\runtime\`.
 
 ## Output and safety
 
@@ -47,14 +47,14 @@ The destination defaults to `%USERPROFILE%\Videos`; type or choose another folde
 - Every encode is written to a neutral private `<final>.part` work file first (`.av1part` in 1.0.4). Private video segments live in the hidden work folder; stream-copy assembly writes `<final><template extension>.part`, and only a complete encode is published to its final name. Publishing never replaces an existing file.
 - A failure or **Stop** removes the partial file. Canceled and not-yet-started items stay in the pending queue with the neutral **Pending** mark; failed attempts move to Completed as **Failed** (the error is kept there for inspection and retry). Successful rows in Completed are never submitted again by Start.
 - Settings are applied as a snapshot when **Start** is pressed. Changing encoder, quality, or resolution during a batch is allowed and is labelled **Next batch**; the running batch keeps its original parameters. The output folder planned for a new batch is latched when it starts; editing the destination mid-run applies to files added afterwards.
-- Media settings are chosen by the output template. The default is H.264/AVC video + AAC audio (still High 192, Medium 128, Low 96 kbps internally; audio quality is not shown in the interface) in faststart MP4; see above for the rest. Audio is encoded once per file (AAC to private M4A, Opus to Ogg, PCM to WAV) and only stream-copied at assembly. Video-only sources skip the audio pass for every template. MP4/MOV get faststart; MKV/WebM do not. Existing settings are still read from `%APPDATA%\av1_batch_converter.json`; new keys `output_template` and `prores_profile` are additive, and old configs without a template key fall back to H.264 MP4. A valid saved `output_template` is restored and tagged **Last used** on the card until you choose differently in the current session; a missing, corrupt or unknown value is only a fallback and carries no tag.
+- Media settings are chosen by the output template. The default is H.264/AVC video + AAC audio (still High 192, Medium 128, Low 96 kbps internally; audio quality is not shown in the interface) in faststart MP4; see above for the rest. Audio is encoded once per file (AAC to private M4A, Opus to Ogg, PCM to WAV) and only stream-copied at assembly. Video-only sources skip the audio pass for every template. MP4/MOV get faststart; MKV/WebM do not. Existing settings are still read from `%APPDATA%\anque_video_converter.json`; new keys `output_template` and `prores_profile` are additive, and old configs without a template key fall back to H.264 MP4. A valid saved `output_template` is restored and tagged **Last used** on the card until you choose differently in the current session; a missing, corrupt or unknown value is only a fallback and carries no tag.
 
 ## Version and updates
 
 The current release is shown beside the wordmark in the title bar (for example `v1.0.4`) and again beside **Output settings**. At launch the app reads a static version manifest in the background. When it offers a higher semantic version, an amber **Update v1.0.5 available** pill appears next to the version. Clicking it shows download percentage, installing and restarting states; the relaunched version then presents **Update installed**, the version transition, and the release notes for your language. A failure opens a result dialog with the technical detail and a retry action.
 
-- **A static JSON file, not the GitHub API.** The default feed is `https://raw.githubusercontent.com/tiny-andr/av1-batch-converter/main/update.json`, a plain file in this repository served by a static CDN — no REST/GraphQL API calls, API rate limits, tokens or account. See [DEVELOPMENT.md](DEVELOPMENT.md) for the schema, publishing checklist and self-hosted mirrors. Set `AV1BC_UPDATE_URL` at runtime to point at another feed, or `AV1BC_UPDATE_MANIFEST_URL` when compiling a custom default.
-- **Verified before it is installed.** The download streams into `%LOCALAPPDATA%\av1-batch-converter\updates\`; byte count, SHA-256 and the `MZ` header must match the manifest. The copy placed beside the app is hashed again, then the running exe is renamed aside and the new one takes its path. A launch failure restores the previous binary and deletes the report. On success the new process starts with a one-time hand-off report; the old process exits and backup/staging files are removed. A normal relaunch does not replay the dialog.
+- **A static JSON file, not the GitHub API.** The default feed is `https://raw.githubusercontent.com/tiny-andr/anque-video-converter/main/update.json`, a plain file in this repository served by a static CDN — no REST/GraphQL API calls, API rate limits, tokens or account. See [DEVELOPMENT.md](DEVELOPMENT.md) for the schema, publishing checklist and self-hosted mirrors. Set `ANQUE_UPDATE_URL` at runtime to point at another feed, or `ANQUE_UPDATE_MANIFEST_URL` when compiling a custom default.
+- **Verified before it is installed.** The download streams into `%LOCALAPPDATA%\anque-video-converter\updates\`; byte count, SHA-256 and the `MZ` header must match the manifest. The copy placed beside the app is hashed again, then the running exe is renamed aside and the new one takes its path. A launch failure restores the previous binary and deletes the report. On success the new process starts with a one-time hand-off report; the old process exits and backup/staging files are removed. A normal relaunch does not replay the dialog.
 - **Never interrupts an encode.** Clicking upgrade during a batch asks you to finish or stop it first; a new conversion cannot start while an update is being installed. Transport must be HTTPS (plain HTTP loopback is allowed only for local tests); every redirect is re-checked and cannot downgrade to insecure HTTP.
 - **Folder permission and privacy.** The app's own folder must be writable by the current user. In a protected location such as `Program Files` installation fails cleanly and the current build is untouched. Update requests carry only a generic `User-Agent`; no settings, filenames, device identifiers, uploads, telemetry, accounts or paid features are involved.
 
@@ -86,7 +86,7 @@ cargo run --release --features bundled
 
 - `--features bundled` embeds `vendor\ffmpeg\ffmpeg.exe` into the executable. The fetch script downloads a pinned release and verifies its SHA-256.
 - `cargo run` (debug) or `cargo build --release` without the feature builds a smaller app that uses the verified vendor binary during development, or an ffmpeg beside the exe / on `PATH`.
-- `build.bat` fetches ffmpeg, builds with `bundled`, and stages `dist\av1_batch_converter.exe` with the license notices.
+- `build.bat` fetches ffmpeg, builds with `bundled`, and stages `dist\anque_video_converter.exe` with the license notices.
 - `cargo test --offline` runs the unit and integration tests (core parameters, naming, progress parsing, settings, i18n, the no-overwrite publish path, and the updater's static manifest, streaming download, verification, atomic swap, rollback and result report).
 
 See [DEVELOPMENT.md](DEVELOPMENT.md) for the Rust module map, design notes, and verification details.

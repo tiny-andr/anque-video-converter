@@ -12,17 +12,17 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use av1_batch_converter::formats::{
+use anque_video_converter::formats::{
     backend_by_key, build_video_args_for, knob_summary_for, template_by_id, FileNameMode, OutputTemplate, ProResProfile,
     Quality, Resolution, OUTPUT_TEMPLATES,
 };
-use av1_batch_converter::worker::{self, BatchJob, FileOutcome, WorkerEvent};
+use anque_video_converter::worker::{self, BatchJob, FileOutcome, WorkerEvent};
 
 static N: AtomicU32 = AtomicU32::new(0);
 
 fn scratch(tag: &str) -> PathBuf {
     let n = N.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("av1bc-formats-e2e-{}-{tag}-{n}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("anque-formats-e2e-{}-{tag}-{n}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
@@ -33,7 +33,7 @@ fn ffmpeg() -> String {
     if vendor.is_file() {
         return vendor.to_string_lossy().into_owned();
     }
-    std::env::var("AV1BC_TEST_FFMPEG").expect("set AV1BC_TEST_FFMPEG to an ffmpeg binary with the software encoders")
+    std::env::var("ANQUE_TEST_FFMPEG").expect("set ANQUE_TEST_FFMPEG to an ffmpeg binary with the software encoders")
 }
 
 /// Ten seconds at 24 fps: longer than the 8 s segment target, so final
@@ -68,11 +68,11 @@ fn make_source(ff: &str, dir: &Path, with_audio: bool, seconds: u32) -> PathBuf 
 
 fn cpu_backend_for(template: &OutputTemplate) -> &'static str {
     match template.video {
-        av1_batch_converter::formats::VideoCodec::Av1 => "cpu_aom",
-        av1_batch_converter::formats::VideoCodec::H264 => "h264_cpu",
-        av1_batch_converter::formats::VideoCodec::Hevc => "hevc_cpu",
-        av1_batch_converter::formats::VideoCodec::Vp9 => "vp9_cpu",
-        av1_batch_converter::formats::VideoCodec::ProRes => "prores_cpu",
+        anque_video_converter::formats::VideoCodec::Av1 => "cpu_aom",
+        anque_video_converter::formats::VideoCodec::H264 => "h264_cpu",
+        anque_video_converter::formats::VideoCodec::Hevc => "hevc_cpu",
+        anque_video_converter::formats::VideoCodec::Vp9 => "vp9_cpu",
+        anque_video_converter::formats::VideoCodec::ProRes => "prores_cpu",
     }
 }
 
@@ -120,7 +120,7 @@ fn run_template(
     let reported = PathBuf::from(reported.expect("a finished output"));
     assert_eq!(reported, final_path);
     assert!(final_path.is_file(), "published file missing: {}", final_path.display());
-    assert!(!out_dir.join(".av1-batch-converter").exists(), "work tree must be cleaned up");
+    assert!(!out_dir.join(".anque-video-converter").exists(), "work tree must be cleaned up");
     assert!(!out_dir.join(format!("clip{}{}", template.extension(), ".part")).exists());
     final_path
 }
@@ -129,11 +129,11 @@ fn validate(path: &Path, ff: &str, template: &OutputTemplate, with_audio: bool) 
     let probe = Command::new(ff).args(["-hide_banner", "-i"]).arg(path).output().unwrap();
     let banner = String::from_utf8_lossy(&probe.stderr).into_owned();
     let video_markers: &[&str] = match template.video {
-        av1_batch_converter::formats::VideoCodec::Av1 => &["Video: av1"],
-        av1_batch_converter::formats::VideoCodec::H264 => &["Video: h264"],
-        av1_batch_converter::formats::VideoCodec::Hevc => &["Video: hevc"],
-        av1_batch_converter::formats::VideoCodec::Vp9 => &["Video: vp9"],
-        av1_batch_converter::formats::VideoCodec::ProRes => &["Video: prores"],
+        anque_video_converter::formats::VideoCodec::Av1 => &["Video: av1"],
+        anque_video_converter::formats::VideoCodec::H264 => &["Video: h264"],
+        anque_video_converter::formats::VideoCodec::Hevc => &["Video: hevc"],
+        anque_video_converter::formats::VideoCodec::Vp9 => &["Video: vp9"],
+        anque_video_converter::formats::VideoCodec::ProRes => &["Video: prores"],
     };
     assert!(
         video_markers.iter().any(|m| banner.contains(m)),
@@ -141,14 +141,14 @@ fn validate(path: &Path, ff: &str, template: &OutputTemplate, with_audio: bool) 
         template.id
     );
     let container_marker = match template.container {
-        av1_batch_converter::formats::Container::Mp4 | av1_batch_converter::formats::Container::Mov => "Input #0, mov,mp4,m4a,3gp,3g2,mj2",
-        av1_batch_converter::formats::Container::Mkv | av1_batch_converter::formats::Container::WebM => "Input #0, matroska,webm",
+        anque_video_converter::formats::Container::Mp4 | anque_video_converter::formats::Container::Mov => "Input #0, mov,mp4,m4a,3gp,3g2,mj2",
+        anque_video_converter::formats::Container::Mkv | anque_video_converter::formats::Container::WebM => "Input #0, matroska,webm",
     };
     assert!(banner.contains(container_marker), "{} container mismatch:\n{banner}", template.id);
     let audio_marker: &[&str] = match template.audio {
-        av1_batch_converter::formats::AudioCodec::Aac => &["Audio: aac"],
-        av1_batch_converter::formats::AudioCodec::Opus => &["Audio: opus"],
-        av1_batch_converter::formats::AudioCodec::PcmS24le => &["Audio: pcm_s24le"],
+        anque_video_converter::formats::AudioCodec::Aac => &["Audio: aac"],
+        anque_video_converter::formats::AudioCodec::Opus => &["Audio: opus"],
+        anque_video_converter::formats::AudioCodec::PcmS24le => &["Audio: pcm_s24le"],
     };
     assert_eq!(banner.contains("Audio:"), with_audio, "{} audio presence:\n{banner}", template.id);
     if with_audio {
@@ -159,8 +159,8 @@ fn validate(path: &Path, ff: &str, template: &OutputTemplate, with_audio: bool) 
     let head = fs::read(path).unwrap();
     let magic = String::from_utf8_lossy(&head[..head.len().min(64)]);
     match template.container {
-        av1_batch_converter::formats::Container::WebM => assert!(magic.contains("webm"), "{} is not WebM DocType", template.id),
-        av1_batch_converter::formats::Container::Mkv => assert!(magic.contains("matroska"), "{} is not Matroska DocType", template.id),
+        anque_video_converter::formats::Container::WebM => assert!(magic.contains("webm"), "{} is not WebM DocType", template.id),
+        anque_video_converter::formats::Container::Mkv => assert!(magic.contains("matroska"), "{} is not Matroska DocType", template.id),
         _ => {}
     }
     // Every frame must decode without a single error-level diagnostic.
@@ -296,13 +296,13 @@ fn available_hardware_backends_run_the_complete_pipeline() {
     let source = make_source(&ff, &dir, true, 10);
     let mut exercised = 0;
     for (codec, template_id) in [
-        (av1_batch_converter::formats::VideoCodec::H264, "h264-mp4"),
-        (av1_batch_converter::formats::VideoCodec::Hevc, "hevc-mp4"),
-        (av1_batch_converter::formats::VideoCodec::Av1, "av1-mp4"),
+        (anque_video_converter::formats::VideoCodec::H264, "h264-mp4"),
+        (anque_video_converter::formats::VideoCodec::Hevc, "hevc-mp4"),
+        (anque_video_converter::formats::VideoCodec::Av1, "av1-mp4"),
     ] {
         let template = template_by_id(template_id).unwrap();
-        for backend in av1_batch_converter::formats::backends_for(codec).filter(|b| b.hardware) {
-            if !av1_batch_converter::ffmpeg::probe_backend(&ff, backend) {
+        for backend in anque_video_converter::formats::backends_for(codec).filter(|b| b.hardware) {
+            if !anque_video_converter::ffmpeg::probe_backend(&ff, backend) {
                 eprintln!("skip {:<14} ({}) - trial run unavailable here", backend.key, backend.codec);
                 continue;
             }

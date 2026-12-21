@@ -2,8 +2,8 @@
 
 use std::sync::Arc;
 
-use av1_batch_converter::app::ConverterApp;
-use av1_batch_converter::theme::{self, ThemeKind};
+use anque_video_converter::app::ConverterApp;
+use anque_video_converter::theme::{self, ThemeKind};
 use eframe::egui;
 
 /// Render the product mark as an RGBA window icon: an amber film cell with a
@@ -125,7 +125,7 @@ fn main() -> eframe::Result<()> {
         }
     }
     let viewport = egui::ViewportBuilder::default()
-        .with_title("AV1 Batch Converter")
+        .with_title("Anque Video Converter")
         // The sidebar gained the filename control; the default is taller so
         // every setting stays visible without scrolling. Clamp to smaller
         // logical work areas (high-DPI laptops); the sidebar still scrolls.
@@ -139,7 +139,7 @@ fn main() -> eframe::Result<()> {
         ..Default::default()
     };
     eframe::run_native(
-        "AV1 Batch Converter",
+        "Anque Video Converter",
         options,
         Box::new(move |cc| Ok(Box::new(ConverterApp::new(cc, initial.clone(), update_report.clone())))),
     )

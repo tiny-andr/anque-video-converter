@@ -27,19 +27,19 @@ pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// A static file in this repository's `main` branch. It is served by a plain
 /// CDN, not the GitHub REST API, so there is no API rate limit to hit.
 pub const DEFAULT_MANIFEST_URL: &str =
-    "https://raw.githubusercontent.com/tiny-andr/av1-batch-converter/main/update.json";
+    "https://raw.githubusercontent.com/tiny-andr/anque-video-converter/main/update.json";
 
-/// `AV1BC_UPDATE_URL` overrides the feed at runtime (portable/enterprise
-/// mirrors and the local integration test); `AV1BC_UPDATE_MANIFEST_URL` baked
+/// `ANQUE_UPDATE_URL` overrides the feed at runtime (portable/enterprise
+/// mirrors and the local integration test); `ANQUE_UPDATE_MANIFEST_URL` baked
 /// in at compile time changes the default for custom builds.
 pub fn manifest_url() -> String {
-    if let Ok(url) = std::env::var("AV1BC_UPDATE_URL") {
+    if let Ok(url) = std::env::var("ANQUE_UPDATE_URL") {
         let trimmed = url.trim();
         if !trimmed.is_empty() {
             return trimmed.to_string();
         }
     }
-    if let Some(url) = option_env!("AV1BC_UPDATE_MANIFEST_URL") {
+    if let Some(url) = option_env!("ANQUE_UPDATE_MANIFEST_URL") {
         let trimmed = url.trim();
         if !trimmed.is_empty() {
             return trimmed.to_string();
@@ -50,7 +50,7 @@ pub fn manifest_url() -> String {
 
 pub fn user_agent() -> String {
     format!(
-        "AV1BatchConverter/{} (Windows NT 10.0; x86_64)",
+        "AnqueVideoConverter/{} (Windows NT 10.0; x86_64)",
         CURRENT_VERSION
     )
 }
@@ -376,13 +376,13 @@ fn with_suffix(path: &Path, suffix: &str) -> PathBuf {
 /// LOCALAPPDATA is unavailable.
 pub fn updates_root() -> PathBuf {
     match std::env::var_os("LOCALAPPDATA") {
-        Some(dir) if !dir.is_empty() => PathBuf::from(dir).join("av1-batch-converter").join("updates"),
-        _ => std::env::temp_dir().join("av1-batch-converter-updates"),
+        Some(dir) if !dir.is_empty() => PathBuf::from(dir).join("anque-video-converter").join("updates"),
+        _ => std::env::temp_dir().join("anque-video-converter-updates"),
     }
 }
 
 fn staging_path(version: &Version, root: &Path) -> PathBuf {
-    root.join(version.to_string()).join("av1_batch_converter.exe")
+    root.join(version.to_string()).join("anque_video_converter.exe")
 }
 
 fn remove_quiet(path: &Path) {
@@ -893,7 +893,7 @@ mod tests {
     impl TempDir {
         fn new(tag: &str) -> Self {
             let n = NEXT_TMP.fetch_add(1, Ordering::SeqCst);
-            let path = std::env::temp_dir().join(format!("av1bc-updater-{tag}-{}-{n}", std::process::id()));
+            let path = std::env::temp_dir().join(format!("anque-updater-{tag}-{}-{n}", std::process::id()));
             let _ = fs::remove_dir_all(&path);
             fs::create_dir_all(&path).unwrap();
             TempDir { path }
@@ -988,7 +988,7 @@ mod tests {
         let served = payload.clone();
         let server = TestServer::new(move |path| if path == "/app.exe" { Raw::ok(served.clone()) } else { Raw::status(404) });
         let dir = TempDir::new("download-ok");
-        let dest = dir.path.join("99.4.0").join("av1_batch_converter.exe");
+        let dest = dir.path.join("99.4.0").join("anque_video_converter.exe");
         let asset = UpdateAsset { url: format!("{}/app.exe", server.base()), sha256: sha256_hex(&payload), size: payload.len() as u64 };
         let mut calls: Vec<(u64, u64)> = Vec::new();
         download_verified(&asset, &dest, |received, total| calls.push((received, total))).expect("download");
@@ -1081,7 +1081,7 @@ mod tests {
     #[test]
     fn install_swaps_binary_rehashes_copy_and_hands_off_localized_report() {
         let dir = TempDir::new("install-ok");
-        let target = dir.path.join("av1_batch_converter.exe");
+        let target = dir.path.join("anque_video_converter.exe");
         let original = b"MZ previous working version".to_vec();
         let new_bytes = b"MZ next verified version with release notes".to_vec();
         fs::write(&target, &original).unwrap();
@@ -1125,7 +1125,7 @@ mod tests {
     #[test]
     fn launch_failure_rolls_back_to_original_binary_and_removes_report() {
         let dir = TempDir::new("install-rollback");
-        let target = dir.path.join("av1_batch_converter.exe");
+        let target = dir.path.join("anque_video_converter.exe");
         let original = b"MZ still-working original".to_vec();
         let new_bytes = b"MZ candidate that fails to spawn".to_vec();
         fs::write(&target, &original).unwrap();
@@ -1144,7 +1144,7 @@ mod tests {
     #[test]
     fn install_refuses_a_side_copy_that_does_not_match_the_manifest() {
         let dir = TempDir::new("install-tamper");
-        let target = dir.path.join("av1_batch_converter.exe");
+        let target = dir.path.join("anque_video_converter.exe");
         let original = b"MZ original untouched".to_vec();
         let staged_bytes = b"MZ altered after verification".to_vec();
         fs::write(&target, &original).unwrap();

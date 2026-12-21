@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
-use av1_batch_converter::formats::{template_by_id, FileNameMode, ProResProfile, Quality, Resolution};
-use av1_batch_converter::worker::{self, BatchJob, FileOutcome, WorkerEvent};
+use anque_video_converter::formats::{template_by_id, FileNameMode, ProResProfile, Quality, Resolution};
+use anque_video_converter::worker::{self, BatchJob, FileOutcome, WorkerEvent};
 
 static N: AtomicU32 = AtomicU32::new(0);
 /// Real encodes are CPU-heavy; running them one at a time keeps timing checks
@@ -21,7 +21,7 @@ static E2E_LOCK: Mutex<()> = Mutex::new(());
 
 fn scratch(tag: &str) -> PathBuf {
     let n = N.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("av1bc-freeze-e2e-{}-{tag}-{n}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("anque-freeze-e2e-{}-{tag}-{n}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir
@@ -32,7 +32,7 @@ fn ffmpeg() -> String {
     if vendor.is_file() {
         return vendor.to_string_lossy().into_owned();
     }
-    std::env::var("AV1BC_TEST_FFMPEG").expect("set AV1BC_TEST_FFMPEG to an ffmpeg 9.x binary with libaom-av1")
+    std::env::var("ANQUE_TEST_FFMPEG").expect("set ANQUE_TEST_FFMPEG to an ffmpeg 9.x binary with libaom-av1")
 }
 
 fn job(batch_id: u64, ff: &str, source: &Path, out_dir: &Path, final_path: &Path) -> BatchJob {
@@ -242,7 +242,7 @@ fn freeze_stops_live_encoder_and_resume_continues_same_process_to_complete_file(
     assert_eq!(PathBuf::from(done_path.expect("final path reported")), final_path);
     drop(control);
     assert!(final_path.is_file());
-    assert!(!out_dir.join(".av1-batch-converter").exists(), "finished work tree cleaned");
+    assert!(!out_dir.join(".anque-video-converter").exists(), "finished work tree cleaned");
     assert!(!out_dir.join("clip.mp4.part").exists());
     validate_video(&final_path, &ff, "00:00:24.00", "frame=  720", true);
 
@@ -325,7 +325,7 @@ fn short_seven_second_video_without_checkpoint_pauses_and_resumes_in_place() {
     assert_eq!(PathBuf::from(done_path.expect("short output reported")), final_path);
     drop(control);
     assert!(final_path.is_file());
-    assert!(!out_dir.join(".av1-batch-converter").exists());
+    assert!(!out_dir.join(".anque-video-converter").exists());
     assert!(!out_dir.join("short.mp4.part").exists());
     validate_video(&final_path, &ff, "00:00:07.00", "frame=  210", false);
 
@@ -383,7 +383,7 @@ fn dropping_control_while_paused_terminates_the_frozen_encoder_and_cleans_up() {
     assert!(canceled, "frozen encoder should be reported as canceled");
     assert!(!final_path.exists(), "stopped work must never publish output");
     assert!(!out_dir.join("never published.mp4.part").exists());
-    assert!(!out_dir.join(".av1-batch-converter").exists(), "stopped work tree cleaned");
+    assert!(!out_dir.join(".anque-video-converter").exists(), "stopped work tree cleaned");
     #[cfg(windows)]
     for pid in pids {
         // The child was terminated and reaped while it had been suspended.

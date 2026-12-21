@@ -26,12 +26,12 @@ fn main() {
             res.set_icon(ico.to_str().unwrap());
         }
         res.set("CompanyName", "tiny-andr");
-        res.set("FileDescription", "AV1 Batch Converter");
+        res.set("FileDescription", "Anque Video Converter");
         res.set("FileVersion", &version);
-        res.set("ProductName", "AV1 Batch Converter");
+        res.set("ProductName", "Anque Video Converter");
         res.set("ProductVersion", &version);
-        res.set("InternalName", "av1_batch_converter");
-        res.set("OriginalFilename", "av1_batch_converter.exe");
+        res.set("InternalName", "anque_video_converter");
+        res.set("OriginalFilename", "anque_video_converter.exe");
         res.set("LegalCopyright", "MIT License. Bundles FFmpeg (GPLv3) by FFmpeg developers.");
         res.compile().expect("embed Windows icon and version resources");
     }

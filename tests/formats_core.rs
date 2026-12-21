@@ -5,19 +5,19 @@
 use std::fs;
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use av1_batch_converter::ffmpeg::{audio_command_for, finalize_command_for, video_run_command_for};
-use av1_batch_converter::formats::*;
-use av1_batch_converter::naming::{
+use anque_video_converter::ffmpeg::{audio_command_for, finalize_command_for, video_run_command_for};
+use anque_video_converter::formats::*;
+use anque_video_converter::naming::{
     next_free_output_path_for, original_output_name_with_ext, original_name_blocked, plan_outputs_for,
     suffixed_output_name_with_ext, PART_SUFFIX,
 };
-use av1_batch_converter::settings::SavedState;
+use anque_video_converter::settings::SavedState;
 
 static N: AtomicU32 = AtomicU32::new(0);
 
 fn scratch(tag: &str) -> std::path::PathBuf {
     let n = N.fetch_add(1, Ordering::SeqCst);
-    let dir = std::env::temp_dir().join(format!("av1bc-formats-core-{}-{tag}-{n}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("anque-formats-core-{}-{tag}-{n}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     dir

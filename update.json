@@ -10,7 +10,7 @@
   },
   "downloads": {
     "windows-x86_64": {
-      "url": "https://github.com/tiny-andr/av1-batch-converter/releases/download/v1.0.4/av1_batch_converter.exe",
+      "url": "https://github.com/tiny-andr/anque-video-converter/releases/download/v1.0.4/av1_batch_converter.exe",
       "sha256": "efc9a4ffdcd117b459189e9c29198b29b5966c1e209b811ab998541e6a13d564",
       "size": 118343168
     }

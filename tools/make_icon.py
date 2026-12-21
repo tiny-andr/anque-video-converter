@@ -1,4 +1,4 @@
-"""Render the AV1 Batch Converter film-cell mark into a multi-size Windows .ico.
+"""Render the Anque Video Converter film-cell mark into a multi-size Windows .ico.
 
 The geometry mirrors make_icon() in src/main.rs: an amber rounded tile with a
 darker warm foot, a dark film cell with an amber play triangle, and two columns

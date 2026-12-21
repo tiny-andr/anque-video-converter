@@ -406,7 +406,7 @@ fn work_root(output_dir: &str, uid: &str) -> PathBuf {
 }
 
 fn hidden_work_base(output_dir: &str) -> PathBuf {
-    Path::new(output_dir).join(".av1-batch-converter")
+    Path::new(output_dir).join(".anque-video-converter")
 }
 
 struct Task {
@@ -958,7 +958,7 @@ mod tests {
     fn scratch(tag: &str) -> PathBuf {
         static N: AtomicU32 = AtomicU32::new(0);
         let dir = std::env::temp_dir().join(format!(
-            "av1bc-worker-{}-{}-{}",
+            "anque-worker-{}-{}-{}",
             std::process::id(),
             tag,
             N.fetch_add(1, Ordering::SeqCst)

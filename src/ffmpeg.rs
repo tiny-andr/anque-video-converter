@@ -55,7 +55,7 @@ fn unpack_bundled() -> Option<PathBuf> {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("TEMP").map(PathBuf::from))?;
-    let dir = base.join("av1-batch-converter").join("runtime");
+    let dir = base.join("anque-video-converter").join("runtime");
     let target = dir.join(format!("ffmpeg-{}.exe", BUNDLED_FFMPEG.len()));
     if let Ok(meta) = std::fs::metadata(&target) {
         if meta.len() == BUNDLED_FFMPEG.len() as u64 {

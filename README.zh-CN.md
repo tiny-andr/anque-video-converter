@@ -1,10 +1,10 @@
-# AV1 Batch Converter
+# Anque Video Converter
 
 [English](README.md) | **简体中文** | [日本語](README.ja.md)
 
-一个把视频批量转成多种格式的 Windows 桌面应用。1.0.4 是已发布的 **Rust + egui** 原生版本；当前 `multiple-encoding-formats` 分支（尚未发布、版本号仍为 1.0.4）增加多编码、多封装与**输出模板**，默认改为 **H.264/AVC + AAC + MP4**，产品改名另行处理。
+一个把视频批量转成多种格式的 Windows 桌面应用。1.0.4 是已发布的 **Rust + egui** 原生版本；当前 `multiple-encoding-formats` 分支（尚未发布、版本号仍为 1.0.4）增加多编码、多封装与**输出模板**，默认改为 **H.264/AVC + AAC + MP4**。产品和仓库名称为 **Anque Video Converter** / `anque-video-converter`。
 
-![AV1 Batch Converter 浅色主题](docs/screenshot-light-en.png)
+![Anque Video Converter 浅色主题](docs/screenshot-light-en.png)
 
 ## 能做什么
 
@@ -25,10 +25,10 @@
 ## 运行要求
 
 - Windows 10 或 11（x86_64）。
-- 打包后的发行版不需要另装 ffmpeg：它已经嵌入 `av1_batch_converter.exe`。
+- 打包后的发行版不需要另装 ffmpeg：它已经嵌入 `anque_video_converter.exe`。
 - 想用硬件加速，需要 ffmpeg 能驱动的显卡与驱动；H.264/H.265 的 NVENC、AMF、QSV 通常比 AV1 硬件编码要求更低，AV1 硬件仍要求较新的显卡（如 RTX 40、RX 7000、Intel Arc 或更新）。VP9 与 ProRes 本轮只用 CPU 软件编码；ProRes 是帧内母版编码，文件很大且仅建议用于剪辑/后期。没有可用硬件时，各编码的 CPU 后端兜底（H.264→libx264、H.265→libx265、AV1→libaom 等，取决于自带 FFmpeg 里有哪些编码器）。
 
-ffmpeg 的查找顺序：应用旁边的 `ffmpeg\ffmpeg.exe` → 内嵌副本 → 开发时的 vendor 目录 → `PATH` 上的 `ffmpeg.exe`。内嵌副本首次运行时解包到 `%LOCALAPPDATA%\av1-batch-converter\runtime\`。
+ffmpeg 的查找顺序：应用旁边的 `ffmpeg\ffmpeg.exe` → 内嵌副本 → 开发时的 vendor 目录 → `PATH` 上的 `ffmpeg.exe`。内嵌副本首次运行时解包到 `%LOCALAPPDATA%\anque-video-converter\runtime\`。
 
 ## 输出与安全
 
@@ -47,14 +47,14 @@ ffmpeg 的查找顺序：应用旁边的 `ffmpeg\ffmpeg.exe` → 内嵌副本 �
 - 每次编码先写到同目录的 `<最终文件名>.part` 私有临时文件（1.0.4 叫 `.av1part`，多格式分支改为中性后缀）。视频分段先落在隐藏工作目录；最终流复制装配到 `<最终文件名><模板扩展名>.part`，只有完整编码成功的文件才会发布为正名，而且发布永远不会覆盖已有文件。把已完成的同一个源文件再次手动加入待转换队列时，会按重名规则生成 `(2)` 等新文件，不会覆盖上一次的成片。
 - 失败或按下 **停止** 会清理半成品。被取消和尚未轮到、尚未开始的条目留在待转换队列，恢复为中性空环 + **待转换**；失败的尝试会移到已完成列表并标为 **失败**（报错保留在那里，可展开查看或重试）。已完成列表里的成功项永远不会被下一次 **开始转换** 再次提交。
 - 按下 **开始转换** 时设置会锁定为这一批的快照。运行中仍可切换编码器、质量或分辨率，侧栏会标注 **下一批生效**；正在跑的批次保持原参数。运行中修改保存目录只影响之后新加入的任务，当前批次已锁定的输出名不会跟着变。
-- 媒体参数：由输出模板决定。默认 H.264/AVC 视频 + AAC 音频（后台仍按高 192、中 128、低 96 kbps，界面不显示音频质量信息）+ 带 faststart 的 MP4；其余见上。音轨每个文件只编码一次（AAC 写私有 M4A、Opus 写 Ogg、PCM 写 WAV），最终只流复制；仅视频源对所有模板都跳过音频阶段。MP4/MOV 带 faststart，MKV/WebM 不带。旧版保存的设置文件仍从 `%APPDATA%\av1_batch_converter.json` 读取；新增 `output_template`、`prores_profile`，旧配置没有模板键时回落到默认 H.264 MP4。有效的已保存 `output_template` 会恢复并在红卡上标为 **上次选用**，直到本次会话改选其它模板；缺失、损坏或未知值只是回落默认，不带标记。
+- 媒体参数：由输出模板决定。默认 H.264/AVC 视频 + AAC 音频（后台仍按高 192、中 128、低 96 kbps，界面不显示音频质量信息）+ 带 faststart 的 MP4；其余见上。音轨每个文件只编码一次（AAC 写私有 M4A、Opus 写 Ogg、PCM 写 WAV），最终只流复制；仅视频源对所有模板都跳过音频阶段。MP4/MOV 带 faststart，MKV/WebM 不带。旧版保存的设置文件仍从 `%APPDATA%\anque_video_converter.json` 读取；新增 `output_template`、`prores_profile`，旧配置没有模板键时回落到默认 H.264 MP4。有效的已保存 `output_template` 会恢复并在红卡上标为 **上次选用**，直到本次会话改选其它模板；缺失、损坏或未知值只是回落默认，不带标记。
 
 ## 版本号与在线更新
 
 标题栏品牌名右侧始终显示当前版本（例如 `v1.0.4`），右侧 **输出设置** 标题也同步显示。应用启动后在后台读取静态版本清单；发现更高的语义化版本时，标题栏出现琥珀色提示 **新版本 v1.0.5 · 点击升级**。点击后依次显示下载百分比、安装与重启，完成时新版本弹出 **升级完成**、版本变化与当前语言的 Release notes；失败则弹出原因与技术细节，并可重试。
 
-- **只读静态清单，不走 GitHub API。** 默认请求 `https://raw.githubusercontent.com/tiny-andr/av1-batch-converter/main/update.json`：它是仓库根目录的普通 JSON 文件，由静态 CDN 提供，没有 API 限流、不需要 Token，也没有账号。清单格式、发布步骤与自建镜像见 [DEVELOPMENT.md](DEVELOPMENT.md#版本清单与发布)。运行时可用 `AV1BC_UPDATE_URL` 指向另一份清单；自定义构建时设置 `AV1BC_UPDATE_MANIFEST_URL` 可替换默认地址。
-- **校验后才安装。** 下载流式写入 `%LOCALAPPDATA%\av1-batch-converter\updates\`，核对清单声明的字节数、SHA-256 与 Windows PE 头。复制到程序同目录后再次计算哈希；随后把正在运行的 exe 改名为备份、把新版本放到原路径，重新启动新版本并传入一次性结果报告。成功后旧进程退出，备份和暂存文件被清理；启动失败会恢复原文件并删除报告。再次正常启动不会重复弹出结果。
+- **只读静态清单，不走 GitHub API。** 默认请求 `https://raw.githubusercontent.com/tiny-andr/anque-video-converter/main/update.json`：它是仓库根目录的普通 JSON 文件，由静态 CDN 提供，没有 API 限流、不需要 Token，也没有账号。清单格式、发布步骤与自建镜像见 [DEVELOPMENT.md](DEVELOPMENT.md#版本清单与发布)。运行时可用 `ANQUE_UPDATE_URL` 指向另一份清单；自定义构建时设置 `ANQUE_UPDATE_MANIFEST_URL` 可替换默认地址。
+- **校验后才安装。** 下载流式写入 `%LOCALAPPDATA%\anque-video-converter\updates\`，核对清单声明的字节数、SHA-256 与 Windows PE 头。复制到程序同目录后再次计算哈希；随后把正在运行的 exe 改名为备份、把新版本放到原路径，重新启动新版本并传入一次性结果报告。成功后旧进程退出，备份和暂存文件被清理；启动失败会恢复原文件并删除报告。再次正常启动不会重复弹出结果。
 - **不打断转码。** 批量转换进行中点击升级只会提示先结束当前转换；更新进行中也不会开始新的转换。下载只接受 HTTPS（纯 HTTP 回环地址仅用于本机测试），重定向逐跳检查且不会降级到明文 HTTP。
 - **权限与隐私。** 当前用户需要对程序所在目录有写权限；若装在受保护目录（如 `Program Files`），安装会失败并保持当前版本不变。更新请求只带通用 `User-Agent`，不发送设置、文件名或设备标识，没有上传、遥测、账号或付费点。
 
@@ -86,7 +86,7 @@ cargo run --release --features bundled
 
 - `--features bundled` 会把 `vendor\ffmpeg\ffmpeg.exe` 嵌进可执行文件。获取脚本下载固定版本并校验 SHA-256。
 - 不带该特性的 `cargo run`（调试）或 `cargo build --release` 生成较小的程序：开发时使用校验过的 vendor 二进制，运行时也可找 exe 旁边的 `ffmpeg\` 或 `PATH`。
-- `build.bat` 会获取 ffmpeg、以 `bundled` 构建，并把 `dist\av1_batch_converter.exe` 与许可说明整理到 `dist\`。
+- `build.bat` 会获取 ffmpeg、以 `bundled` 构建，并把 `dist\anque_video_converter.exe` 与许可说明整理到 `dist\`。
 - `cargo test --offline` 运行单元与集成测试（核心 ffmpeg 参数、命名、进度解析、设置、i18n、不覆盖已有文件的发布路径，以及更新器的静态清单、流式下载、校验、原子替换、回滚与结果报告）。
 
 Rust 模块划分、设计说明与验证记录见 [DEVELOPMENT.md](DEVELOPMENT.md)。

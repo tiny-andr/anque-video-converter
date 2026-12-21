@@ -32,22 +32,22 @@ pub fn resolve_output_dir(text: &str) -> String {
     }
 }
 
-/// Per-user settings file. `AV1BC_CONFIG` overrides the location (used by
+/// Per-user settings file. `ANQUE_CONFIG` overrides the location (used by
 /// tests and portable runs).
 pub fn settings_path() -> Option<PathBuf> {
-    if let Some(custom) = std::env::var_os("AV1BC_CONFIG") {
+    if let Some(custom) = std::env::var_os("ANQUE_CONFIG") {
         if !custom.is_empty() {
             return Some(PathBuf::from(custom));
         }
     }
     if let Some(appdata) = std::env::var_os("APPDATA") {
         if !appdata.is_empty() {
-            return Some(Path::new(&appdata).join("av1_batch_converter.json"));
+            return Some(Path::new(&appdata).join("anque_video_converter.json"));
         }
     }
     std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
-        .map(|home| Path::new(&home).join("av1_batch_converter.json"))
+        .map(|home| Path::new(&home).join("anque_video_converter.json"))
 }
 
 /// Saved settings as an object; empty for missing, corrupt or non-object files.

@@ -1,4 +1,4 @@
-//! AV1 Batch Converter - core library shared by the app and its tests.
+//! Anque Video Converter - core library shared by the app and its tests.
 
 // egui 0.38 deprecates `Id::new` in favour of `Id::unique` / `IdSalt`, which
 // have different semantics. Every id here is built from a stable literal or a

@@ -238,7 +238,7 @@ strings! {
     "output_missing_hint" => { en: "Folder not found — it will be created when conversion starts.", zh: "目录尚不存在 —— 开始转换时会自动创建。", ja: "フォルダがありません —— 変換開始時に作成します。" },
     "output_naming_note" => { en: "Originals are never changed or deleted.", zh: "原文件永远不会被修改或删除。", ja: "元のファイルは変更も削除もされません。" },
     "show_log" => { en: "Show log", zh: "显示日志", ja: "ログを表示" },
-    "log_window_title" => { en: "Conversion log — AV1 Batch Converter", zh: "转换日志 — AV1 Batch Converter", ja: "変換ログ — AV1 Batch Converter" },
+    "log_window_title" => { en: "Conversion log — Anque Video Converter", zh: "转换日志 — Anque Video Converter", ja: "変換ログ — Anque Video Converter" },
     "log_window_focus_tip" => { en: "Log window is open — click to bring it to the front", zh: "日志窗口已打开，点击切换到日志窗口", ja: "ログウィンドウは開いています。クリックで前面に表示" },
     "copy_log" => { en: "Copy all logs", zh: "复制全部日志", ja: "ログをすべてコピー" },
     "copied" => { en: "All copied", zh: "已全部复制", ja: "すべてコピーしました" },

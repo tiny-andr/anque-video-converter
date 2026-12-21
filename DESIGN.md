@@ -1,5 +1,5 @@
 ---
-name: "AV1 Batch Converter"
+name: "Anque Video Converter"
 description: "Safelight / Darkroom — a warm, instrument-grade desktop workspace for batch AV1 conversion."
 colors:
   darkroom-black: "#14100E"
@@ -217,7 +217,7 @@ components:
     height: "26px"
 ---
 
-# Design System: AV1 Batch Converter
+# Design System: Anque Video Converter
 
 ## Overview
 
@@ -418,7 +418,7 @@ The footer is the console of the instrument. Left primary transport; middle a he
 - **Stopped by user:** title in neutral cream/ink “Stopped by user”; detail in muted “Stopped: d succeeded, f failed of total.”; ruler fraction is also only `done / total` in `accent_border` (a subdued burnt amber); canceled items stay in the pending trough with the neutral waiting mark again; completed history is untouched. This honest accounting replaced an earlier version where failed attempts filled the ruler and inflated ETA.
 
 ### Floating log window
-The log is a separate, real native window (an egui immediate viewport rendered as its own OS top-level window), not a panel in the main canvas. It opens only when Show log is clicked, starts at 920 × 560 inner size with a 560 × 340 minimum, and is resizable, movable, and normally focusable. Its localized native title is “转换日志 — AV1 Batch Converter”. The user switches focus freely between it and the main window through the OS; it is never modal or always-on-top. Closing its native X hides only the log window, keeps the whole entry buffer, and never touches a running batch. Show log while already open sends focus/restore to that same window; after it was closed, the button creates a fresh window over the retained history. The main header button uses its tonal-amber open state while the window exists, and shows a coral dot when the window is closed and errors are present. A failed batch never auto-opens the window.
+The log is a separate, real native window (an egui immediate viewport rendered as its own OS top-level window), not a panel in the main canvas. It opens only when Show log is clicked, starts at 920 × 560 inner size with a 560 × 340 minimum, and is resizable, movable, and normally focusable. Its localized native title is “转换日志 — Anque Video Converter”. The user switches focus freely between it and the main window through the OS; it is never modal or always-on-top. Closing its native X hides only the log window, keeps the whole entry buffer, and never touches a running batch. Show log while already open sends focus/restore to that same window; after it was closed, the button creates a fresh window over the retained history. The main header button uses its tonal-amber open state while the window exists, and shows a coral dot when the window is closed and errors are present. A failed batch never auto-opens the window.
 
 The window content area is flat `well` (lamp-black paper in dark mode) with a 52 px `bar` toolbar and a hairline below it. Toolbar left: list icon + semibold 13.5 px “Log · count” in primary ink; right: ghost **Copy all logs** with copy icon (becomes “All copied” for 1.6 s) and ghost Clear log. Both disable when empty. The optional top glint matches the main header in dark mode.
 
@@ -463,7 +463,7 @@ The empty state is not a generic icon in a circle: the code-drawn film strip wit
 - **Do** mark a remembered template with the quiet cream **Last used** tag directly after its title on the red card; leave fresh/old fallback configs untagged, and clear the tag when the operator picks a different template this session.
 - **Do** keep WebM paired with Opus only. Never show or construct AAC with WebM. ProRes uses real profile names and PCM; 4444-family output is honestly described as 12-bit 4:4:4 on the bundled FFmpeg.
 - **Do** let extensions follow the template everywhere: card label, filename description, planned/completed paths, the renamed work file (`.part`), logs and container-specific finalizing text. MP4/MOV are the only fast-start outputs.
-- **Don't** list H.266/VVC in this branch. Don't rename the product/wordmark yet; only the tagline is neutral. Older screenshots and sections describing a fixed `AV1 MP4` card, a five-row AV1-only encoder list, `.av1part` or always-`.mp4` names are the 1.0.4 baseline.
+- **Don't** list H.266/VVC in this branch. The product/wordmark is now `Anque Video Converter` (`Anque` in accent, ` Video Converter` in text); the tagline stays neutral. Older screenshots and sections describing a fixed `AV1 MP4` card, a five-row AV1-only encoder list, `.av1part` or always-`.mp4` names are the 1.0.4 baseline.
 
 ### Don't:
 - **Don't** use green for running/selected or amber for errors, and don't add a second saturated primary or a gradient accent to compete with the safelight. Don't light Paused rows, their track or the paused footer ruler amber: amber is live work; paused is neutral and motionless. Don't move an unfinished paused row into Completed.

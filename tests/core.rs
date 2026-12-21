@@ -7,17 +7,17 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use av1_batch_converter::ffmpeg::{
+use anque_video_converter::ffmpeg::{
     audio_command, ffmpeg_command, finalize_command, parse_segment_list, probe_duration, video_run_command,
 };
-use av1_batch_converter::i18n::{tr, Lang, STRINGS};
-use av1_batch_converter::naming::{
+use anque_video_converter::i18n::{tr, Lang, STRINGS};
+use anque_video_converter::naming::{
     effective_file_name_mode, next_free_output_path, original_name_blocked, original_output_name, plan_outputs, random_suffix,
     suffixed_output_name, unique_output_path, unique_work_path, PART_SUFFIX,
 };
-use av1_batch_converter::presets::*;
-use av1_batch_converter::progress::*;
-use av1_batch_converter::settings::*;
+use anque_video_converter::presets::*;
+use anque_video_converter::progress::*;
+use anque_video_converter::settings::*;
 
 static COUNTER: AtomicU32 = AtomicU32::new(0);
 
@@ -252,7 +252,7 @@ fn na_does_not_erase_the_last_position() {
 #[test]
 fn probe_duration_survives_a_missing_binary() {
     assert_eq!(probe_duration(r"C:\definitely\no\ffmpeg.exe", "x.mp4"), None);
-    assert_eq!(av1_batch_converter::ffmpeg::probe_media(r"C:\definitely\no\ffmpeg.exe", "x.mp4"), None);
+    assert_eq!(anque_video_converter::ffmpeg::probe_media(r"C:\definitely\no\ffmpeg.exe", "x.mp4"), None);
 }
 
 // ------------------------------------------------------------------ naming
