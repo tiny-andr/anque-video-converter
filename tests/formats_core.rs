@@ -11,6 +11,7 @@ use anque_video_converter::naming::{
     next_free_output_path_for, original_output_name_with_ext, original_name_blocked, plan_outputs_for,
     suffixed_output_name_with_ext, PART_SUFFIX,
 };
+use anque_video_converter::p0::AudioFormat;
 use anque_video_converter::settings::SavedState;
 
 static N: AtomicU32 = AtomicU32::new(0);
@@ -50,6 +51,7 @@ fn h264_mp4_aac_is_the_product_default() {
     assert_eq!(Resolution::DEFAULT, Resolution::Source);
     assert_eq!(FileNameMode::DEFAULT, FileNameMode::Original);
     assert_eq!(ProResProfile::DEFAULT, ProResProfile::Hq);
+    assert_eq!(AudioFormat::DEFAULT, AudioFormat::Mp3, "fresh audio extraction defaults to MP3");
     for legacy in [
         serde_json::json!({"output_template": "av1-webm", "prores_profile": "4444_xq"}),
         serde_json::json!({"output_template": "h264-mp4", "quality": "high"}),

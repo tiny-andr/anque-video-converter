@@ -75,7 +75,18 @@ struct TaskNameFit {
 /// by exactly `TASK_CARD_H` per task, capped at half the room; anything past
 /// the cap scrolls inside the trough. Collapsing the draft hands the upper
 /// zone to the queue cap (its own header still reserves its strip).
+#[cfg(test)]
 fn workspace_heights(room: f32, draft_expanded: bool, tasks_expanded: bool, task_count: usize) -> (f32, f32) {
+    workspace_heights_with_error(room, draft_expanded, tasks_expanded, task_count, 0.0)
+}
+
+fn workspace_heights_with_error(
+    room: f32,
+    draft_expanded: bool,
+    tasks_expanded: bool,
+    task_count: usize,
+    expanded_error_h: f32,
+) -> (f32, f32) {
     let room = room.max(0.0);
     let half = room * 0.5;
     let draft_h = if draft_expanded { (half - SECTION_HEADER_H).max(0.0) } else { 0.0 };
@@ -86,7 +97,10 @@ fn workspace_heights(room: f32, draft_expanded: bool, tasks_expanded: bool, task
     } else if task_count == 0 {
         TASKS_EMPTY_H.min(queue_cap_trough)
     } else {
-        (task_count as f32 * TASK_CARD_H + TASK_TROUGH_PAD).min(queue_cap_trough)
+        // Each task owns exactly one card slot. An explicitly opened inline
+        // error adds only its measured reveal height, so its reason/suggestion/
+        // raw text is never clipped by the trough that contains the card.
+        (task_count as f32 * TASK_CARD_H + TASK_TROUGH_PAD + expanded_error_h.max(0.0)).min(queue_cap_trough)
     };
     (draft_h, tasks_h)
 }
@@ -126,42 +140,54 @@ impl ConverterApp {
         ctx.memory_mut(|m| m.request_focus(Id::new("queue_list_focus")));
     }
 
+    /// Second card line. Every frozen setting is named in plain language so a
+    /// snapshot reads like `Intel iGPU (QSV) · H.264 MP4 · 质量中 ·
+    /// 分辨率跟随源文件 · 保持原文件名` without needing to remember what a
+    /// bare “中” or “原文件名” refers to.
     fn task_summary(&self, params: &TaskParams) -> String {
         let lang = self.lang;
         let p = params.clone().normalized();
         let kind = p.kind();
-        let name_mode = tr(lang, p.file_name_mode.label_key());
+        let file_name = match p.file_name_mode {
+            FileNameMode::Original => tr(lang, "task_sum_name_keep").to_string(),
+            FileNameMode::RandomSuffix => tr(lang, "task_sum_name_random").to_string(),
+        };
+        let resolution = if p.resolution == Resolution::Source {
+            tr(lang, "task_sum_resolution_source").to_string()
+        } else {
+            tf(lang, "task_sum_resolution", &[("value", tr(lang, p.resolution.label_key()))])
+        };
         match kind {
-            TaskKind::Remux => format!("{} · {} · {}", tr(lang, "encoding_remux"), p.template.label(), name_mode),
-            TaskKind::AudioOnly => {
-                let grade = if matches!(p.audio_format, AudioFormat::Flac | AudioFormat::Wav) {
-                    tr(lang, "lossless_grade").to_string()
-                } else {
-                    tr(lang, p.quality.label_key()).to_string()
-                };
-                format!("{} {} · {} · {}", tr(lang, "content_audio_only"), p.audio_format.display(), grade, name_mode)
-            }
+            // Stream copy has no quality/resolution choice; name the container
+            // and how the published file will be named.
+            TaskKind::Remux => format!("{} · {}", p.template.label(), file_name),
+            // Audio extraction has no quality tier to report: same-codec
+            // soundtracks are copied, other targets follow source quality.
+            TaskKind::AudioOnly => format!("{} · {}", p.audio_format.display(), file_name),
+            // Fresh Separate tasks copy the picture by default. Never claim a
+            // backend, quality grade or target resolution for copied video:
+            // name the actual fast path, its target container and the audio
+            // sidecar (whose format and processing are unchanged).
+            TaskKind::Separate if p.copies_video_stream() => format!(
+                "{} · {} · {} · {}",
+                tr(lang, "task_sum_copy_video"),
+                p.template.container.display(),
+                tf(lang, "task_sum_sidecar_format", &[("format", p.audio_format.display())]),
+                file_name
+            ),
             TaskKind::VideoOnly | TaskKind::Separate | TaskKind::Convert => {
                 let backend = backend_by_key(&p.backend_key).map(|b| b.label).unwrap_or("?");
-                let grade = if p.template.video == VideoCodec::ProRes {
-                    p.prores_profile.display().to_string()
+                let quality = if p.template.video == VideoCodec::ProRes {
+                    tf(lang, "task_sum_profile", &[("profile", p.prores_profile.display())])
                 } else {
-                    tr(lang, p.quality.label_key()).to_string()
+                    tf(lang, "task_sum_quality", &[("grade", tr(lang, p.quality.label_key()))])
                 };
                 let mode = match kind {
                     TaskKind::VideoOnly => format!(" · {}", tr(lang, "content_video_only")),
                     TaskKind::Separate => format!(" · {}", tr(lang, "content_separate")),
                     _ => String::new(),
                 };
-                format!(
-                    "{} · {}{} · {} · {} · {}",
-                    backend,
-                    p.template.label(),
-                    mode,
-                    grade,
-                    tr(lang, p.resolution.label_key()),
-                    name_mode
-                )
+                format!("{} · {}{} · {} · {} · {}", backend, p.template.label(), mode, quality, resolution, file_name)
             }
             TaskKind::Merge => tr(lang, "task_kind_merge").to_string(),
         }
@@ -285,10 +311,10 @@ impl ConverterApp {
         76.0 + human + suggestion + raw
     }
 
-    fn draw_task_error_panel(&self, ui: &mut Ui, rect: Rect, file: &FileItem, actions: &mut Vec<Action>) {
+    fn draw_task_error_panel(&self, ui: &mut Ui, rect: Rect, clip: Rect, file: &FileItem, actions: &mut Vec<Action>) {
         let p = self.pal.clone();
         let lang = self.lang;
-        let painter = ui.painter().clone();
+        let painter = ui.painter().with_clip_rect(clip.intersect(ui.clip_rect()));
         painter.rect_filled(rect, CornerRadius::same(8), p.danger_tint);
         painter.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, with_alpha(p.danger_border, 0.75)), StrokeKind::Inside);
         let Some(report) = Self::task_error_report(file) else { return };
@@ -628,11 +654,36 @@ impl ConverterApp {
         let footer_bottom = area.bottom() - 10.0;
         let room = (footer_bottom - section_top).max(0.0);
         let notice_h = (y - (section_top + SECTION_HEADER_H)).max(0.0);
-        let (draft_nominal_h, tasks_h) = workspace_heights(
+        // Advance inline-error reveals before measuring the queue trough. The
+        // panel grows inside its card, so the bottom-anchored trough must make
+        // room for it frame by frame instead of clipping the explanation.
+        let mut expanded_error_h = 0.0f32;
+        if !tasks_snapshot.is_empty() {
+            let error_w = (w - 2.0 - 36.0).max(80.0);
+            for task in &tasks_snapshot {
+                let failed = self.task_failed_file(task.id);
+                let target = if self.task_error_open == Some(task.id) && failed.is_some() { 1.0 } else { 0.0 };
+                let full = failed.as_ref().map(|f| self.task_error_panel_height(&painter, f, error_w)).unwrap_or(0.0);
+                let mut p = *self.error_reveal.entry(task.id).or_insert(target);
+                if full > 0.0 || p > 0.0 {
+                    let k = 1.0 - (-self.frame_dt.clamp(0.0, 0.1) * 16.0).exp();
+                    p += (target - p) * k;
+                    if (target - p).abs() < 0.004 {
+                        p = target;
+                    }
+                    self.error_reveal.insert(task.id, p);
+                }
+                if p > 0.001 {
+                    expanded_error_h += 6.0 + full * p.clamp(0.0, 1.0);
+                }
+            }
+        }
+        let (draft_nominal_h, tasks_h) = workspace_heights_with_error(
             room,
             !self.draft_collapsed,
             !self.tasks_collapsed,
             tasks_snapshot.len(),
+            expanded_error_h,
         );
         // A notice lives inside the draft's upper zone; it never moves the
         // bottom-anchored task queue.
@@ -698,7 +749,7 @@ impl ConverterApp {
             "tasks_checked_stats",
             &[("checked", &self.tasks.checked_count().to_string()), ("total", &active_total.to_string())],
         );
-        let _ = painter.text(pos2(cb.right() + 8.0, tasks_header_mid), Align2::LEFT_CENTER, stats, theme::font(11.5), p.faint);
+        let stats_rect = painter.text(pos2(cb.right() + 8.0, tasks_header_mid), Align2::LEFT_CENTER, stats, theme::font(11.5), p.faint);
 
         // Right side: clear tasks + concurrency stepper.
         let mut rx = right;
@@ -722,6 +773,22 @@ impl ConverterApp {
         let stepper_w = 92.0f32;
         let total_stepper = label_w + 8.0 + stepper_w + unit_w;
         let sx = rx - total_stepper;
+        // Invert flips every unfinished task's selection at once (completed
+        // cards stay terminal). It sits beside the live selected count and is
+        // simply omitted if a very narrow workspace leaves no room for it.
+        if active_total > 0 {
+            let inv_label = tr(lang, "invert_selection");
+            let inv_font = theme::font(11.5);
+            let inv_w = self.measure_button(ui, inv_label, None, inv_font.clone(), 7.0);
+            let inv_rect = Rect::from_min_size(pos2(stats_rect.right() + 10.0, tasks_header_mid - 11.0), vec2(inv_w, 22.0));
+            if inv_rect.right() <= sx - 14.0 {
+                let (ir, ic) = self.button(ui, inv_rect, Id::new("btn_invert_tasks"), inv_label, None, BtnKind::Ghost, !busy, inv_font, 7);
+                let _ = ir.on_hover_text(tr(lang, "task_locked_tip"));
+                if ic && !busy {
+                    actions.push(Action::InvertTasksChecked);
+                }
+            }
+        }
         painter.text(pos2(sx, tasks_header_mid), Align2::LEFT_CENTER, stepper_label, lf, p.muted);
         let stepper = Rect::from_min_size(pos2(sx + label_w + 8.0, tasks_header_mid - 13.0), vec2(stepper_w, 26.0));
         painter.rect_filled(stepper, CornerRadius::same(8), p.well);
@@ -800,14 +867,18 @@ impl ConverterApp {
                         1.0 + 2.70158 * x * x * x + 1.70158 * x * x
                     };
                     let failed_file = self.task_failed_file(id);
-                    let show_error = self.task_error_open == Some(id) && failed_file.is_some();
                     let error_w = (width - 36.0).max(80.0);
-                    let error_h = if show_error {
-                        failed_file.as_ref().map(|f| self.task_error_panel_height(&painter, f, error_w)).unwrap_or(0.0)
-                    } else {
-                        0.0
-                    };
-                    let error_extra = if show_error { 6.0 + error_h } else { 0.0 };
+                    // Measure the full panel even while it is folded so opening
+                    // and closing can glide through intermediate heights.
+                    let error_h_full = failed_file
+                        .as_ref()
+                        .map(|f| self.task_error_panel_height(&painter, f, error_w))
+                        .unwrap_or(0.0);
+                    // draw_queue already advanced this task's reveal clock
+                    // before it measured the trough for this frame.
+                    let error_p = self.error_reveal.get(&id).copied().unwrap_or(0.0);
+                    let reveal_h = error_h_full * error_p.clamp(0.0, 1.0);
+                    let error_extra = if reveal_h > 0.01 { 6.0 + reveal_h } else { 0.0 };
                     let base_h = if enter_progress < 1.0 { (TASK_CARD_H * back.max(0.0)).clamp(8.0, TASK_CARD_H * 1.04) } else { TASK_CARD_H };
                     let card_h = base_h + if enter_progress >= 1.0 { error_extra } else { 0.0 };
                     let (rect, resp) = ui.allocate_exact_size(vec2(width, card_h), Sense::click());
@@ -820,6 +891,14 @@ impl ConverterApp {
                     let resp = if click_allowed { resp.on_hover_cursor(CursorIcon::PointingHand) } else { resp };
                     let hovered = resp.hovered() && enter_progress >= 1.0;
                     let cy = rect.top() + TASK_CARD_H / 2.0;
+                    // New rows unfold with a soft overshoot while their content
+                    // fades in against the queue surface.
+                    let mut painter = painter.clone();
+                    if enter_progress < 1.0 {
+                        let f = (enter_progress / 0.70).clamp(0.0, 1.0);
+                        painter.multiply_opacity(f * f * (3.0 - 2.0 * f));
+                    }
+                    let alert_dx = self.task_alerts.get(&id).map(|at| failure_shake_dx(at.elapsed().as_secs_f32())).unwrap_or(0.0);
 
                     // Background and editing / flash borders.
                     let card_bg = Rect::from_min_max(pos2(rect.left() + 5.0, rect.top() + 2.0), pos2(rect.right() - 5.0, rect.top() + TASK_CARD_H - 2.0));
@@ -857,6 +936,9 @@ impl ConverterApp {
                         cb_resp = cb_resp.on_hover_cursor(CursorIcon::PointingHand);
                     }
                     if is_completed {
+                        // Terminal cards use a static outcome mark; drop any
+                        // in-flight selection tick so it cannot hold the clock.
+                        self.task_check_anim.remove(&id);
                         let (_, failed) = task.state.completion_counts().unwrap_or((0, 0));
                         if failed == 0 {
                             painter.rect_filled(cb, CornerRadius::same(4), p.success_tint);
@@ -866,14 +948,26 @@ impl ConverterApp {
                             // Failure keeps the coral signal even though the task is terminal.
                             painter.rect_filled(cb, CornerRadius::same(4), p.danger_tint);
                             painter.rect_stroke(cb, CornerRadius::same(4), Stroke::new(1.0, p.danger_border), StrokeKind::Inside);
-                            icons::warning(&painter, cb.shrink(2.0), p.danger, 1.3);
+                            icons::warning(&painter, cb.shrink(2.0).translate(vec2(alert_dx * 0.55, 0.0)), p.danger, 1.3);
                         }
                     } else {
-                        painter.rect_filled(cb, CornerRadius::same(4), if task.checked { p.accent } else { p.well });
-                        painter.rect_stroke(cb, CornerRadius::same(4), Stroke::new(1.0, if task.checked { p.accent } else { p.line_strong }), StrokeKind::Inside);
-                        if task.checked {
-                            icons::check(&painter, cb.shrink(2.5), p.on_accent, 1.8);
-                        }
+                        // The fill and drawn tick ease together, and retract in
+                        // reverse when the task is unchecked.
+                        let check_target = if task.checked { 1.0 } else { 0.0 };
+                        let check_p = {
+                            let v = self.task_check_anim.entry(id).or_insert(check_target);
+                            let k = 1.0 - (-self.frame_dt.clamp(0.0, 0.1) * 20.0).exp();
+                            *v += (check_target - *v) * k;
+                            if (check_target - *v).abs() < 0.004 {
+                                *v = check_target;
+                            }
+                            *v
+                        };
+                        let fill = icons::lerp_color(p.well, p.accent, check_p);
+                        let border = icons::lerp_color(p.line_strong, p.accent, check_p);
+                        painter.rect_filled(cb, CornerRadius::same(4), fill);
+                        painter.rect_stroke(cb, CornerRadius::same(4), Stroke::new(1.0, border), StrokeKind::Inside);
+                        icons::check_partial(&painter, cb.shrink(2.5), p.on_accent, 1.8, check_p);
                         if cb_resp.has_focus() {
                             painter.rect_stroke(cb.expand(2.0), CornerRadius::same(6), Stroke::new(1.5, p.accent), StrokeKind::Inside);
                         }
@@ -1037,7 +1131,8 @@ impl ConverterApp {
                         let label = tf(lang, "task_failed_count", &[("n", &failed_count.to_string())]);
                         let ff = theme::font_semibold(11.0);
                         let fw = painter.layout_no_wrap(label.clone(), ff.clone(), Color32::WHITE).size().x + 26.0;
-                        let fr = Rect::from_min_size(pos2(rx_right - fw, rect.top() + TASK_CARD_H - 24.0), vec2(fw, 20.0));
+                        let fr = Rect::from_min_size(pos2(rx_right - fw, rect.top() + TASK_CARD_H - 24.0), vec2(fw, 20.0))
+                            .translate(vec2(alert_dx, 0.0));
                         let cr = ui.interact(fr, Id::new(("task_err_chip", id)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
                         if cr.hovered() {
                             painter.rect_filled(fr.expand(1.0), CornerRadius::same(6), with_alpha(p.danger, 0.12));
@@ -1052,9 +1147,11 @@ impl ConverterApp {
                         let _ = cr.on_hover_text(tr(lang, "failed_detail"));
                     }
 
-                    // Card interaction: single click focuses only. Editing is
-                    // entered via right-click, double-click, F2 or the sidebar
-                    // update/cancel controls while already editing.
+                    // Card interaction: single click focuses only. Double-click
+                    // opens this task's own output folder; it never enters
+                    // snapshot editing. Editing is entered explicitly via the
+                    // right-click menu, F2, or while already editing the
+                    // sidebar update/cancel controls remain available.
                     if resp.double_clicked() && click_allowed {
                         actions.push(Action::TaskCardDoubleClicked(id));
                     } else if resp.clicked() && click_allowed {
@@ -1067,7 +1164,6 @@ impl ConverterApp {
                     let l_front = tr(lang, "menu_move_front").to_string();
                     let l_back = tr(lang, "menu_move_back").to_string();
                     let l_remove = tr(lang, "menu_remove_task").to_string();
-                    let l_reveal = tr(lang, "menu_reveal").to_string();
                     let l_err = tr(lang, "failed_detail").to_string();
                     let l_output = tr(lang, "show_output").to_string();
                     let has_output = self
@@ -1104,20 +1200,20 @@ impl ConverterApp {
                             ui.close();
                         }
                         ui.separator();
-                        if ui.button(&l_reveal).clicked() {
-                            actions.push(Action::RevealTaskSource(id));
-                            ui.close();
-                        }
+                        // A sealed task may combine unrelated folders. There is
+                        // deliberately no "open source folder" here; the draft
+                        // list and output-menu entries keep their explicit nouns.
                         if ui.add_enabled(!busy, egui::Button::new(&l_remove)).clicked() {
                             actions.push(Action::RemoveTask(id));
                             ui.close();
                         }
                     });
 
-                    if show_error {
+                    if reveal_h > 0.01 {
                         if let Some(file) = failed_file.as_ref() {
-                            let panel = Rect::from_min_size(pos2(rect.left() + 18.0, rect.top() + TASK_CARD_H + 2.0), vec2(error_w, error_h));
-                            self.draw_task_error_panel(ui, panel, file, actions);
+                            let panel = Rect::from_min_size(pos2(rect.left() + 18.0, rect.top() + TASK_CARD_H + 2.0), vec2(error_w, error_h_full));
+                            let clip = Rect::from_min_max(panel.min, pos2(panel.max.x, panel.min.y + reveal_h));
+                            self.draw_task_error_panel(ui, panel, clip, file, actions);
                         }
                     }
                 }
@@ -1163,7 +1259,7 @@ impl ConverterApp {
         }
 
         // Keyboard support for the focused task card: Space toggles checked,
-        // Alt+Up/Down reorders, F2 edits the snapshot.
+        // Alt+Up/Down reorders, F2 explicitly opens snapshot editing.
         if input_allowed {
             if let Some(focus_id) = self.task_focus {
                 if let Some(focused_task) = tasks.iter().find(|t| t.id == focus_id) {
@@ -1672,7 +1768,7 @@ impl ConverterApp {
 #[cfg(test)]
 mod row_layout_tests {
     use super::{
-        row_text_width, workspace_heights, ROW_CHIP_FONT, ROW_CHIP_H, ROW_H, ROW_RIGHT_PAD, ROW_STATUS_W, ROW_TEXT_X,
+        row_text_width, workspace_heights, workspace_heights_with_error, ROW_CHIP_FONT, ROW_CHIP_H, ROW_H, ROW_RIGHT_PAD, ROW_STATUS_W, ROW_TEXT_X,
         SECTION_HEADER_H, TASK_CARD_H, TASKS_EMPTY_H, TASKS_HEADER_H, TASK_TROUGH_PAD,
     };
 
@@ -1759,6 +1855,25 @@ mod row_layout_tests {
         let visible_cards = ((huge - TASK_TROUGH_PAD) / TASK_CARD_H).floor() as usize;
         assert!(visible_cards >= 6, "capped trough should still show a useful stack, got {visible_cards}");
         assert!(80 > visible_cards, "overflowing cards scroll inside the trough");
+    }
+
+    /// Opening an inline error expands that card by the measured panel height
+    /// and lifts the bottom-anchored trough just enough to show all of it.
+    #[test]
+    fn expanded_error_panel_grows_the_trough_without_changing_card_slots() {
+        let room = 1000.0;
+        let (_, one) = workspace_heights(room, true, true, 1);
+        let panel = 180.0f32;
+        let (_, opened) = workspace_heights_with_error(room, true, true, 1, 6.0 + panel);
+        assert!((opened - (one + 6.0 + panel)).abs() < 1e-3, "single card rises to reveal the full panel");
+        let (_, two_open) = workspace_heights_with_error(room, true, true, 2, 6.0 + panel);
+        assert!((two_open - (one + TASK_CARD_H + 6.0 + panel)).abs() < 1e-3, "the second task still owns exactly one slot");
+        // The half-workspace cap still wins for a long queue; the extra panel
+        // height is then reached by scrolling rather than growing over the draft.
+        let cap = room * 0.5 - TASKS_HEADER_H;
+        let (_, capped) = workspace_heights_with_error(room, true, true, 40, 6.0 + panel);
+        assert_eq!(capped, cap);
+        assert!(capped.is_finite() && capped >= 0.0);
     }
 
     #[test]

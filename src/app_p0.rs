@@ -234,6 +234,14 @@ impl ConverterApp {
             );
             return;
         }
+        if self.output_content == OutputContent::Separate && self.copy_video_stream {
+            self.set_notice(
+                NoticeKind::Warn,
+                self.t("copy_video_blocked_title").into(),
+                self.t("copy_video_blocked_body").into(),
+            );
+            return;
+        }
         if self.trim_dialog.is_some() {
             return;
         }
@@ -328,6 +336,18 @@ impl ConverterApp {
         if next != OutputContent::FullVideo {
             self.remux_only = false;
         }
+        // Same rule whether Separate was chosen from the task picker or from
+        // this in-sidebar Output content segmented control: an existing trim
+        // range needs the encoder path, so the incompatible fast-copy default
+        // turns off explicitly (with a notice) instead of carrying into a
+        // snapshot that could only fail preflight.
+        if next == OutputContent::Separate
+            && self.copy_video_stream
+            && self.queue.iter().any(|f| self.extras.get(&f.id).and_then(|e| e.trim).is_some())
+        {
+            self.copy_video_stream = false;
+            self.set_notice(NoticeKind::Warn, self.t("copy_video_blocked_title").into(), self.t("copy_video_auto_off_trim").into());
+        }
         self.preview_dirty = true;
         let line = tf(self.lang, "log_output_content_switched", &[("label", tr(self.lang, output_content_label_key(next)))]);
         self.log(line, LogTone::Accent);
@@ -363,6 +383,30 @@ impl ConverterApp {
             self.remux_only = false;
             self.log_normal(tf(self.lang, "log_remux_off", &[]));
         }
+        self.preview_dirty = true;
+        self.save_now();
+    }
+
+    /// Separate's fast picture path. Turning it off only changes how video is
+    /// produced; the audio format, loudness choice and standalone soundtrack
+    /// are untouched. It is snapshotted with the task like every other recipe
+    /// choice, and running tasks keep the value they were latched with.
+    fn set_copy_video_stream(&mut self, enabled: bool) {
+        if self.output_content != OutputContent::Separate || self.copy_video_stream == enabled {
+            return;
+        }
+        if enabled && self.queue.iter().any(|f| self.extras.get(&f.id).and_then(|e| e.trim).is_some()) {
+            self.set_notice(
+                NoticeKind::Warn,
+                self.t("copy_video_blocked_title").into(),
+                self.t("copy_video_blocked_body").into(),
+            );
+            return;
+        }
+        self.copy_video_stream = enabled;
+        let key = if enabled { "log_copy_video_on" } else { "log_copy_video_off" };
+        let line = tr(self.lang, key).to_string();
+        self.log(line, if enabled { LogTone::Accent } else { LogTone::Normal });
         self.preview_dirty = true;
         self.save_now();
     }

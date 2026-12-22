@@ -53,7 +53,7 @@ impl AudioFormat {
         AudioFormat::Wav,
         AudioFormat::Opus,
     ];
-    pub const DEFAULT: AudioFormat = AudioFormat::M4a;
+    pub const DEFAULT: AudioFormat = AudioFormat::Mp3;
     pub fn key(self) -> &'static str {
         match self {
             AudioFormat::M4a => "m4a",
@@ -117,6 +117,45 @@ impl AudioFormat {
             AudioFormat::Flac => vec!["-c:a".into(), "flac".into(), "-compression_level".into(), "5".into()],
             AudioFormat::Wav => vec!["-c:a".into(), "pcm_s16le".into()],
             AudioFormat::Opus => vec!["-c:a".into(), "libopus".into(), "-b:a".into(), format!("{kbps}k")],
+        }
+    }
+
+    /// Bitrate for standalone audio extraction, which has no user-facing
+    /// quality tier. A different lossy target is encoded with headroom over
+    /// the source: at least 192 kbps, or the source soundtrack's own bitrate
+    /// when that is higher, capped at what the target encoder handles well.
+    /// `None` means the target is lossless (FLAC or 16-bit PCM WAV) and has no
+    /// bitrate knob. Unknown source bitrate falls back to the protected 192.
+    pub fn source_preserving_kbps(self, source_kbps: Option<u32>) -> Option<u32> {
+        let source = source_kbps.filter(|k| *k > 0).unwrap_or(192);
+        match self {
+            AudioFormat::Flac | AudioFormat::Wav => None,
+            AudioFormat::Mp3 => Some(source.max(192).min(320)),
+            AudioFormat::M4a => Some(source.max(192).min(320)),
+            AudioFormat::Opus => Some(source.max(192).min(256)),
+        }
+    }
+
+    /// Encode arguments for audio-only extraction. This deliberately ignores
+    /// `Quality`: that tier belongs to video encoding / the separate sidecar.
+    /// Matching codecs are stream-copied before this is consulted; when a
+    /// transcode is unavoidable, the encoder is driven from source facts.
+    pub fn source_preserving_encoder_args(self, source_kbps: Option<u32>) -> Vec<String> {
+        match self {
+            AudioFormat::Flac => self.encoder_args(Quality::Medium),
+            AudioFormat::Wav => self.encoder_args(Quality::Medium),
+            AudioFormat::M4a => {
+                let kbps = self.source_preserving_kbps(source_kbps).unwrap_or(192);
+                vec!["-c:a".into(), "aac".into(), "-b:a".into(), format!("{kbps}k")]
+            }
+            AudioFormat::Mp3 => {
+                let kbps = self.source_preserving_kbps(source_kbps).unwrap_or(192);
+                vec!["-c:a".into(), "libmp3lame".into(), "-b:a".into(), format!("{kbps}k")]
+            }
+            AudioFormat::Opus => {
+                let kbps = self.source_preserving_kbps(source_kbps).unwrap_or(192);
+                vec!["-c:a".into(), "libopus".into(), "-b:a".into(), format!("{kbps}k")]
+            }
         }
     }
 }
@@ -438,6 +477,58 @@ mod tests {
         }
         assert!(AudioFormat::Mp3.encoder_args(Quality::High).join(" ").contains("192k"));
         assert!(AudioFormat::Flac.encoder_args(Quality::Medium).join(" ").contains("flac"));
+        assert_eq!(AudioFormat::DEFAULT, AudioFormat::Mp3, "a fresh extraction template defaults to MP3");
+    }
+
+    #[test]
+    fn audio_only_encoder_follows_source_quality_instead_of_the_video_tier() {
+        // No quality argument changes these results: the video tier never drives audio extraction.
+        let source_cases = [
+            (AudioFormat::Mp3, Some(128), "192k"),
+            (AudioFormat::Mp3, Some(256), "256k"),
+            (AudioFormat::Mp3, Some(1000), "320k"),
+            (AudioFormat::M4a, None, "192k"),
+            (AudioFormat::M4a, Some(320), "320k"),
+            (AudioFormat::M4a, Some(64), "192k"),
+            (AudioFormat::Opus, Some(96), "192k"),
+            (AudioFormat::Opus, Some(240), "240k"),
+            (AudioFormat::Opus, Some(512), "256k"),
+        ];
+        for (format, source, expected) in source_cases {
+            let args = format.source_preserving_encoder_args(source);
+            let bitrate = args.iter().position(|a| a == "-b:a").map(|i| args[i + 1].as_str());
+            assert_eq!(bitrate, Some(expected), "{format:?} from source {source:?}: {args:?}");
+        }
+        for format in [AudioFormat::Flac, AudioFormat::Wav] {
+            let args = format.source_preserving_encoder_args(Some(320));
+            assert!(!args.iter().any(|a| a == "-b:a"), "{format:?} is lossless and has no tier bitrate: {args:?}");
+            assert!(args.iter().any(|a| a == "-c:a"));
+        }
+        assert_eq!(AudioFormat::Flac.source_preserving_kbps(Some(1536)), None);
+        assert_eq!(AudioFormat::Wav.source_preserving_kbps(Some(1411)), None);
+    }
+
+    #[test]
+    fn extraction_command_copies_matching_codec_and_transcodes_other_targets_without_a_tier() {
+        let copied = crate::ffmpeg::audio_export_preserving_command(
+            "ffmpeg", "in.mp4", AudioFormat::Mp3, None, None, false, Some("mp3"), Some(48_000), Some(256), "out.mp3",
+        );
+        assert!(copied.windows(2).any(|w| w == ["-c:a", "copy"]), "same codec must stay bit-exact: {copied:?}");
+        assert!(!copied.iter().any(|a| a == "-b:a"));
+
+        let mp3 = crate::ffmpeg::audio_export_preserving_command(
+            "ffmpeg", "in.mp4", AudioFormat::Mp3, None, None, false, Some("aac"), Some(48_000), Some(256), "out.mp3",
+        );
+        assert!(mp3.windows(2).any(|w| w == ["-c:a", "libmp3lame"]), "{mp3:?}");
+        assert!(mp3.windows(2).any(|w| w == ["-b:a", "256k"]), "{mp3:?}");
+        assert!(!mp3.iter().any(|a| a == "128k"), "no hidden Medium tier");
+
+        let trimmed = crate::ffmpeg::audio_export_preserving_command(
+            "ffmpeg", "in.mp4", AudioFormat::Mp3, Some(1.0), Some(2.0), false, Some("mp3"), Some(48_000), Some(128), "out.mp3",
+        );
+        assert!(!trimmed.iter().any(|a| a == "copy"), "a cut cannot be stream-copied: {trimmed:?}");
+        assert!(trimmed.windows(2).any(|w| w == ["-b:a", "192k"]));
+        assert!(trimmed.windows(2).any(|w| w[0] == "-af"), "{trimmed:?}");
     }
 
     #[test]

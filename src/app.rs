@@ -216,6 +216,9 @@ struct BatchRun {
     output_content: OutputContent,
     audio_format: AudioFormat,
     remux_only: bool,
+    /// Latched Separate fast-path choice, for truthful footer copy and
+    /// next-batch badges while a running task keeps its own snapshot.
+    copy_video_stream: bool,
     /// Task id for every worker slot, parallel to `fractions` / `displayed`.
     item_ids: Vec<ItemId>,
     total: usize,
@@ -256,6 +259,7 @@ struct Completion {
 /// Everything the draft area owned before entering snapshot-edit mode, so the
 /// user's unfinished draft is stashed in memory and restored untouched.
 struct DraftStash {
+    copy_video_stream: bool,
     queue: Vec<FileItem>,
     extras: HashMap<ItemId, TaskExtras>,
     selected: HashSet<usize>,
@@ -350,6 +354,117 @@ impl ControlAnim {
             && (self.remux_switch - t(cs.remux_switch)).abs() < 0.002
             && (self.file_name_mode - t(cs.file_name_mode)).abs() < 0.002
     }
+}
+
+/// A moving tonal thumb for segmented choices and the loudness switch.
+/// Coordinates are relative to the control's outer track so scrolling the
+/// sidebar can never pull an in-flight thumb away from its track.
+#[derive(Clone, Copy, Debug, Default)]
+struct SlideAnim {
+    rect: [f32; 4],
+    valid: bool,
+    moving: bool,
+}
+
+impl SlideAnim {
+    /// Exponentially approach the target rect; snap once within 0.04 px.
+    /// Returns true when settled. The first observation snaps immediately so
+    /// restored preferences never play a startup animation.
+    fn approach(&mut self, target: [f32; 4], dt: f32) -> bool {
+        if !self.valid {
+            self.rect = target;
+            self.valid = true;
+            self.moving = false;
+            return true;
+        }
+        let k = 1.0 - (-dt.clamp(0.0, 0.1) * 18.0).exp();
+        let mut done = true;
+        for (cur, want) in self.rect.iter_mut().zip(target) {
+            let diff = want - *cur;
+            *cur += diff * k;
+            if diff.abs() > 0.04 {
+                done = false;
+            }
+        }
+        if done {
+            self.rect = target;
+        }
+        self.moving = !done;
+        done
+    }
+
+    fn rect_in(&self, track: Rect) -> Rect {
+        Rect::from_min_size(pos2(track.left() + self.rect[0], track.top() + self.rect[1]), vec2(self.rect[2], self.rect[3]))
+    }
+}
+
+/// Independent sliding thumbs for every segmented control in the app.
+#[derive(Clone, Copy, Debug, Default)]
+struct SegmentAnimations {
+    output_content: SlideAnim,
+    audio_format: SlideAnim,
+    copy_video: SlideAnim,
+    encoding: SlideAnim,
+    quality: SlideAnim,
+    prores: SlideAnim,
+    resolution: SlideAnim,
+    file_name: SlideAnim,
+    language: SlideAnim,
+    loudness: SlideAnim,
+}
+
+impl SegmentAnimations {
+    /// A control can disappear mid-slide (e.g. switching to audio-only hides
+    /// the video quality tier). Visibility is decided while drawing, so clear
+    /// last frame's flags first; only controls actually drawn and still
+    /// approaching their target keep requesting frames. Hidden thumbs resume
+    /// from where they stopped when their control returns.
+    fn begin_frame(&mut self) {
+        for a in [
+            &mut self.output_content,
+            &mut self.audio_format,
+            &mut self.copy_video,
+            &mut self.encoding,
+            &mut self.quality,
+            &mut self.prores,
+            &mut self.resolution,
+            &mut self.file_name,
+            &mut self.language,
+            &mut self.loudness,
+        ] {
+            a.moving = false;
+        }
+    }
+
+    fn any_moving(&self) -> bool {
+        [
+            self.output_content,
+            self.audio_format,
+            self.copy_video,
+            self.encoding,
+            self.quality,
+            self.prores,
+            self.resolution,
+            self.file_name,
+            self.language,
+            self.loudness,
+        ]
+        .iter()
+        .any(|a| a.moving)
+    }
+}
+
+/// One-shot horizontal shake for an error badge: three decaying cycles over
+/// 0.42 s. Zero at both ends so it can never look like a looping attention
+/// grab; the coral colour and warning words remain the persistent signal.
+const ERROR_SHAKE_SECS: f32 = 0.42;
+fn failure_shake_dx(age: f32) -> f32 {
+    if !age.is_finite() || age <= 0.0 || age >= ERROR_SHAKE_SECS {
+        return 0.0;
+    }
+    let t = age / ERROR_SHAKE_SECS;
+    let decay = (1.0 - t) * (1.0 - t);
+    3.0 * decay * (age * std::f32::consts::TAU * 7.0).sin()
 }
 
 /// Overall run accounting across sequentially dispatched tasks.
@@ -469,6 +584,9 @@ enum Action {
     SetAudioFormat(AudioFormat),
     SetRemuxOnly(bool),
     SetLoudness(bool),
+    /// Separate's "copy video stream only (fast)" switch. Independent of
+    /// loudness and audio format, which continue to apply to the soundtrack.
+    SetCopyVideoStream(bool),
     ToggleAdvanced,
     // ---- Task-model additions.
     SelectTaskKind(TaskKind),
@@ -480,6 +598,7 @@ enum Action {
     DiscardEditKeep,
     ToggleTaskChecked(u64),
     SetAllTasksChecked(bool),
+    InvertTasksChecked,
     RemoveTask(u64),
     ClearTasks,
     MoveTask(u64, usize),
@@ -487,7 +606,6 @@ enum Action {
     ToggleDraftCollapsed,
     ToggleTasksCollapsed,
     ToggleTaskError(u64),
-    RevealTaskSource(u64),
     /// Open the published output of a finished task from its in-place card.
     RevealTaskOutput(u64),
     TaskCardDoubleClicked(u64),
@@ -633,6 +751,9 @@ pub struct ConverterApp {
     audio_format: AudioFormat,
     remux_only: bool,
     loudness: bool,
+    /// Draft/snapshot choice for Separate's fast picture path. Fresh drafts
+    /// default to on; video encoding options keep their values for when it is off.
+    copy_video_stream: bool,
     /// Whether the sidebar's secondary "附加处理" tray shows its controls.
     advanced_open: bool,
     /// Per-file trim and external subtitle choices, keyed by stable queue id.
@@ -709,7 +830,16 @@ pub struct ConverterApp {
     drag_task: Option<u64>,
     drag_insert: Option<usize>,
     transport_anim: f32,
-    quality_thumb: f32,
+    /// Last frame delta, so controls drawn deep in the sidebar can advance
+    /// their own thumbs against their measured cell geometry.
+    frame_dt: f32,
+    seg_anim: SegmentAnimations,
+    /// Per-task checkbox fill/check-stroke progress (0 unselected, 1 checked).
+    task_check_anim: HashMap<u64, f32>,
+    /// Per-task inline error panel reveal progress.
+    error_reveal: HashMap<u64, f32>,
+    /// Start instants of the one-shot warning-badge shake.
+    task_alerts: HashMap<u64, Instant>,
     control_anim: ControlAnim,
 
     batch: Option<BatchRun>,
@@ -749,6 +879,9 @@ pub struct ConverterApp {
     update_check_error: Option<String>,
     /// Present only in the freshly relaunched process: the hand-off report.
     update_report: Option<UpdateReport>,
+    /// Opens a folder in the system file manager. A function pointer keeps the
+    /// card click path testable without launching Explorer from unit tests.
+    open_folder: fn(&str),
 }
 
 impl ConverterApp {
@@ -816,6 +949,7 @@ impl ConverterApp {
             audio_format: AudioFormat::DEFAULT,
             remux_only: false,
             loudness: false,
+            copy_video_stream: true,
             advanced_open: false,
             extras: HashMap::new(),
             trim_dialog: None,
@@ -859,7 +993,11 @@ impl ConverterApp {
             drag_task: None,
             drag_insert: None,
             transport_anim: 0.0,
-            quality_thumb: 1.0,
+            frame_dt: 1.0 / 60.0,
+            seg_anim: SegmentAnimations::default(),
+            task_check_anim: HashMap::new(),
+            error_reveal: HashMap::new(),
+            task_alerts: HashMap::new(),
             control_anim: ControlAnim::new(true),
             batch: None,
             worker_rx: None,
@@ -885,6 +1023,7 @@ impl ConverterApp {
             update_failure: None,
             update_check_error: None,
             update_report: restored_report,
+            open_folder: explorer::open_folder,
         }
     }
 
@@ -937,6 +1076,10 @@ impl ConverterApp {
         let backend_key = if self.remux_only || self.output_content == OutputContent::AudioOnly {
             first_backend_for(template.video).key.to_string()
         } else {
+            // Copy-mode snapshots keep the draft's real backend choice too.
+            // prepare_batch ignores it and never validates/launches a video
+            // encoder while copying; keeping it means turning copy OFF while
+            // editing that snapshot restores the person's acceleration pick.
             self.backend()
                 .or_else(|| backend_by_key(first_backend_for(template.video).key))
                 .map(|b| b.key.to_string())
@@ -954,6 +1097,7 @@ impl ConverterApp {
             audio_format: self.audio_format,
             remux_only: self.remux_only,
             loudness: self.loudness && !self.remux_only,
+            copy_video_stream: self.copy_video_stream,
         }
         .normalized()
     }
@@ -974,6 +1118,7 @@ impl ConverterApp {
         self.audio_format = params.audio_format;
         self.remux_only = params.remux_only;
         self.loudness = params.loudness;
+        self.copy_video_stream = params.copy_video_stream;
         self.selected_backend = backend_by_key(&params.backend_key)
             .filter(|b| b.video == params.template.video)
             .map(|b| b.key);
@@ -1029,6 +1174,7 @@ impl ConverterApp {
             audio_format: self.audio_format,
             remux_only: self.remux_only,
             loudness: self.loudness,
+            copy_video_stream: self.copy_video_stream,
             selected_backend: self.selected_backend,
             preview_dirty: self.preview_dirty,
         }
@@ -1050,6 +1196,7 @@ impl ConverterApp {
         self.audio_format = stash.audio_format;
         self.remux_only = stash.remux_only;
         self.loudness = stash.loudness;
+        self.copy_video_stream = stash.copy_video_stream;
         self.selected_backend = stash.selected_backend;
         self.preview_dirty = true;
     }
@@ -1111,6 +1258,13 @@ impl ConverterApp {
             TaskKind::Separate => {
                 self.remux_only = false;
                 self.output_content = OutputContent::Separate;
+                // Stream copy cannot make a frame-exact cut. A draft that
+                // already carries trim ranges enters Separate on the encoding
+                // path instead of carrying an impossible default into a task.
+                if self.copy_video_stream && self.queue.iter().any(|f| self.extras.get(&f.id).and_then(|e| e.trim).is_some()) {
+                    self.copy_video_stream = false;
+                    self.set_notice(NoticeKind::Warn, self.t("copy_video_blocked_title").into(), self.t("copy_video_auto_off_trim").into());
+                }
             }
             TaskKind::Merge => return,
         }
@@ -1166,6 +1320,23 @@ impl ConverterApp {
         self.set_status(status);
     }
 
+    /// Double-clicking a task card opens the output folder frozen into that
+    /// task's snapshot. It never enters or disturbs snapshot editing, and it
+    /// works for queued/running/paused/finished cards without touching the
+    /// draft. A folder that does not exist yet is explained rather than
+    /// creating directories as a side effect of a click.
+    fn open_task_output_folder(&mut self, id: u64) {
+        let Some(task) = self.tasks.get(id) else { return };
+        let dir = clean_path(&settings::resolve_output_dir(&task.params.output_dir));
+        if Path::new(&dir).is_dir() {
+            (self.open_folder)(&dir);
+            return;
+        }
+        let title = self.t("task_output_missing_title").to_string();
+        let body = tf(self.lang, "task_output_missing_body", &[("path", &dir)]);
+        self.set_notice(NoticeKind::Info, title, body);
+    }
+
     fn enter_task_edit(&mut self, id: u64) {
         if self.is_busy() {
             self.set_notice(NoticeKind::Info, self.t("task_locked_tip").into(), String::new());
@@ -1185,7 +1356,8 @@ impl ConverterApp {
             }
             // Nothing was changed: the current snapshot is only being
             // inspected, so put the untouched draft back and follow the user's
-            // double-click to the next snapshot without a cancel/discard step.
+            // explicit edit request to the next snapshot without a
+            // cancel/discard step.
             self.restore_after_edit();
         }
         let Some(task) = self.tasks.get(id).cloned() else { return };
@@ -1319,6 +1491,10 @@ impl ConverterApp {
                 format!("remux only works on whole files; cannot trim: {file}"),
                 FailureReason::InvalidCombination,
             ),
+            PrepareError::TrimInVideoCopy(file) => (
+                format!("copy video stream only cannot trim compressed video: {file}. Turn off “copy video stream only (fast)” before trimming."),
+                FailureReason::InvalidCombination,
+            ),
             PrepareError::SubtitleUnsupported { file, subtitle, target } => (
                 format!("subtitle is not supported by the target container: {file} / {subtitle} -> {target}"),
                 FailureReason::SubtitleUnsupported,
@@ -1384,6 +1560,7 @@ impl ConverterApp {
                     let output_content = job.output_content;
                     let audio_format = job.audio_format;
                     let remux_only = job.remux_only;
+                    let copy_video_stream = job.copy_video_stream;
                     let finals = job.finals.clone();
                     self.log_task_start(&task, &job, total);
                     let (control, rx) = worker::spawn_batch(job);
@@ -1415,6 +1592,7 @@ impl ConverterApp {
                         output_content,
                         audio_format,
                         remux_only,
+                        copy_video_stream,
                         item_ids,
                         total,
                         finished: 0,
@@ -1440,6 +1618,7 @@ impl ConverterApp {
                         info.finished_tasks += 1;
                     }
                     self.store_task_results(task_id, files);
+                    self.task_alerts.insert(task_id, Instant::now());
                     let (done, failed) = self
                         .task_results
                         .get(&task_id)
@@ -1465,11 +1644,30 @@ impl ConverterApp {
         let template = job.template;
         let concurrency = job.concurrency;
         let audio_only_now = output_content == OutputContent::AudioOnly;
+        if job.copy_video_stream {
+            // No picture encoder was selected or launched. Say exactly what
+            // the fast path does instead of borrowing an encoder name, grade
+            // or target codec that never reached FFmpeg.
+            let line = tf(
+                lang,
+                "log_start_copy_video",
+                &[
+                    ("total", &total.to_string()),
+                    ("n", &concurrency.to_string()),
+                    ("container", template.container.display()),
+                    ("audio", audio_format.display()),
+                ],
+            );
+            self.log(line, LogTone::Accent);
+            self.log_output_plan(&job.sources, &job.finals, &job.output_dir);
+            return;
+        }
         let grade = if remux_only {
             tr(lang, "remux_log_detail").to_string()
-        } else if audio_only_now && matches!(audio_format, AudioFormat::Flac | AudioFormat::Wav) {
-            tr(lang, "lossless_grade").to_string()
-        } else if template.video == VideoCodec::ProRes && !audio_only_now {
+        } else if audio_only_now {
+            // No tier reaches the audio-only encoder; record the actual policy.
+            tr(lang, "audio_quality_source").to_string()
+        } else if template.video == VideoCodec::ProRes {
             job.prores_profile.display().to_string()
         } else {
             tr(lang, params.quality.label_key()).to_string()
@@ -1502,7 +1700,7 @@ impl ConverterApp {
         );
         self.log(start_line, LogTone::Accent);
         self.log_output_plan(&job.sources, &job.finals, &job.output_dir);
-        if !remux_only && !audio_only_now && backend_by_key(job.backend_key.as_str()).map(|b| b.codec) == Some("libsvtav1") {
+        if !remux_only && !audio_only_now && !job.copy_video_stream && backend_by_key(job.backend_key.as_str()).map(|b| b.codec) == Some("libsvtav1") {
             let line = tf(lang, "log_cpu_slow", &[]);
             self.log(line, LogTone::Dim);
         }
@@ -2315,17 +2513,20 @@ impl ConverterApp {
                     }
                     let Some(&id) = batch.item_ids.get(idx) else { continue };
                     if let Some(p) = pct {
-                        batch.fractions[idx] = (p / 100.0).clamp(0.0, 1.0);
+                        // Stages report into disjoint ranges (sidecar 0–3%,
+                        // picture 3–97%, finalizing 100%). Ignore any late or
+                        // out-of-order lower tick so the ruler never rewinds.
+                        let next = (p / 100.0).clamp(0.0, 1.0);
+                        if next > batch.fractions[idx] {
+                            batch.fractions[idx] = next;
+                        }
                     }
+                    let overall_pct = batch.fractions[idx] * 100.0;
                     let Some(file) = self.active_items.iter_mut().find(|f| f.id == id) else { continue };
                     if matches!(file.status, RowStatus::Running { finalizing: true, .. }) {
                         continue;
                     }
-                    let shown = match &file.status {
-                        RowStatus::Running { pct: Some(prev), .. } => Some(pct.unwrap_or(*prev)),
-                        _ => Some(pct.unwrap_or(0.0)),
-                    };
-                    file.status = RowStatus::Running { pct: shown, eta, finalizing: false };
+                    file.status = RowStatus::Running { pct: Some(overall_pct), eta, finalizing: false };
                 }
                 WorkerEvent::FileFinalizing { batch_id, idx } => {
                     let Some(batch) = &mut self.batch else { continue };
@@ -2350,6 +2551,7 @@ impl ConverterApp {
                         continue;
                     }
                     let Some(&id) = batch.item_ids.get(idx) else { continue };
+                    let task_id = batch.task_id;
                     let Some(pos) = self.active_items.iter().position(|f| f.id == id) else { continue };
                     let source = self.active_items[pos].path.clone();
                     match outcome {
@@ -2403,6 +2605,9 @@ impl ConverterApp {
                             if let Some(info) = &mut self.run_info {
                                 info.failed_files += 1;
                             }
+                            // A new failure gives its warning badge one short
+                            // shake; repeated failures retrigger it once each.
+                            self.task_alerts.insert(task_id, Instant::now());
                             self.log(log_text, LogTone::Bad);
                         }
                         FileOutcome::Canceled => {
@@ -2571,6 +2776,7 @@ impl ConverterApp {
                     return;
                 }
                 let previous_codec = self.template.video;
+                let copy_active = self.output_content == OutputContent::Separate && self.copy_video_stream;
                 self.template = next;
                 self.template_menu_open = false;
                 // Encoder keys are codec-specific. Staying on the same codec
@@ -2580,17 +2786,26 @@ impl ConverterApp {
                     self.selected_backend = self.preferred_backend(next.video);
                     self.start_probing_codec(next.video, false);
                 }
-                let target = next.label();
-                let line = tf(self.lang, "log_template_switched", &[("target", &target)]);
-                self.log(line, LogTone::Accent);
-                if previous_codec != next.video {
-                    if let Some(b) = self.backend() {
-                        let line = tf(self.lang, "log_acceleration", &[("label", b.label)]);
-                        self.log(line, LogTone::Accent);
+                if copy_active {
+                    // Only the target container and audio recipe change while
+                    // video is stream-copied. Do not announce an encoder that
+                    // will not run. The backend selection is still kept up to
+                    // date underneath for the moment the switch is turned off.
+                    let line = tf(self.lang, "log_copy_container_switched", &[("container", next.container.display())]);
+                    self.log(line, LogTone::Accent);
+                } else {
+                    let target = next.label();
+                    let line = tf(self.lang, "log_template_switched", &[("target", &target)]);
+                    self.log(line, LogTone::Accent);
+                    if previous_codec != next.video {
+                        if let Some(b) = self.backend() {
+                            let line = tf(self.lang, "log_acceleration", &[("label", b.label)]);
+                            self.log(line, LogTone::Accent);
+                        }
                     }
-                }
-                if self.backend().is_some() {
-                    self.log_encoder_info();
+                    if self.backend().is_some() {
+                        self.log_encoder_info();
+                    }
                 }
                 self.save_now();
                 ctx.request_repaint();
@@ -2672,6 +2887,7 @@ impl ConverterApp {
             Action::SetAudioFormat(format) => self.set_audio_format(format),
             Action::SetRemuxOnly(enabled) => self.set_remux_only(enabled),
             Action::SetLoudness(enabled) => self.set_loudness(enabled),
+            Action::SetCopyVideoStream(enabled) => self.set_copy_video_stream(enabled),
             Action::ToggleAdvanced => self.advanced_open = !self.advanced_open,
             Action::CloseDialogCancel => self.close_dialog = false,
             Action::CloseDialogQuit => {
@@ -2711,6 +2927,12 @@ impl ConverterApp {
                 for id in ids {
                     self.tasks.set_checked(id, checked);
                 }
+            }
+            Action::InvertTasksChecked => {
+                if self.is_busy() {
+                    return;
+                }
+                self.tasks.invert_checked();
             }
             Action::RemoveTask(id) => {
                 if self.is_busy() {
@@ -2772,13 +2994,6 @@ impl ConverterApp {
                     self.task_error_open = Some(id);
                 }
             }
-            Action::RevealTaskSource(id) => {
-                if let Some(task) = self.tasks.get(id) {
-                    if let Some(first) = task.inputs.first() {
-                        explorer::open_in_explorer(&first.path);
-                    }
-                }
-            }
             Action::RevealTaskOutput(id) => {
                 if let Some(final_path) = self.task_results.get(&id).and_then(|files| {
                     files.iter().find_map(|f| match &f.status {
@@ -2789,7 +3004,7 @@ impl ConverterApp {
                     explorer::open_in_explorer(&final_path);
                 }
             }
-            Action::TaskCardDoubleClicked(id) => self.enter_task_edit(id),
+            Action::TaskCardDoubleClicked(id) => self.open_task_output_folder(id),
             Action::ToggleTaskMenu => {
                 self.task_menu_open = !self.task_menu_open;
                 if self.task_menu_open {
@@ -2953,6 +3168,13 @@ impl ConverterApp {
         let now = ctx.input(|i| i.time);
         let dt = ((now - self.last_frame) as f32).clamp(0.0, 0.25);
         self.last_frame = now;
+        self.frame_dt = dt;
+        self.seg_anim.begin_frame();
+        // Removed tasks must not leave a half-finished animation behind that
+        // would keep the frame clock awake forever.
+        let live_tasks: HashSet<u64> = self.tasks.tasks().iter().map(|t| t.id).collect();
+        self.task_check_anim.retain(|id, _| live_tasks.contains(id));
+        self.error_reveal.retain(|id, _| live_tasks.contains(id));
 
         // Closing the floating log window is local to that window: remember
         // that it is hidden, keep every entry, and keep the main batch running.
@@ -3018,8 +3240,6 @@ impl ConverterApp {
         // ---- animation clocks (all ease-out, snap when within a pixel).
         let cs = self.now_params().control_state();
         self.control_anim.approach(&cs, dt);
-        let thumb_idx = Quality::ALL.iter().position(|q| *q == self.quality).unwrap_or(1) as f32;
-        self.quality_thumb += (thumb_idx - self.quality_thumb) * (1.0 - (-dt * 16.0).exp());
         let transport_target = if self.lifecycle == Lifecycle::Stopped { 0.0 } else { 1.0 };
         self.transport_anim += (transport_target - self.transport_anim) * (1.0 - (-dt * 11.0).exp());
         if (transport_target - self.transport_anim).abs() < 0.002 {
@@ -3036,6 +3256,8 @@ impl ConverterApp {
                 self.task_flash = None;
             }
         }
+        let shake_window = Duration::from_secs_f32(ERROR_SHAKE_SECS + 0.06);
+        self.task_alerts.retain(|_, at| at.elapsed() < shake_window);
 
         // Smooth the per-file progress so bars glide between ffmpeg reports.
         if let Some(batch) = &mut self.batch {
@@ -3136,6 +3358,7 @@ impl ConverterApp {
         self.draw_update_dialogs(ctx);
         self.draw_p0_dialogs(ui, ctx, gl);
 
+        let had_actions = !actions.is_empty();
         for action in actions {
             self.apply_action(action, ctx);
         }
@@ -3187,7 +3410,11 @@ impl ConverterApp {
             || (transport_target - self.transport_anim).abs() > 0.002
             || self.task_enter.is_some()
             || self.task_flash.is_some()
-            || (thumb_idx - self.quality_thumb).abs() > 0.01;
+            || self.seg_anim.any_moving()
+            || self.task_check_anim.values().any(|v| *v > 0.002 && *v < 0.998)
+            || self.error_reveal.values().any(|v| *v > 0.002 && *v < 0.998)
+            || !self.task_alerts.is_empty()
+            || had_actions;
         // Idle surfaces stay static: the Add Files button no longer pulses, so
         // nothing here schedules repaints just because the draft is empty.
         let needs_clock = animating
@@ -3201,7 +3428,12 @@ impl ConverterApp {
             || self.lifecycle == Lifecycle::Running;
         let _ = now_instant;
         if needs_clock {
-            ctx.request_repaint_after(Duration::from_millis(50));
+            // Animate on the display's own cadence. A 50 ms timer capped the
+            // ruler, sweep and every thumb at ~20 fps, which read as judder
+            // even though egui's renderer was already painting on the GPU.
+            // VSync-paced frames keep the same clocks smooth; paused/static
+            // states below still sleep instead of spinning.
+            ctx.request_repaint();
         } else if poll_paused {
             ctx.request_repaint_after(Duration::from_millis(250));
         } else if self.copied_at.is_some() {
@@ -3262,19 +3494,26 @@ impl ConverterApp {
         painter.rect_filled(pill_rect, CornerRadius::same(9), p.raised);
         painter.rect_stroke(pill_rect, CornerRadius::same(9), Stroke::new(1.0, p.line), StrokeKind::Inside);
         let langs = [(Lang::Zh, "中"), (Lang::Ja, "日"), (Lang::En, "EN")];
-        let mut sx = pill_rect.left() + 3.0;
-        for ((l, label), sw) in langs.iter().zip(seg_w.iter()) {
-            let cell = Rect::from_min_size(pos2(sx, pill_rect.top() + 3.0), vec2(*sw, 26.0));
-            sx += *sw;
+        let lang_offsets = [0.0f32, 34.0, 68.0];
+        let active_lang = langs.iter().position(|(l, _)| *l == lang).unwrap_or(0);
+        self.seg_anim.language.approach(
+            [3.0 + lang_offsets[active_lang], 3.0, seg_w[active_lang], 26.0],
+            self.frame_dt,
+        );
+        let lang_thumb = self.seg_anim.language.rect_in(pill_rect);
+        painter.rect_filled(lang_thumb, CornerRadius::same(6), p.accent_tint);
+        painter.rect_stroke(lang_thumb, CornerRadius::same(6), Stroke::new(1.0, p.accent_border), StrokeKind::Inside);
+        for (((l, label), sw), off) in langs.iter().zip(seg_w.iter()).zip(lang_offsets) {
+            let cell = Rect::from_min_size(pos2(pill_rect.left() + 3.0 + off, pill_rect.top() + 3.0), vec2(*sw, 26.0));
             let active = *l == lang;
             let r = ui.interact(cell, Id::new(("lang_seg", l.key())), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
             let key_click = r.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space));
             if active {
-                painter.rect_filled(cell, CornerRadius::same(6), p.accent_tint);
-                painter.rect_stroke(cell, CornerRadius::same(6), Stroke::new(1.0, p.accent_border), StrokeKind::Inside);
                 painter.text(cell.center(), Align2::CENTER_CENTER, *label, theme::font_semibold(12.0), p.accent_text);
             } else {
-                if r.hovered() {
+                // Keep hover feedback underneath the travelling thumb so the
+                // just-deselected cell never paints over it mid-transition.
+                if r.hovered() && !lang_thumb.intersects(cell) {
                     painter.rect_filled(cell, CornerRadius::same(6), p.raised_hover);
                 }
                 let col = if r.hovered() { p.text } else { p.muted };
@@ -3468,12 +3707,18 @@ impl ConverterApp {
             };
             let title_font = theme::font_semibold(13.5);
             painter.text(pos2(mid_left, top + 25.0), Align2::LEFT_CENTER, &title, title_font.clone(), p.text);
-            let detail = if batch.remux_only {
+            let detail = if batch.copy_video_stream {
+                format!(
+                    "{} · {} · {} {}",
+                    tr(lang, "copy_video_short"),
+                    batch.template.container.display(),
+                    tr(lang, "footer_audio_format"),
+                    batch.audio_format.display()
+                )
+            } else if batch.remux_only {
                 format!("{} · {}", tr(lang, "remux_log_label"), batch.template.label())
             } else if batch.output_content == OutputContent::AudioOnly {
-                let lossless = matches!(batch.audio_format, AudioFormat::Flac | AudioFormat::Wav);
-                let grade = if lossless { tr(lang, "lossless_grade").to_string() } else { tr(lang, batch.quality.label_key()).to_string() };
-                format!("{} · {} · {}", tr(lang, "content_audio_only"), batch.audio_format.display(), grade)
+                format!("{} · {}", tr(lang, "content_audio_only"), batch.audio_format.display())
             } else {
                 let backend = backend_by_key(batch.backend_key);
                 let grade = if batch.template.video == VideoCodec::ProRes {
@@ -3990,6 +4235,17 @@ mod task_ui_state_tests {
     use crate::formats::{template_by_id, ProResProfile};
     use crate::p0::FrameRange;
     use serde_json::Map;
+    use std::sync::Mutex;
+
+    static OPENED_FOLDERS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+    fn record_opened_folder(path: &str) {
+        OPENED_FOLDERS.lock().unwrap().push(path.to_string());
+    }
+
+    fn opened_folders() -> Vec<String> {
+        OPENED_FOLDERS.lock().unwrap().clone()
+    }
 
     fn test_app() -> ConverterApp {
         let mut app = ConverterApp::from_saved(
@@ -4059,10 +4315,115 @@ mod task_ui_state_tests {
         assert_eq!(app.audio_format, AudioFormat::DEFAULT);
         assert!(!app.remux_only);
         assert!(!app.loudness);
+        assert!(app.copy_video_stream, "Separate's fast video-copy choice starts enabled");
         assert_eq!(app.selected_backend, None);
         assert!(app.queue.is_empty() && app.extras.is_empty());
         assert!(app.tasks.is_empty() && app.task_results.is_empty() && app.editing.is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn task_card_double_click_opens_its_own_output_folder_without_touching_draft_or_editor() {
+        let base = std::env::temp_dir().join(format!("anque-task-double-click-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let out_a = base.join("first output");
+        let out_b = base.join("second output");
+        let out_draft = base.join("current draft destination");
+        let out_missing = base.join("not-created-yet");
+        std::fs::create_dir_all(&out_a).unwrap();
+        std::fs::create_dir_all(&out_b).unwrap();
+
+        let mut app = test_app();
+        app.open_folder = record_opened_folder;
+        OPENED_FOLDERS.lock().unwrap().clear();
+        let ctx = egui::Context::default();
+
+        // Two sealed tasks with different frozen destinations. The first has
+        // already published its output; the second is still waiting to run.
+        push_draft(&mut app, "H:/src/a.mp4");
+        app.quality = Quality::High;
+        app.output_text = out_a.to_string_lossy().into_owned();
+        app.enqueue_draft_task();
+        let first = app.tasks.tasks()[0].id;
+        let first_dir = app.tasks.get(first).unwrap().params.output_dir.clone();
+        app.tasks.mark_completed(first, 1, 0);
+
+        push_draft(&mut app, "H:/src/b.mp4");
+        app.quality = Quality::Low;
+        app.output_text = out_b.to_string_lossy().into_owned();
+        app.enqueue_draft_task();
+        let second = app.tasks.tasks()[1].id;
+        let second_dir = app.tasks.get(second).unwrap().params.output_dir.clone();
+        assert_ne!(first_dir, second_dir);
+
+        // A separate un-enqueued draft, pointed at a third location with its
+        // own recipe. Opening task folders must leave all of it untouched.
+        push_draft(&mut app, "H:/src/c.mp4");
+        app.quality = Quality::Medium;
+        app.template = template_by_id("h264-mkv").unwrap();
+        app.selected_backend = Some("h264_intel");
+        app.output_text = out_draft.to_string_lossy().into_owned();
+        let draft_params = app.now_params();
+
+        app.apply_action(Action::TaskCardDoubleClicked(first), &ctx);
+        assert_eq!(opened_folders(), vec![first_dir.clone()]);
+        assert!(app.editing.is_none(), "double-click must not enter snapshot editing");
+        assert_eq!(app.tasks.get(first).unwrap().state, TaskState::Completed { done: 1, failed: 0 });
+        assert_eq!(app.tasks.get(second).unwrap().state, TaskState::Queued);
+
+        // A queued task opens its own destination too, not the current draft's
+        // folder and not the previous task's folder.
+        app.apply_action(Action::TaskCardDoubleClicked(second), &ctx);
+        assert_eq!(opened_folders(), vec![first_dir.clone(), second_dir.clone()]);
+        assert!(app.editing.is_none());
+        let draft_now = app.now_params();
+        assert_eq!(draft_now.output_dir, draft_params.output_dir);
+        assert_eq!(draft_now.quality, Quality::Medium);
+        assert_eq!(draft_now.template.id, "h264-mkv");
+        assert_eq!(draft_now.backend_key, "h264_intel");
+        assert_eq!(app.queue.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), vec!["H:/src/c.mp4"]);
+        assert_eq!(app.tasks.get(second).unwrap().state, TaskState::Queued, "opening a folder never runs or edits the task");
+
+        // Explicit editing still works, and a double-click while an edit is
+        // dirty opens the requested folder without saving, cancelling, or
+        // switching the working copy.
+        app.apply_action(Action::BeginEditTask(second), &ctx);
+        assert_eq!(app.editing.as_ref().map(|e| e.task_id), Some(second));
+        app.quality = Quality::High;
+        assert!(app.edit_is_dirty());
+        app.apply_action(Action::TaskCardDoubleClicked(first), &ctx);
+        assert_eq!(opened_folders(), vec![first_dir.clone(), second_dir.clone(), first_dir.clone()]);
+        assert_eq!(app.editing.as_ref().map(|e| e.task_id), Some(second));
+        assert!(app.edit_is_dirty());
+        assert_eq!(app.quality, Quality::High);
+        assert_eq!(app.queue.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), vec!["H:/src/b.mp4"]);
+        assert_eq!(app.tasks.get(first).unwrap().params.output_dir, first_dir);
+        assert_eq!(app.tasks.get(first).unwrap().state, TaskState::Completed { done: 1, failed: 0 });
+        assert_eq!(app.tasks.get(second).unwrap().params.quality, Quality::Low);
+        app.finish_cancel_task_edit();
+        assert!(app.editing.is_none());
+        assert_eq!(app.now_params().output_dir, draft_params.output_dir);
+        assert_eq!(app.now_params().quality, Quality::Medium);
+        assert_eq!(app.queue.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), vec!["H:/src/c.mp4"]);
+
+        // A task whose folder has not been created gets an explanation and no
+        // Explorer launch; a click never creates directories on its own.
+        push_draft(&mut app, "H:/src/d.mp4");
+        app.output_text = out_missing.to_string_lossy().into_owned();
+        app.enqueue_draft_task();
+        let third = app.tasks.tasks()[2].id;
+        let missing_dir = app.tasks.get(third).unwrap().params.output_dir.clone();
+        let launches_before = opened_folders();
+        app.apply_action(Action::TaskCardDoubleClicked(third), &ctx);
+        assert_eq!(opened_folders(), launches_before);
+        assert!(app.editing.is_none());
+        let notice = app.notice.as_ref().expect("missing task folder is explained in place");
+        assert_eq!(notice.kind, NoticeKind::Info);
+        assert_eq!(notice.title, tr(Lang::En, "task_output_missing_title"));
+        assert_eq!(notice.body, tf(Lang::En, "task_output_missing_body", &[("path", &missing_dir)]));
+        assert!(!out_missing.exists(), "opening a folder never creates it as a side effect");
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -4251,8 +4612,9 @@ mod task_ui_state_tests {
         app.enter_task_edit(first);
         assert_eq!(app.editing.as_ref().map(|e| e.task_id), Some(first));
         assert!(!app.edit_is_dirty());
-        // Unchanged inspection: a second double-click moves to task 2 with no
-        // cancel step, no discard prompt, and no notice stacked on the editor.
+        // Unchanged inspection: explicitly opening task 2 for editing moves
+        // straight there with no cancel step, no discard prompt, and no notice
+        // stacked on the editor.
         app.enter_task_edit(second);
         assert_eq!(app.editing.as_ref().map(|e| e.task_id), Some(second));
         assert!(!app.edit_is_dirty());
@@ -4510,6 +4872,7 @@ mod task_ui_state_tests {
             audio_format: AudioFormat::M4a,
             remux_only: false,
             loudness: false,
+            copy_video_stream: true,
         }
         .normalized();
         let cs = p.control_state();
@@ -4521,6 +4884,185 @@ mod task_ui_state_tests {
             anim.approach(&cs, 1.0 / 60.0);
         }
         assert!(anim.settled(&cs), "the ~200 ms transition converges quickly");
+    }
+
+    #[test]
+    fn sliding_thumbs_snap_only_on_first_sight_and_ease_between_cells() {
+        let mut slide = SlideAnim::default();
+        let first = [3.0, 3.0, 100.0, 26.0];
+        let target = [203.0, 29.0, 100.0, 26.0];
+        assert!(slide.approach(first, 1.0 / 60.0), "an untouched control has no startup animation");
+        assert_eq!(slide.rect, first);
+        assert!(!slide.approach(target, 1.0 / 60.0), "changing selection starts an eased move");
+        assert!(slide.rect[0] > first[0] && slide.rect[0] < target[0], "the thumb is between cells, not teleported");
+        assert!(slide.moving);
+        let mut remaining = 0;
+        while !slide.approach(target, 1.0 / 60.0) {
+            remaining += 1;
+            assert!(remaining < 120, "the slide must converge");
+        }
+        assert_eq!(slide.rect, target, "it lands exactly on the measured cell");
+        assert!(!slide.moving);
+        // About 12 frames to 95%: visibly a slide, never a sluggish multi-second drift.
+        assert!((12..45).contains(&remaining), "unexpected settling time: {remaining} frames");
+    }
+
+    #[test]
+    fn failure_badge_shakes_once_and_decays_to_rest() {
+        assert_eq!(failure_shake_dx(0.0), 0.0);
+        assert_eq!(failure_shake_dx(-0.1), 0.0);
+        assert_eq!(failure_shake_dx(ERROR_SHAKE_SECS), 0.0);
+        assert_eq!(failure_shake_dx(1.0), 0.0);
+        assert!(failure_shake_dx(0.035) > 1.5, "first swing is visible");
+        assert!(failure_shake_dx(0.105) < -0.8, "it swings back the other way");
+        let peak = (1..420).map(|ms| failure_shake_dx(ms as f32 / 1000.0).abs()).fold(0.0f32, f32::max);
+        assert!(peak <= 3.0 + 1e-4, "stays a light nudge");
+        assert!(failure_shake_dx(0.38).abs() < 0.12, "the last swing has faded out");
+    }
+
+    #[test]
+    fn task_card_summary_names_quality_resolution_and_file_name_policy() {
+        let mut app = test_app();
+        assert_eq!(app.audio_format, AudioFormat::Mp3, "a fresh draft's audio extraction format is MP3");
+        app.availability = ALL_BACKENDS
+            .iter()
+            .map(|b| (b.key, if b.key == "h264_intel" { ProbeState::Available } else { ProbeState::Unavailable }))
+            .collect();
+        app.selected_backend = Some("h264_intel");
+        app.lang = Lang::Zh;
+        app.quality = Quality::Medium;
+        app.resolution = Resolution::Source;
+        app.file_name_mode = FileNameMode::Original;
+        push_draft(&mut app, "H:/src/a.mp4");
+        app.enqueue_draft_task();
+        let first = app.tasks.tasks()[0].params.clone();
+        assert_eq!(
+            app.task_summary(&first),
+            "Intel iGPU (QSV) · H.264 MP4 · 质量中 · 分辨率跟随源文件 · 保持原文件名"
+        );
+        app.lang = Lang::En;
+        assert_eq!(
+            app.task_summary(&first),
+            "Intel iGPU (QSV) · H.264 MP4 · Quality: Medium · Resolution: follows source · File name: keep original"
+        );
+
+        app.lang = Lang::Zh;
+        app.quality = Quality::High;
+        app.resolution = Resolution::Fhd1080;
+        app.file_name_mode = FileNameMode::RandomSuffix;
+        push_draft(&mut app, "H:/src/b.mp4");
+        app.enqueue_draft_task();
+        let upscaled_names = app.tasks.tasks()[1].params.clone();
+        assert_eq!(
+            app.task_summary(&upscaled_names),
+            "Intel iGPU (QSV) · H.264 MP4 · 质量高 · 分辨率1080P · 文件名加4位字母随机后缀"
+        );
+
+        app.output_content = OutputContent::AudioOnly;
+        app.audio_format = AudioFormat::Flac;
+        app.file_name_mode = FileNameMode::Original;
+        push_draft(&mut app, "H:/src/c.flac");
+        app.enqueue_draft_task();
+        let audio = app.tasks.tasks()[2].params.clone();
+        assert_eq!(app.task_summary(&audio), "FLAC · 保持原文件名", "audio-only shows no quality tier");
+        app.output_content = OutputContent::AudioOnly;
+        app.audio_format = AudioFormat::Mp3;
+        app.file_name_mode = FileNameMode::Original;
+        push_draft(&mut app, "H:/src/d.mp3");
+        app.enqueue_draft_task();
+        let audio = app.tasks.tasks()[3].params.clone();
+        assert_eq!(app.task_summary(&audio), "MP3 · 保持原文件名");
+        app.lang = Lang::En;
+        assert_eq!(app.task_summary(&audio), "MP3 · File name: keep original");
+    }
+
+    #[test]
+    fn separate_defaults_to_fast_video_copy_with_mp3_audio_and_remembers_the_disabled_choice() {
+        let mut app = test_app();
+        assert!(app.copy_video_stream, "a fresh draft opens with the fast path on");
+        assert_eq!(app.audio_format, AudioFormat::Mp3, "audio stays on its default MP3 sidecar");
+        app.quality = Quality::High;
+        app.resolution = Resolution::Fhd1080;
+        app.prores_profile = ProResProfile::Proxy;
+        app.output_content = OutputContent::Separate;
+        app.lang = Lang::Zh;
+
+        let on = app.now_params();
+        assert!(on.copies_video_stream() && !on.uses_video_encoder());
+        let cs = on.control_state();
+        assert!(cs.copy_video_switch && cs.audio_format && cs.loudness && cs.file_name_mode && cs.output_dir);
+        assert!(!cs.video_encoder && !cs.quality && !cs.resolution, "all picture encoding choices are disabled while ON");
+        assert_eq!(
+            app.task_summary(&on),
+            "视频流直拷（高速） · MP4 · 独立音轨 MP3 · 保持原文件名",
+            "copy snapshots never advertise an encoder, grade, profile or target resolution"
+        );
+        app.lang = Lang::En;
+        assert_eq!(
+            app.task_summary(&on),
+            "Video: stream copy (fast) · MP4 · Independent audio: MP3 · File name: keep original"
+        );
+        app.lang = Lang::Ja;
+        assert!(app.task_summary(&on).contains("ストリームコピー（高速）") && app.task_summary(&on).contains("独立音声: MP3"));
+
+        push_draft(&mut app, "H:/src/copy.mp4");
+        app.enqueue_draft_task();
+        let frozen_on = app.tasks.tasks()[0].params.clone();
+        assert!(frozen_on.copy_video_stream && frozen_on.copies_video_stream());
+        assert_eq!(frozen_on.audio_format, AudioFormat::Mp3);
+        assert!(!frozen_on.uses_video_encoder());
+        assert_eq!(frozen_on.backend_key, "h264_cpu", "the chosen backend is remembered for a later OFF edit but ignored by copy execution");
+
+        // Turning the switch off exposes the preserved choices again and the
+        // next snapshot takes the real encoder path.
+        app.copy_video_stream = false;
+        let off = app.now_params();
+        assert!(!off.copies_video_stream() && off.uses_video_encoder());
+        let cs = off.control_state();
+        assert!(cs.copy_video_switch && cs.video_encoder && cs.quality && cs.resolution && cs.audio_format && cs.loudness);
+        assert_eq!(off.quality, Quality::High);
+        assert_eq!(off.resolution, Resolution::Fhd1080);
+        assert_eq!(off.prores_profile, ProResProfile::Proxy);
+        assert_eq!(off.audio_format, AudioFormat::Mp3, "toggling video copy leaves audio choices alone");
+        app.lang = Lang::Zh;
+        let off_summary = app.task_summary(&off);
+        assert!(off_summary.contains("CPU (libx264)") && off_summary.contains("质量高") && off_summary.contains("分辨率1080P"), "{off_summary}");
+        assert!(!off_summary.contains("视频流直拷"), "{off_summary}");
+
+        push_draft(&mut app, "H:/src/encode.mp4");
+        app.enqueue_draft_task();
+        let frozen_off = app.tasks.tasks()[1].params.clone();
+        assert!(!frozen_off.copy_video_stream && frozen_off.uses_video_encoder());
+        assert!(frozen_on.copy_video_stream, "the earlier fast snapshot is immutable");
+    }
+
+    #[test]
+    fn fast_copy_snapshot_edit_round_trips_the_switch_and_cancel_restores_the_draft() {
+        let mut app = test_app();
+        app.output_content = OutputContent::Separate;
+        push_draft(&mut app, "H:/src/a.mp4");
+        app.enqueue_draft_task();
+        let id = app.tasks.tasks()[0].id;
+        assert!(app.copy_video_stream, "enqueue does not mutate the draft choice");
+        app.copy_video_stream = false; // draft now prefers encoding while the sealed task still copies
+        assert!(app.tasks.get(id).unwrap().params.copies_video_stream());
+
+        app.enter_task_edit(id);
+        assert!(app.copy_video_stream, "editor loads the frozen fast choice");
+        app.copy_video_stream = false;
+        assert!(app.edit_is_dirty());
+        app.update_task_snapshot();
+        assert!(!app.tasks.get(id).unwrap().params.copy_video_stream);
+        assert!(app.tasks.get(id).unwrap().params.uses_video_encoder());
+        assert!(!app.copy_video_stream, "draft preference restored after the update");
+
+        app.enter_task_edit(id);
+        app.copy_video_stream = true;
+        assert!(app.edit_is_dirty());
+        app.cancel_task_edit();
+        app.finish_cancel_task_edit();
+        assert!(!app.tasks.get(id).unwrap().params.copy_video_stream, "cancel discards the snapshot edit");
+        assert!(!app.copy_video_stream, "cancel restores the prior draft choice");
     }
 }
 

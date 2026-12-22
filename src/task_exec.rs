@@ -32,6 +32,10 @@ pub enum PrepareError {
     /// Remux-only copies streams without re-encoding, so trimming a file in
     /// such a task is not supported.
     TrimInRemux(String),
+    /// Separate's fast path copies compressed video packets, so it cannot make
+    /// the frame-exact cut that a trim range requires. Turn the switch off to
+    /// re-encode the trimmed picture.
+    TrimInVideoCopy(String),
     /// An attached subtitle file is not supported by the task's container.
     SubtitleUnsupported { file: String, subtitle: String, target: String },
 }
@@ -113,6 +117,11 @@ pub fn prepare_batch(batch_id: u64, ffmpeg: &str, task: &Task, concurrency: usiz
             return Err(PrepareError::TrimInRemux(file_name(&input.path)));
         }
     }
+    if params.copies_video_stream() {
+        if let Some((input, _)) = task.inputs.iter().zip(extras.iter()).find(|(_, e)| e.trim.is_some()) {
+            return Err(PrepareError::TrimInVideoCopy(file_name(&input.path)));
+        }
+    }
     if params.output_content != OutputContent::AudioOnly {
         for (input, e) in task.inputs.iter().zip(extras.iter()) {
             if let Some(bad) = e.subtitles.iter().find(|s| !p0::subtitle_supported(s, params.template.container)) {
@@ -146,6 +155,8 @@ pub fn prepare_batch(batch_id: u64, ffmpeg: &str, task: &Task, concurrency: usiz
         audio_format: params.audio_format,
         remux_only: params.remux_only,
         loudness: params.loudness,
+        // Only the Separate fast path uses this; other kinds carry false here.
+        copy_video_stream: params.copies_video_stream(),
         extras,
     };
     Ok(PreparedBatch {
@@ -183,6 +194,7 @@ mod tests {
             audio_format: AudioFormat::M4a,
             remux_only: false,
             loudness: false,
+            copy_video_stream: true,
         }
     }
 
@@ -276,6 +288,59 @@ mod tests {
         assert!(prepared.file_name_mode_forced);
         assert_eq!(prepared.job.file_name_mode, FileNameMode::RandomSuffix);
         assert_ne!(Path::new(&prepared.job.finals[0]), Path::new(&a));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn separate_video_copy_bypasses_backend_until_the_switch_is_turned_off() {
+        let dir = scratch("separate-copy-preflight");
+        let a = dir.join("a.mp4");
+        std::fs::write(&a, b"x").unwrap();
+        let out = dir.join("out");
+        let mut p = params("hevc-mp4", &out);
+        p.output_content = OutputContent::Separate;
+        p.audio_format = AudioFormat::Mp3;
+        p.backend_key = "not-an-encoder".into();
+        assert!(p.copy_video_stream, "the snapshot default is the fast copy path");
+        let task = temp_task(p.clone(), &[a.to_string_lossy().into()]);
+        let prepared = prepare_batch(1, "ffmpeg", &task, 1).unwrap();
+        assert!(prepared.job.copy_video_stream);
+        assert_eq!(prepared.job.audio_format, AudioFormat::Mp3);
+        assert_eq!(prepared.job.output_content, OutputContent::Separate);
+        assert_eq!(prepared.job.backend_key, first_backend_for(prepared.job.template.video).key);
+
+        // Turning the switch off restores the original encoder validation.
+        p.copy_video_stream = false;
+        let task = temp_task(p, &[a.to_string_lossy().into()]);
+        assert!(matches!(prepare_batch(2, "ffmpeg", &task, 1), Err(PrepareError::EncoderUnavailable { .. })));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn separate_video_copy_rejects_trim_but_reencoding_accepts_it() {
+        let dir = scratch("separate-copy-trim");
+        let a = dir.join("clip.mp4");
+        std::fs::write(&a, b"x").unwrap();
+        let out = dir.join("out");
+        let mut q = TaskQueue::new(1, 1);
+        let mut p = params("h264-mp4", &out);
+        p.output_content = OutputContent::Separate;
+        let mut extras = TaskExtras::default();
+        extras.trim = FrameRange::new(0, 23);
+        let mut input = TaskInput::new(q.alloc_input_id(), a.to_string_lossy().to_string());
+        input.extras = extras;
+        let id = q.enqueue(p, vec![input]).unwrap();
+        assert_eq!(
+            prepare_batch(1, "ffmpeg", q.get(id).unwrap(), 1).unwrap_err(),
+            PrepareError::TrimInVideoCopy("clip.mp4".into())
+        );
+        let inputs = q.get(id).unwrap().inputs.clone();
+        let mut encode = params("h264-mp4", &out);
+        encode.output_content = OutputContent::Separate;
+        encode.copy_video_stream = false;
+        assert!(q.update_snapshot(id, encode, inputs));
+        let prepared = prepare_batch(2, "ffmpeg", q.get(id).unwrap(), 1).unwrap();
+        assert!(!prepared.job.copy_video_stream, "disabled switch takes the frame-exact encoding path");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

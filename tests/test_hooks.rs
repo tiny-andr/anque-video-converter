@@ -510,9 +510,10 @@ fn state_defaults_include_p0_fields_and_persist_inside_isolated_config() {
         assert_eq!(settings["file_name_mode"], json!("original"));
         assert_eq!(settings["concurrency"], json!(1));
         assert_eq!(settings["output_content"], json!("full_video"));
-        assert_eq!(settings["audio_format"], json!("m4a"));
+        assert_eq!(settings["audio_format"], json!("mp3"));
         assert_eq!(settings["remux_only"], json!(false));
         assert_eq!(settings["loudness"], json!(false));
+        assert_eq!(settings["copy_video_stream"], json!(true), "Separate's fast picture path defaults on");
         assert_eq!(settings["language"], json!("en"));
         assert_eq!(settings["theme"], json!("dark"));
         assert!(same_path(Path::new(settings["output_dir"].as_str().unwrap()), &fixture.output_root));
@@ -535,7 +536,7 @@ fn state_defaults_include_p0_fields_and_persist_inside_isolated_config() {
         let saved = saved_config(&fixture);
         for recipe in [
             "output_template", "encoder", "quality", "resolution", "file_name_mode", "prores_profile",
-            "output_content", "audio_format", "remux_only", "loudness",
+            "output_content", "audio_format", "remux_only", "loudness", "copy_video_stream",
         ] {
             assert_eq!(saved.get(recipe), None, "{recipe} is session-only and must not be written");
         }
@@ -562,9 +563,10 @@ fn state_defaults_include_p0_fields_and_persist_inside_isolated_config() {
     assert_eq!(state["settings"]["resolution"], json!("source"));
     assert_eq!(state["settings"]["file_name_mode"], json!("original"));
     assert_eq!(state["settings"]["output_content"], json!("full_video"));
-    assert_eq!(state["settings"]["audio_format"], json!("m4a"));
+    assert_eq!(state["settings"]["audio_format"], json!("mp3"));
     assert_eq!(state["settings"]["remux_only"], json!(false));
     assert_eq!(state["settings"]["loudness"], json!(false));
+    assert_eq!(state["settings"]["copy_video_stream"], json!(true));
     assert_eq!(state["queue"], json!([]));
     assert_eq!(state["tasks"], json!([]));
     assert_eq!(guard.shutdown(), 0);
@@ -658,6 +660,21 @@ fn p0_batch_settings_change_session_draft_and_stay_out_of_config() {
     assert_eq!(r["remux_only"], json!(false));
     assert_eq!(state_of(port, &fixture.token)["settings"]["remux_only"], json!(false));
 
+    // Separate's stream-copy switch is a session recipe choice: default on,
+    // toggleable, reported truthfully, and never written to the config file.
+    let r = ok_json(&post_action(port, &fixture.token, json!({"action":"set_copy_video_stream","enabled":false})));
+    assert_eq!(r["copy_video_stream"], json!(false));
+    assert_eq!(r["video_stream_copied"], json!(false));
+    assert_eq!(r["video_encoding_active"], json!(true));
+    assert_eq!(state_of(port, &fixture.token)["settings"]["copy_video_stream"], json!(false));
+    assert_eq!(saved_config(&fixture).get("copy_video_stream"), None);
+    let r = ok_json(&post_action(port, &fixture.token, json!({"action":"set_copy_video_stream","enabled":true})));
+    assert_eq!(r["copy_video_stream"], json!(true));
+    assert_eq!(r["video_stream_copied"], json!(true));
+    assert_eq!(r["video_encoding_active"], json!(false));
+    assert_eq!(r["audio_format"], Value::Null, "the switch does not alter audio choices");
+    assert_eq!(state_of(port, &fixture.token)["settings"]["audio_format"], json!("flac"), "audio format set above is preserved");
+
     // Invalid values, missing and extra fields are 400 invalid_argument.
     for bad in [
         json!({"action":"set_output_content","content":"bogus"}),
@@ -668,6 +685,9 @@ fn p0_batch_settings_change_session_draft_and_stay_out_of_config() {
         json!({"action":"set_loudness","enabled":"yes"}),
         json!({"action":"set_loudness"}),
         json!({"action":"set_remux_only","enabled":1}),
+        json!({"action":"set_copy_video_stream","enabled":"yes"}),
+        json!({"action":"set_copy_video_stream"}),
+        json!({"action":"set_copy_video_stream","enabled":true,"extra":1}),
         json!({"action":"set_quality","quality":"ultra"}),
         json!({"action":"set_prores_profile","profile":"4444_xq","extra":true}),
         json!({"action":"set_resolution","resolution":"4k"}),
@@ -692,10 +712,86 @@ fn p0_batch_settings_change_session_draft_and_stay_out_of_config() {
     let guard = ServerGuard::new(fixture.spawn());
     let settings = &state_of(guard.port(), &fixture.token)["settings"];
     assert_eq!(settings["output_content"], json!("full_video"));
-    assert_eq!(settings["audio_format"], json!("m4a"));
+    assert_eq!(settings["audio_format"], json!("mp3"));
     assert_eq!(settings["remux_only"], json!(false));
     assert_eq!(settings["loudness"], json!(false));
     assert_eq!(settings["quality"], json!("medium"));
+    assert_eq!(settings["copy_video_stream"], json!(true), "legacy configs open with the new fast-path default");
+    assert_eq!(guard.shutdown(), 0);
+}
+
+#[test]
+fn separate_stream_copy_choice_is_frozen_per_task_and_snapshot_edits_stay_isolated() {
+    let fixture = Fixture::new("copy_recipe");
+    let guard = ServerGuard::new(fixture.spawn());
+    let port = guard.port();
+    let a = task_api_fixture_source(&fixture, "copy-on.mp4");
+    let b = task_api_fixture_source(&fixture, "copy-off.mp4");
+    let out = fixture.output_root.join("copy-out");
+
+    // Default draft -> Separate starts on the fast path with MP3 audio.
+    ok_json(&post_action(port, &fixture.token, json!({"action":"set_output_content","content":"separate"})));
+    let settings = &state_of(port, &fixture.token)["settings"];
+    assert_eq!(settings["copy_video_stream"], json!(true));
+    assert_eq!(settings["audio_format"], json!("mp3"));
+
+    // Freeze one task with the default fast path and one with encoding
+    // restored. The disabled snapshot keeps its chosen quality/resolution.
+    let on = ok_json(&post_action(port, &fixture.token, json!({
+        "action": "tasks.enqueue", "paths": [a],
+        "params": {"output_content":"separate","backend":"h264_cpu","quality":"low","resolution":"720p","output_dir":out.to_string_lossy()}
+    })));
+    assert_eq!(on["task"]["kind"], json!("separate"));
+    assert_eq!(on["task"]["params"]["copy_video_stream"], json!(true));
+    assert_eq!(on["task"]["params"]["video_stream_copied"], json!(true));
+    assert_eq!(on["task"]["params"]["video_encoding_active"], json!(false));
+    assert_eq!(on["task"]["params"]["audio_format"], json!("mp3"));
+    let off = ok_json(&post_action(port, &fixture.token, json!({
+        "action": "tasks.enqueue", "paths": [b],
+        "params": {"output_content":"separate","copy_video_stream":false,"backend":"h264_cpu","quality":"high","output_dir":out.to_string_lossy()}
+    })));
+    assert_eq!(off["task"]["params"]["copy_video_stream"], json!(false));
+    assert_eq!(off["task"]["params"]["video_stream_copied"], json!(false));
+    assert_eq!(off["task"]["params"]["video_encoding_active"], json!(true));
+
+    // Editing the fast snapshot: toggling off in the working copy exposes
+    // the encoder options, and updating persists only to that task.
+    ok_json(&post_action(port, &fixture.token, json!({"action":"tasks.begin_edit","id":1})));
+    let r = ok_json(&post_action(port, &fixture.token, json!({"action":"set_copy_video_stream","enabled":false})));
+    assert_eq!(r["video_encoding_active"], json!(true));
+    ok_json(&post_action(port, &fixture.token, json!({"action":"set_quality","quality":"high"})));
+    let updated = ok_json(&post_action(port, &fixture.token, json!({"action":"tasks.update_snapshot"})));
+    assert_eq!(updated["task"]["params"]["copy_video_stream"], json!(false));
+    assert_eq!(updated["task"]["params"]["quality"], json!("high"));
+    let state = state_of(port, &fixture.token);
+    assert_eq!(state["settings"]["copy_video_stream"], json!(true), "snapshot edit never leaks into the draft");
+    assert_eq!(state["settings"]["quality"], json!("medium"));
+    assert_eq!(state["tasks"][1]["params"]["quality"], json!("high"), "the other snapshot is untouched");
+
+    // Cancel restores the edited task and the draft exactly.
+    ok_json(&post_action(port, &fixture.token, json!({"action":"tasks.begin_edit","id":1})));
+    ok_json(&post_action(port, &fixture.token, json!({"action":"set_copy_video_stream","enabled":true})));
+    ok_json(&post_action(port, &fixture.token, json!({"action":"tasks.cancel_edit"})));
+    let state = state_of(port, &fixture.token);
+    assert_eq!(state["tasks"][0]["params"]["copy_video_stream"], json!(false));
+    assert_eq!(state["settings"]["copy_video_stream"], json!(true));
+
+    // A task snapshot with a trim range cannot be handed to the stream-copy
+    // fast path; the preflight names the incompatibility without output.
+    let r = post_action(port, &fixture.token, json!({
+        "action": "tasks.enqueue", "paths": [a],
+        "params": {"output_content":"separate","copy_video_stream":true,"backend":"h264_cpu","output_dir":out.to_string_lossy()},
+        "extras": [{"trim":{"start_frame":0,"end_frame":11,"fps":24.0}}]
+    }));
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert_eq!(error_code(&r), "invalid_argument");
+    let prepared = ok_json(&post_action(port, &fixture.token, json!({
+        "action": "tasks.enqueue", "paths": [a],
+        "params": {"output_content":"separate","copy_video_stream":false,"backend":"h264_cpu","output_dir":out.to_string_lossy()},
+        "extras": [{"trim":{"start_frame":0,"end_frame":11,"fps":24.0}}]
+    })));
+    assert_eq!(prepared["task"]["params"]["copy_video_stream"], json!(false));
+    assert_eq!(prepared["task"]["inputs"][0]["extras"]["trim"]["frames"], json!(12));
     assert_eq!(guard.shutdown(), 0);
 }
 
@@ -1627,7 +1723,7 @@ fn real_batch_completes_and_emits_ordered_events() {
     assert_eq!(started["template"], json!("h264-mp4"));
     assert_eq!(started["backend"], json!("h264_cpu"));
     assert_eq!(started["output_content"], json!("full_video"));
-    assert_eq!(started["audio_format"], json!("m4a"));
+    assert_eq!(started["audio_format"], json!("mp3"));
     assert_eq!(started["remux_only"], json!(false));
     assert_eq!(started["loudness"], json!(false));
     let finals = started["finals"].as_array().unwrap();
@@ -1638,7 +1734,7 @@ fn real_batch_completes_and_emits_ordered_events() {
     assert_eq!(state["batch"]["batch_id"], json!(1));
     assert_eq!(state["batch"]["total"], json!(1));
     assert_eq!(state["batch"]["output_content"], json!("full_video"));
-    assert_eq!(state["batch"]["audio_format"], json!("m4a"));
+    assert_eq!(state["batch"]["audio_format"], json!("mp3"));
     assert_eq!(state["batch"]["items"][0]["id"], json!(1));
     assert_eq!(state["last_batch"], Value::Null);
 
@@ -1659,7 +1755,7 @@ fn real_batch_completes_and_emits_ordered_events() {
     assert_eq!(bs["template"], json!("h264-mp4"));
     assert_eq!(bs["backend"], json!("h264_cpu"));
     assert_eq!(bs["output_content"], json!("full_video"));
-    assert_eq!(bs["audio_format"], json!("m4a"));
+    assert_eq!(bs["audio_format"], json!("mp3"));
     assert_eq!(bs["remux_only"], json!(false));
     assert_eq!(bs["loudness"], json!(false));
     assert_eq!(bs["finals"].as_array().unwrap().len(), 1);
@@ -1699,7 +1795,7 @@ fn real_batch_completes_and_emits_ordered_events() {
     assert_eq!(bf["failed"], json!(0));
     assert_eq!(bf["total"], json!(1));
     assert_eq!(bf["output_content"], json!("full_video"));
-    assert_eq!(bf["audio_format"], json!("m4a"));
+    assert_eq!(bf["audio_format"], json!("mp3"));
     assert_eq!(bf["remux_only"], json!(false));
     assert_eq!(bf["loudness"], json!(false));
 
@@ -1844,6 +1940,7 @@ fn real_video_only_and_separate_publish_deliverables() {
     let started = ok_json(&post_action(port, &fixture.token, json!({"action":"start"})));
     assert_eq!(started["batch_id"], json!(2));
     assert_eq!(started["output_content"], json!("separate"));
+    assert_eq!(started["copy_video_stream"], json!(true), "Separate uses the fast path by default through the agent API too");
     assert_eq!(started["audio_format"], json!("flac"));
     let sidecar_planned = started["sidecars"][0].as_str().unwrap().to_string();
     assert!(sidecar_planned.to_lowercase().ends_with("_audio.flac"), "{sidecar_planned}");
@@ -2131,7 +2228,7 @@ fn running_batch_rejects_mutations() {
     let state = state_of(port, &fixture.token);
     assert_eq!(state["batch"]["state"], json!("paused"));
     assert_eq!(state["batch"]["output_content"], json!("full_video"));
-    assert_eq!(state["batch"]["audio_format"], json!("m4a"));
+    assert_eq!(state["batch"]["audio_format"], json!("mp3"));
 
     let mutations = [
         json!({"action":"add_files","paths":[extra.to_string_lossy()]}),
@@ -2163,7 +2260,7 @@ fn running_batch_rejects_mutations() {
     assert_eq!(state["settings"]["output_content"], json!("audio_only"));
     assert_eq!(state["settings"]["audio_format"], json!("flac"));
     assert_eq!(state["batch"]["output_content"], json!("full_video"), "batch latched value must not change");
-    assert_eq!(state["batch"]["audio_format"], json!("m4a"), "batch latched value must not change");
+    assert_eq!(state["batch"]["audio_format"], json!("mp3"), "batch latched value must not change");
 
     let resumed = ok_json(&post_action(port, &fixture.token, json!({"action":"resume"})));
     assert_eq!(resumed["state"], json!("running"));
@@ -2175,7 +2272,7 @@ fn running_batch_rejects_mutations() {
     let state = state_of(port, &fixture.token);
     assert_eq!(state["batch"], Value::Null);
     assert_eq!(state["last_batch"]["output_content"], json!("full_video"));
-    assert_eq!(state["last_batch"]["audio_format"], json!("m4a"));
+    assert_eq!(state["last_batch"]["audio_format"], json!("mp3"));
     assert_eq!(state["settings"]["output_content"], json!("audio_only"));
     assert_eq!(state["settings"]["audio_format"], json!("flac"));
     let final_path = PathBuf::from(finished[0]["final_path"].as_str().unwrap());

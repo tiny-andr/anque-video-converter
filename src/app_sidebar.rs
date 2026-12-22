@@ -63,18 +63,21 @@ impl ConverterApp {
         y += 20.0 + 12.0; // title row
         y += 68.0 + 16.0; // target-format / output-template card
         y += 18.0 + 6.0 + 32.0 + 12.0; // output content
+        if self.output_content == OutputContent::Separate {
+            y += 34.0 + 12.0; // copy video stream only (fast), Separate-only
+        }
         y += 18.0 + 6.0 + 32.0 + 12.0; // audio format (dimmed when not applicable)
         let audio_only = self.output_content == OutputContent::AudioOnly;
-        let lossy_audio_only = audio_only && !matches!(self.audio_format, AudioFormat::Flac | AudioFormat::Wav);
-        if lossy_audio_only {
-            y += 18.0 + 6.0 + 32.0 + 6.0 + 16.0 + 14.0; // audio grade + caption
-        }
         let backend_rows = backends_for(self.template.video).count() as f32;
         y += ACCEL_HEADER_H + ACCEL_HEADER_GAP + 26.0 * backend_rows + 12.0;
-        if self.template.video == VideoCodec::ProRes && !audio_only && !self.remux_only {
-            y += 18.0 + 6.0 + 61.0 + 6.0 + 16.0 + 14.0; // two-row ProRes profile grid
-        } else {
-            y += 18.0 + 6.0 + 32.0 + 6.0 + 16.0 + 14.0; // quality
+        // Audio extraction carries no quality tier at all: its codec decides
+        // copy vs transcode and the backend follows the source soundtrack.
+        if !audio_only {
+            if self.template.video == VideoCodec::ProRes && !self.remux_only {
+                y += 18.0 + 6.0 + 61.0 + 6.0 + 16.0 + 14.0; // two-row ProRes profile grid
+            } else {
+                y += 18.0 + 6.0 + 32.0 + 6.0 + 16.0 + 14.0; // quality
+            }
         }
         y += 18.0 + 6.0 + 32.0 + 12.0; // resolution
         // "附加处理" disclosure header; its tray is collapsed by default.
@@ -98,6 +101,7 @@ impl ConverterApp {
         let p = self.pal.clone();
         let lang = self.lang;
         let time = ui.input(|i| i.time) as f32;
+        let dt = self.frame_dt;
         let painter = ui.painter().clone();
         painter.rect_filled(rect, CornerRadius::ZERO, p.panel);
         painter.vline(rect.left() + 0.5, rect.y_range(), Stroke::new(1.0, p.line));
@@ -116,12 +120,16 @@ impl ConverterApp {
         let video = self.template.video;
         let template = self.template;
         let audio_only = self.output_content == OutputContent::AudioOnly;
-        let lossy_audio_only = audio_only && !matches!(self.audio_format, AudioFormat::Flac | AudioFormat::Wav);
         let show_video_encoder = true;
-        let show_grade = true;
+        // Remux keeps its dimmed video-grade group as an explanation of what
+        // stream copy skips; audio-only does not show a tier anywhere.
+        let show_grade = !audio_only;
         let is_prores = video == VideoCodec::ProRes && !audio_only && !self.remux_only;
         let backends: Vec<&'static Backend> = backends_for(video).collect();
         let cs = self.now_params().control_state();
+        // The Separate fast path is active only while that content mode is
+        // selected. Its latched preference survives other kinds silently.
+        let copy_video_active = self.output_content == OutputContent::Separate && self.copy_video_stream;
         let mut dim_groups: Vec<(Rect, f32)> = Vec::new();
         // Everything the running batch latched, for "next batch" badges.
         let active = self.batch.as_ref().map(|b| {
@@ -213,7 +221,7 @@ impl ConverterApp {
                     // is anchored to the card's padding box, and the micro
                     // label sits a short gap to its left. Long translations
                     // grow leftward instead of pushing the arrow over the edge.
-                    let micro = tr(lang, "output_template");
+                    let micro = tr(lang, if copy_video_active { "copy_video_card_micro" } else { "output_template" });
                     let mf = theme::font_semibold(11.0);
                     let chev = template_card_chevron_rect(card);
                     painter.text(pos2(chev.left() - TEMPLATE_CARD_CHEVRON_GAP, chev.center().y), Align2::RIGHT_CENTER, micro, mf, p.label_dim);
@@ -229,6 +237,12 @@ impl ConverterApp {
                 // is the whole message, and fixed audio details are not shown.
                 let choice = if audio_only {
                     format!("{} {}", self.audio_format.display(), tr(lang, "audio_card_suffix"))
+                } else if copy_video_active {
+                    // The selected codec is not being encoded. Never label a
+                    // copied HEVC/VP9/etc. stream with the template's encoder
+                    // name: name what is true, the source picture and target
+                    // container, while the template still chooses the muxer.
+                    tf(lang, "copy_video_card_title", &[("container", template.container.display())])
                 } else {
                     template_choice_label(template)
                 };
@@ -246,7 +260,7 @@ impl ConverterApp {
                     }
                 }
                 if !audio_only {
-                    card_resp = card_resp.on_hover_text(tr(lang, "tip_template"));
+                    card_resp = card_resp.on_hover_text(tr(lang, if copy_video_active { "tip_template_copy" } else { "tip_template" }));
                 }
                 let _ = card_resp;
                 // Audio-only templates have no video codec: the label card
@@ -262,7 +276,8 @@ impl ConverterApp {
                 let out_content_y0 = y;
                 painter.text(pos2(x, y + 9.0), Align2::LEFT_CENTER, tr(lang, "output_content_section"), sec_font.clone(), p.muted);
                 if let Some(b) = &self.batch {
-                    if b.output_content != self.output_content || b.audio_format != self.audio_format {
+                    let copy_changed = self.output_content == OutputContent::Separate && b.copy_video_stream != self.copy_video_stream;
+                    if b.output_content != self.output_content || b.audio_format != self.audio_format || copy_changed {
                         painter.text(pos2(x + w, y + 9.0), Align2::RIGHT_CENTER, tr(lang, "next_batch_badge"), theme::font_semibold(11.0), p.accent_text);
                     }
                 }
@@ -271,6 +286,14 @@ impl ConverterApp {
                 painter.rect_filled(seg, CornerRadius::same(9), p.well);
                 painter.rect_stroke(seg, CornerRadius::same(9), Stroke::new(1.0, p.line), StrokeKind::Inside);
                 let content_cell_w = (w - 6.0) / 4.0;
+                let content_idx = OutputContent::ALL.iter().position(|c| *c == self.output_content).unwrap_or(0) as f32;
+                self.seg_anim.output_content.approach(
+                    [3.0 + content_idx * content_cell_w, 3.0, content_cell_w, 26.0],
+                    dt,
+                );
+                let content_thumb = self.seg_anim.output_content.rect_in(seg);
+                painter.rect_filled(content_thumb, CornerRadius::same(7), p.accent_tint);
+                painter.rect_stroke(content_thumb, CornerRadius::same(7), Stroke::new(1.0, p.accent_border), StrokeKind::Inside);
                 for (i, content) in OutputContent::ALL.iter().enumerate() {
                     let cell = Rect::from_min_size(pos2(x + 3.0 + i as f32 * content_cell_w, y + 3.0), vec2(content_cell_w, 26.0));
                     let r = ui.interact(cell, Id::new(("seg_p0_content", content.key())), if cs.output_content { Sense::click() } else { Sense::hover() });
@@ -278,11 +301,9 @@ impl ConverterApp {
                     let active_cell = *content == self.output_content;
                     let label = tr(lang, output_content_short_key(*content));
                     if active_cell {
-                        painter.rect_filled(cell, CornerRadius::same(7), p.accent_tint);
-                        painter.rect_stroke(cell, CornerRadius::same(7), Stroke::new(1.0, p.accent_border), StrokeKind::Inside);
                         painter.text(cell.center(), Align2::CENTER_CENTER, label, theme::font_semibold(11.5), p.accent_text);
                     } else {
-                        if r.hovered() {
+                        if r.hovered() && !content_thumb.intersects(cell) {
                             painter.rect_filled(cell, CornerRadius::same(7), p.raised);
                         }
                         painter.text(cell.center(), Align2::CENTER_CENTER, label, theme::font(11.5), if r.hovered() { p.text } else { p.muted });
@@ -298,6 +319,47 @@ impl ConverterApp {
                 y += 32.0 + 12.0;
                 dim_groups.push((Rect::from_min_max(pos2(x, out_content_y0), pos2(x + w, y - 12.0)), self.control_anim.output_content));
 
+                // ------------------------------------------ Separate fast picture path
+                // Only Separate offers this choice. It is the drafting
+                // preference for that mode and starts on for fresh drafts.
+                // Turning it on greys the picture encoder, grade and
+                // resolution below; audio format, loudness and naming are
+                // deliberately outside this boundary and stay usable.
+                if self.output_content == OutputContent::Separate {
+                    let row = Rect::from_min_size(pos2(x, y), vec2(w, 34.0));
+                    let copy_enabled = cs.copy_video_switch;
+                    let cr = ui.interact(row, Id::new("p0_copy_video_row"), if copy_enabled { Sense::click() } else { Sense::hover() });
+                    let cr = if copy_enabled { cr.on_hover_cursor(CursorIcon::PointingHand) } else { cr };
+                    if cr.hovered() && copy_enabled {
+                        painter.rect_filled(row, CornerRadius::same(8), p.raised);
+                    }
+                    if cr.has_focus() && copy_enabled {
+                        painter.rect_stroke(row, CornerRadius::same(8), Stroke::new(1.5, p.accent), StrokeKind::Inside);
+                    }
+                    let label_col = if !copy_enabled { p.disabled } else { p.text };
+                    painter.text(pos2(x + 2.0, row.center().y), Align2::LEFT_CENTER, tr(lang, "copy_video_label"), theme::font_semibold(12.5), label_col);
+                    let sw = Rect::from_center_size(pos2(row.right() - 21.0, row.center().y), vec2(38.0, 22.0));
+                    let target_on = self.copy_video_stream && copy_enabled;
+                    let knob_target = if target_on { [20.0, 4.0, 14.0, 14.0] } else { [4.5, 4.5, 13.0, 13.0] };
+                    self.seg_anim.copy_video.approach(knob_target, dt);
+                    let knob = self.seg_anim.copy_video.rect_in(sw);
+                    let on_t = ((knob.center().x - (sw.left() + 11.0)) / 16.0).clamp(0.0, 1.0);
+                    painter.rect_filled(sw, CornerRadius::same(11), icons::lerp_color(p.well, p.accent_tint, on_t));
+                    painter.rect_stroke(
+                        sw,
+                        CornerRadius::same(11),
+                        Stroke::new(1.0, icons::lerp_color(p.line_strong, p.accent_border, on_t)),
+                        StrokeKind::Inside,
+                    );
+                    let idle_knob = if copy_enabled { p.muted } else { p.disabled };
+                    painter.circle_filled(knob.center(), knob.width() * 0.5, icons::lerp_color(idle_knob, p.accent, on_t));
+                    let cr = cr.on_hover_text(tr(lang, "tip_copy_video"));
+                    if cr.clicked() && copy_enabled {
+                        actions.push(Action::SetCopyVideoStream(!self.copy_video_stream));
+                    }
+                    y += 34.0 + 12.0;
+                }
+
                 // ---------------------------------------------- audio format (always shown; dimmed when irrelevant)
                 {
                     let audio_y0 = y;
@@ -308,17 +370,20 @@ impl ConverterApp {
                     painter.rect_filled(seg, CornerRadius::same(9), p.well);
                     painter.rect_stroke(seg, CornerRadius::same(9), Stroke::new(1.0, p.line), StrokeKind::Inside);
                     let fmt_cell_w = (w - 6.0) / 5.0;
+                    let fmt_idx = AudioFormat::ALL.iter().position(|f| *f == self.audio_format).unwrap_or(0) as f32;
+                    self.seg_anim.audio_format.approach([3.0 + fmt_idx * fmt_cell_w, 3.0, fmt_cell_w, 26.0], dt);
+                    let fmt_thumb = self.seg_anim.audio_format.rect_in(seg);
+                    painter.rect_filled(fmt_thumb, CornerRadius::same(7), p.accent_tint);
+                    painter.rect_stroke(fmt_thumb, CornerRadius::same(7), Stroke::new(1.0, p.accent_border), StrokeKind::Inside);
                     for (i, fmt) in AudioFormat::ALL.iter().enumerate() {
                         let cell = Rect::from_min_size(pos2(x + 3.0 + i as f32 * fmt_cell_w, y + 3.0), vec2(fmt_cell_w, 26.0));
                         let r = ui.interact(cell, Id::new(("seg_p0_audio_fmt", fmt.key())), if cs.audio_format { Sense::click() } else { Sense::hover() });
                         let r = if cs.audio_format { r.on_hover_cursor(CursorIcon::PointingHand) } else { r };
                         let active_cell = *fmt == self.audio_format;
                         if active_cell {
-                            painter.rect_filled(cell, CornerRadius::same(7), p.accent_tint);
-                            painter.rect_stroke(cell, CornerRadius::same(7), Stroke::new(1.0, p.accent_border), StrokeKind::Inside);
                             painter.text(cell.center(), Align2::CENTER_CENTER, fmt.display(), theme::font_semibold(11.5), p.accent_text);
                         } else {
-                            if r.hovered() {
+                            if r.hovered() && !fmt_thumb.intersects(cell) {
                                 painter.rect_filled(cell, CornerRadius::same(7), p.raised);
                             }
                             painter.text(cell.center(), Align2::CENTER_CENTER, fmt.display(), theme::font(11.5), if r.hovered() { p.text } else { p.muted });
@@ -332,50 +397,6 @@ impl ConverterApp {
                     }
                     y += 32.0 + 12.0;
                     dim_groups.push((Rect::from_min_max(pos2(x, audio_y0), pos2(x + w, y - 12.0)), self.control_anim.audio_format));
-                }
-
-                // ---------------------------------------------- audio-only bitrate grade
-                if lossy_audio_only {
-                    painter.text(pos2(x, y + 9.0), Align2::LEFT_CENTER, tr(lang, "audio_quality"), sec_font.clone(), p.muted);
-                    let kbps = crate::formats::audio_kbps(self.quality);
-                    painter.text(pos2(x + w, y + 9.0), Align2::RIGHT_CENTER, format!("{kbps} kbps"), theme::font_mono(10.5), p.faint);
-                    y += 18.0 + 6.0;
-                    let seg = Rect::from_min_size(pos2(x, y), vec2(w, 32.0));
-                    painter.rect_filled(seg, CornerRadius::same(9), p.well);
-                    painter.rect_stroke(seg, CornerRadius::same(9), Stroke::new(1.0, p.line), StrokeKind::Inside);
-                    let qf = theme::font_semibold(12.5);
-                    let qfu = theme::font(12.5);
-                    let cell_w = (w - 6.0) / 3.0;
-                    for (i, q) in Quality::ALL.iter().enumerate() {
-                        let cell = Rect::from_min_size(pos2(x + 3.0 + i as f32 * cell_w, y + 3.0), vec2(cell_w, 26.0));
-                        let content = tr(lang, q.label_key());
-                        let r = ui.interact(cell, Id::new(("seg_p0_audio_quality", q.key())), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
-                        let active_cell = *q == self.quality;
-                        if active_cell {
-                            painter.rect_filled(cell, CornerRadius::same(7), p.accent_tint);
-                            painter.rect_stroke(cell, CornerRadius::same(7), Stroke::new(1.0, p.accent_border), StrokeKind::Inside);
-                            painter.text(cell.center(), Align2::CENTER_CENTER, content, qf.clone(), p.accent_text);
-                        } else {
-                            if r.hovered() {
-                                painter.rect_filled(cell, CornerRadius::same(7), p.raised);
-                            }
-                            painter.text(cell.center(), Align2::CENTER_CENTER, content, qfu.clone(), if r.hovered() { p.text } else { p.muted });
-                        }
-                        if r.has_focus() {
-                            painter.rect_stroke(cell.expand(1.0), CornerRadius::same(8), Stroke::new(1.5, p.accent), StrokeKind::Inside);
-                        }
-                        if r.clicked() {
-                            actions.push(Action::SetQuality(*q));
-                        }
-                    }
-                    y += 32.0 + 6.0;
-                    let qdesc_key = match self.quality {
-                        Quality::High => "quality_desc_high",
-                        Quality::Medium => "quality_desc_medium",
-                        Quality::Low => "quality_desc_low",
-                    };
-                    painter.text(pos2(x + 2.0, y + 8.0), Align2::LEFT_CENTER, tr(lang, qdesc_key), theme::font(12.0), p.muted);
-                    y += 16.0 + 14.0;
                 }
 
                 // ---------------------------------------------------------- P0 additional processing
@@ -397,6 +418,8 @@ impl ConverterApp {
                     painter.text(pos2(x + 25.0, hdr.center().y), Align2::LEFT_CENTER, tr(lang, "advanced_section"), sec_font.clone(), if hr.hovered() { p.text } else { p.muted });
                     let mode_key = if self.remux_only {
                         "advanced_summary_remux"
+                    } else if copy_video_active {
+                        if self.loudness { "advanced_summary_copy_loud" } else { "advanced_summary_copy" }
                     } else if self.loudness {
                         "advanced_summary_loud"
                     } else if audio_only {
@@ -404,7 +427,18 @@ impl ConverterApp {
                     } else {
                         "advanced_summary_plain"
                     };
-                    painter.text(pos2(hdr.right() - 2.0, hdr.center().y), Align2::RIGHT_CENTER, tr(lang, mode_key), theme::font(11.5), p.faint);
+                    // Long translations (notably English) can be wider than
+                    // the free half of the sidebar. Give the heading its full
+                    // width and elide only the quiet right-hand summary so the
+                    // two labels can never overprint each other.
+                    let adv_heading = tr(lang, "advanced_section");
+                    let heading_w = painter.layout_no_wrap(adv_heading.to_string(), sec_font.clone(), Color32::WHITE).size().x;
+                    let summary_budget = (hdr.right() - 2.0 - (x + 25.0 + heading_w + 10.0)).max(0.0);
+                    let mode_font = theme::font(11.5);
+                    let summary = self.elide(&painter, tr(lang, mode_key), &mode_font, summary_budget);
+                    if !summary.is_empty() {
+                        painter.text(pos2(hdr.right() - 2.0, hdr.center().y), Align2::RIGHT_CENTER, summary, mode_font, p.faint);
+                    }
                     if hr.clicked() {
                         actions.push(Action::ToggleAdvanced);
                     }
@@ -419,6 +453,11 @@ impl ConverterApp {
                             painter.rect_filled(seg, CornerRadius::same(9), p.well);
                             painter.rect_stroke(seg, CornerRadius::same(9), Stroke::new(1.0, p.line), StrokeKind::Inside);
                             let cw = (w - 6.0) / 2.0;
+                            let enc_idx = if self.remux_only { 1.0 } else { 0.0 };
+                            self.seg_anim.encoding.approach([3.0 + enc_idx * cw, 3.0, cw, 26.0], dt);
+                            let enc_thumb = self.seg_anim.encoding.rect_in(seg);
+                            painter.rect_filled(enc_thumb, CornerRadius::same(7), p.accent_tint);
+                            painter.rect_stroke(enc_thumb, CornerRadius::same(7), Stroke::new(1.0, p.accent_border), StrokeKind::Inside);
                             for (i, remux_cell_flag) in [false, true].into_iter().enumerate() {
                                 let cell = Rect::from_min_size(pos2(x + 3.0 + i as f32 * cw, y + 3.0), vec2(cw, 26.0));
                                 let r = ui.interact(cell, Id::new(("seg_p0_encoding", if remux_cell_flag { "remux" } else { "encode" })), if cs.remux_switch { Sense::click() } else { Sense::hover() });
@@ -426,11 +465,9 @@ impl ConverterApp {
                                 let active_cell = self.remux_only == remux_cell_flag;
                                 let label = tr(lang, if remux_cell_flag { "encoding_remux" } else { "encoding_reencode" });
                                 if active_cell {
-                                    painter.rect_filled(cell, CornerRadius::same(7), p.accent_tint);
-                                    painter.rect_stroke(cell, CornerRadius::same(7), Stroke::new(1.0, p.accent_border), StrokeKind::Inside);
                                     painter.text(cell.center(), Align2::CENTER_CENTER, label, theme::font_semibold(12.0), p.accent_text);
                                 } else {
-                                    if r.hovered() {
+                                    if r.hovered() && !enc_thumb.intersects(cell) {
                                         painter.rect_filled(cell, CornerRadius::same(7), p.raised);
                                     }
                                     painter.text(cell.center(), Align2::CENTER_CENTER, label, theme::font(12.0), if r.hovered() { p.text } else { p.muted });
@@ -470,15 +507,23 @@ impl ConverterApp {
                         painter.text(pos2(x + 2.0, row.center().y), Align2::LEFT_CENTER, tr(lang, "loudness_section"), theme::font_semibold(12.5), fg);
                         let sw = Rect::from_center_size(pos2(row.right() - 21.0, row.center().y), vec2(38.0, 22.0));
                         painter.text(pos2(sw.left() - 8.0, row.center().y), Align2::RIGHT_CENTER, tr(lang, "loudness_target_short"), theme::font_mono(10.0), if loud_enabled { p.faint } else { p.disabled });
-                        if self.loudness && loud_enabled {
-                            painter.rect_filled(sw, CornerRadius::same(11), p.accent_tint);
-                            painter.rect_stroke(sw, CornerRadius::same(11), Stroke::new(1.0, p.accent_border), StrokeKind::Inside);
-                            painter.circle_filled(pos2(sw.right() - 11.0, sw.center().y), 7.0, p.accent);
-                        } else {
-                            painter.rect_filled(sw, CornerRadius::same(11), p.well);
-                            painter.rect_stroke(sw, CornerRadius::same(11), Stroke::new(1.0, p.line_strong), StrokeKind::Inside);
-                            painter.circle_filled(pos2(sw.left() + 11.0, sw.center().y), 6.5, if loud_enabled { p.muted } else { p.disabled });
-                        }
+                        // The loudness switch shares the same sliding-thumb
+                        // easing: its knob glides between off and on, and the
+                        // track tint follows the same progress.
+                        let loud_target = if self.loudness && loud_enabled { 1.0 } else { 0.0 };
+                        let knob_target = if loud_target > 0.5 { [20.0, 4.0, 14.0, 14.0] } else { [4.5, 4.5, 13.0, 13.0] };
+                        self.seg_anim.loudness.approach(knob_target, dt);
+                        let knob = self.seg_anim.loudness.rect_in(sw);
+                        let on_t = ((knob.center().x - (sw.left() + 11.0)) / 16.0).clamp(0.0, 1.0);
+                        painter.rect_filled(sw, CornerRadius::same(11), icons::lerp_color(p.well, p.accent_tint, on_t));
+                        painter.rect_stroke(
+                            sw,
+                            CornerRadius::same(11),
+                            Stroke::new(1.0, icons::lerp_color(p.line_strong, p.accent_border, on_t)),
+                            StrokeKind::Inside,
+                        );
+                        let idle_knob = if loud_enabled { p.muted } else { p.disabled };
+                        painter.circle_filled(knob.center(), knob.width() * 0.5, icons::lerp_color(idle_knob, p.accent, on_t));
                         let lr = lr.on_hover_text(if loud_enabled { tr(lang, "tip_loudness") } else { tr(lang, "tip_loudness_disabled_remux") });
                         if lr.clicked() && loud_enabled {
                             actions.push(Action::SetLoudness(!self.loudness));
@@ -649,6 +694,16 @@ impl ConverterApp {
                     painter.rect_stroke(seg, CornerRadius::same(9), Stroke::new(1.0, p.line), StrokeKind::Inside);
                     let gap = 3.0;
                     let cell_w = (w - 6.0 - gap * 2.0) / 3.0;
+                    let prores_idx = ProResProfile::ALL.iter().position(|p| *p == self.prores_profile).unwrap_or(0);
+                    let prores_col = (prores_idx % 3) as f32;
+                    let prores_row = (prores_idx / 3) as f32;
+                    self.seg_anim.prores.approach(
+                        [3.0 + prores_col * (cell_w + gap), 3.0 + prores_row * (26.0 + gap), cell_w, 26.0],
+                        dt,
+                    );
+                    let prores_thumb = self.seg_anim.prores.rect_in(seg);
+                    painter.rect_filled(prores_thumb, CornerRadius::same(7), p.accent_tint);
+                    painter.rect_stroke(prores_thumb, CornerRadius::same(7), Stroke::new(1.0, p.accent_border), StrokeKind::Inside);
                     for (i, profile) in ProResProfile::ALL.iter().enumerate() {
                         let col = i % 3;
                         let row = i / 3;
@@ -662,11 +717,9 @@ impl ConverterApp {
                         let r = if cs.quality { r.on_hover_cursor(CursorIcon::PointingHand) } else { r };
                         let active_cell = *profile == self.prores_profile;
                         if active_cell {
-                            painter.rect_filled(cell, CornerRadius::same(7), p.accent_tint);
-                            painter.rect_stroke(cell, CornerRadius::same(7), Stroke::new(1.0, p.accent_border), StrokeKind::Inside);
                             painter.text(cell.center(), Align2::CENTER_CENTER, content, theme::font_semibold(12.0), p.accent_text);
                         } else {
-                            if r.hovered() {
+                            if r.hovered() && !prores_thumb.intersects(cell) {
                                 painter.rect_filled(cell, CornerRadius::same(7), p.raised);
                             }
                             painter.text(cell.center(), Align2::CENTER_CENTER, content, theme::font(12.0), if r.hovered() { p.text } else { p.muted });
@@ -691,8 +744,9 @@ impl ConverterApp {
                     let qfu = theme::font(12.5);
                     let cell_w = (w - 6.0) / 3.0;
                     // Sliding tonal thumb follows the selected quality tier.
-                    let thumb_x = x + 3.0 + self.quality_thumb.clamp(0.0, 2.0) * cell_w;
-                    let thumb = Rect::from_min_size(pos2(thumb_x, y + 3.0), vec2(cell_w, 26.0));
+                    let quality_idx = Quality::ALL.iter().position(|q| *q == self.quality).unwrap_or(1) as f32;
+                    self.seg_anim.quality.approach([3.0 + quality_idx * cell_w, 3.0, cell_w, 26.0], dt);
+                    let thumb = self.seg_anim.quality.rect_in(seg);
                     painter.rect_filled(thumb, CornerRadius::same(7), p.accent_tint);
                     painter.rect_stroke(thumb, CornerRadius::same(7), Stroke::new(1.0, p.accent_border), StrokeKind::Inside);
                     for (i, q) in Quality::ALL.iter().enumerate() {
@@ -706,7 +760,7 @@ impl ConverterApp {
                         if active_cell {
                             painter.text(cell.center(), Align2::CENTER_CENTER, content, qf.clone(), p.accent_text);
                         } else {
-                            if r.hovered() {
+                            if r.hovered() && !thumb.intersects(cell) {
                                 painter.rect_filled(cell, CornerRadius::same(7), p.raised);
                             }
                             painter.text(cell.center(), Align2::CENTER_CENTER, content, qfu.clone(), if r.hovered() { p.text } else { p.muted });
@@ -755,6 +809,11 @@ impl ConverterApp {
                 painter.rect_filled(seg, CornerRadius::same(9), p.well);
                 painter.rect_stroke(seg, CornerRadius::same(9), Stroke::new(1.0, p.line), StrokeKind::Inside);
                 let cell_w = (w - 6.0) / 4.0;
+                let res_idx = Resolution::ALL.iter().position(|r| *r == self.resolution).unwrap_or(0) as f32;
+                self.seg_anim.resolution.approach([3.0 + res_idx * cell_w, 3.0, cell_w, 26.0], dt);
+                let res_thumb = self.seg_anim.resolution.rect_in(seg);
+                painter.rect_filled(res_thumb, CornerRadius::same(7), p.accent_tint);
+                painter.rect_stroke(res_thumb, CornerRadius::same(7), Stroke::new(1.0, p.accent_border), StrokeKind::Inside);
                 for (i, res) in Resolution::ALL.iter().enumerate() {
                     let cell = Rect::from_min_size(pos2(x + 3.0 + i as f32 * cell_w, y + 3.0), vec2(cell_w, 26.0));
                     let content = if *res == Resolution::Source { tr(lang, "resolution_source_short") } else { tr(lang, res.label_key()) };
@@ -763,11 +822,9 @@ impl ConverterApp {
                     let r = if cs.resolution { r.on_hover_cursor(CursorIcon::PointingHand) } else { r };
                     let active_cell = *res == self.resolution;
                     if active_cell {
-                        painter.rect_filled(cell, CornerRadius::same(7), p.accent_tint);
-                        painter.rect_stroke(cell, CornerRadius::same(7), Stroke::new(1.0, p.accent_border), StrokeKind::Inside);
                         painter.text(cell.center(), Align2::CENTER_CENTER, content, theme::font_semibold(12.0), p.accent_text);
                     } else {
-                        if r.hovered() {
+                        if r.hovered() && !res_thumb.intersects(cell) {
                             painter.rect_filled(cell, CornerRadius::same(7), p.raised);
                         }
                         painter.text(cell.center(), Align2::CENTER_CENTER, content, theme::font(12.0), if r.hovered() { p.text } else { p.muted });
@@ -806,6 +863,11 @@ impl ConverterApp {
                 painter.rect_filled(seg, CornerRadius::same(9), p.well);
                 painter.rect_stroke(seg, CornerRadius::same(9), Stroke::new(1.0, p.line), StrokeKind::Inside);
                 let name_cell_w = (w - 6.0) / 2.0;
+                let name_idx = FileNameMode::ALL.iter().position(|m| *m == effective_name_mode).unwrap_or(0) as f32;
+                self.seg_anim.file_name.approach([3.0 + name_idx * name_cell_w, 3.0, name_cell_w, 26.0], dt);
+                let name_thumb = self.seg_anim.file_name.rect_in(seg);
+                painter.rect_filled(name_thumb, CornerRadius::same(7), p.accent_tint);
+                painter.rect_stroke(name_thumb, CornerRadius::same(7), Stroke::new(1.0, p.accent_border), StrokeKind::Inside);
                 for (i, mode) in FileNameMode::ALL.iter().enumerate() {
                     let cell = Rect::from_min_size(pos2(x + 3.0 + i as f32 * name_cell_w, y + 3.0), vec2(name_cell_w, 26.0));
                     let content = tr(lang, mode.label_key());
@@ -821,11 +883,9 @@ impl ConverterApp {
                     }
                     let active_cell = *mode == effective_name_mode;
                     if active_cell {
-                        painter.rect_filled(cell, CornerRadius::same(7), p.accent_tint);
-                        painter.rect_stroke(cell, CornerRadius::same(7), Stroke::new(1.0, p.accent_border), StrokeKind::Inside);
                         painter.text(cell.center(), Align2::CENTER_CENTER, content, theme::font_semibold(12.0), p.accent_text);
                     } else {
-                        if !disabled && r.hovered() {
+                        if !disabled && r.hovered() && !name_thumb.intersects(cell) {
                             painter.rect_filled(cell, CornerRadius::same(7), p.raised);
                         }
                         let fg = if disabled {

@@ -63,6 +63,7 @@ fn job_for(ff: &str, source: &Path, out_dir: &Path, template: &'static OutputTem
         audio_format: AudioFormat::M4a,
         remux_only: false,
         loudness: false,
+        copy_video_stream: true,
         extras: Vec::new(),
     }
 }
@@ -140,6 +141,28 @@ fn gray_frames(ff: &str, path: &Path) -> Vec<Vec<u8>> {
     let size = 32 * 18;
     assert_eq!(out.stdout.len() % size, 0, "raw frame size mismatch");
     out.stdout.chunks(size).map(|c| c.to_vec()).collect()
+}
+
+/// Hash of the compressed first video stream's packets, not of decoded pixels
+/// and not of the container. A stream copy preserves this exactly; any video
+/// encode, even a lossless-looking one with equal frame count, changes it.
+fn video_stream_hash(ff: &str, path: &Path) -> String {
+    let out = Command::new(ff)
+        .args(["-hide_banner", "-loglevel", "error", "-i"])
+        .arg(path)
+        .args(["-map", "0:v:0", "-c", "copy", "-f", "streamhash", "-hash", "sha256", "-"])
+        .output()
+        .expect("run streamhash");
+    assert!(out.status.success(), "streamhash failed for {}: {}", path.display(), String::from_utf8_lossy(&out.stderr));
+    let text = String::from_utf8_lossy(&out.stdout);
+    assert!(text.contains("#hash: SHA256"), "unexpected streamhash header: {text}");
+    // `#stream#, size, hash` followed by one CSV row per stream. Keep the
+    // first video row (packet bytes and size), ignoring comment metadata.
+    text.lines()
+        .find(|line| line.starts_with("0,"))
+        .unwrap_or_else(|| panic!("no stream hash row: {text}"))
+        .trim()
+        .to_string()
 }
 
 fn mse(a: &[u8], b: &[u8]) -> f64 {
@@ -328,6 +351,7 @@ fn video_only_drops_audio_and_separate_writes_a_real_sidecar() {
     let both_dir = dir.join("separate");
     let mut job = job_for(&ff, &source, &both_dir, template, "h264_cpu");
     job.output_content = OutputContent::Separate;
+    job.copy_video_stream = false; // classic encode path; the fast copy default has its own real-media test below
     job.audio_format = AudioFormat::Flac;
     let video = PathBuf::from(run_job(job).expect("separate succeeds"));
     let vb = banner(&ff, &video);
@@ -340,6 +364,93 @@ fn video_only_drops_audio_and_separate_writes_a_real_sidecar() {
     assert_eq!(count_audio_samples(&ff, &sidecar.to_string_lossy()).unwrap(), src_n);
     assert_eq!(count_video_frames(&ff, &video.to_string_lossy()).unwrap(), 48);
     eprintln!("video-only ok, separate wrote {} + {}", video.display(), sidecar.display());
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore]
+fn separate_default_copies_video_packets_and_disabling_it_restores_reencode() {
+    let ff = ffmpeg();
+    let dir = scratch("separate-fast-copy");
+    let source = make_short_clip(&ff, &dir, "带音的源片.mp4", true);
+    let source_bytes = fs::read(&source).unwrap();
+    let src_hash = video_stream_hash(&ff, &source);
+    let src_samples = count_audio_samples(&ff, &source.to_string_lossy()).unwrap();
+    let template = template_by_id("h264-mp4").unwrap();
+
+    // ON (the worker default): picture packets are copied bit for bit. Audio
+    // is still processed exactly as Separate always did: encoded template
+    // soundtrack in the main container plus an independent MP3 by default.
+    let out_copy = dir.join("out-copy");
+    let mut copy_job = job_for(&ff, &source, &out_copy, template, "h264_cpu");
+    copy_job.output_content = OutputContent::Separate;
+    copy_job.audio_format = AudioFormat::Mp3;
+    copy_job.quality = Quality::Low; // must not reach any picture encoder on the fast path
+    assert!(copy_job.copy_video_stream, "Separate defaults to video stream copy");
+    // External soft subtitles still ride along with the copied picture.
+    let subtitle = dir.join("fast.srt");
+    fs::write(&subtitle, "1\n00:00:00,000 --> 00:00:01,000\nStream copy keeps subtitles\n").unwrap();
+    copy_job.extras = vec![TaskExtras { trim: None, subtitles: vec![subtitle.to_string_lossy().into_owned()], removed_subtitles: Vec::new() }];
+    let (control, rx) = worker::spawn_batch(copy_job);
+    let mut pcts = Vec::new();
+    let mut finalizing = 0usize;
+    let mut copied: Option<String> = None;
+    loop {
+        match rx.recv_timeout(Duration::from_secs(60)).expect("copy batch reports") {
+            WorkerEvent::FileProgress { pct: Some(p), .. } => pcts.push(p),
+            WorkerEvent::FileFinalizing { .. } => finalizing += 1,
+            WorkerEvent::FileFinished { outcome: FileOutcome::Done { final_path }, .. } => copied = Some(final_path),
+            WorkerEvent::FileFinished { outcome, .. } => panic!("separate stream copy failed: {outcome:?}"),
+            WorkerEvent::AllFinished { stopped, .. } => {
+                assert!(!stopped);
+                break;
+            }
+            _ => {}
+        }
+    }
+    drop(control);
+    let copy_final = PathBuf::from(copied.expect("copy outcome"));
+    assert_eq!(copy_final, out_copy.join("clip.mp4"));
+    assert_eq!(video_stream_hash(&ff, &copy_final), src_hash, "video packets must be identical to the source");
+    let cb = banner(&ff, &copy_final);
+    assert!(cb.contains("Video: h264") && cb.contains("Audio: aac"), "main file keeps copied picture plus usual encoded AAC:\n{cb}");
+    assert!(cb.contains("Subtitle: mov_text"), "external subtitle is soft-embedded in the copied-video MP4:\n{cb}");
+    assert_eq!(count_video_frames(&ff, &copy_final.to_string_lossy()).unwrap(), 48);
+    assert_eq!(count_audio_samples(&ff, &copy_final.to_string_lossy()).unwrap(), src_samples, "muxed audio keeps every sample");
+    let sidecar = out_copy.join("clip_audio.mp3");
+    assert!(sidecar.is_file(), "independent soundtrack is still exported");
+    let sb = banner(&ff, &sidecar);
+    assert!(sb.contains("Audio: mp3") && !sb.contains("Video:"), "sidecar is a real audio-only MP3:\n{sb}");
+    assert!(count_audio_samples(&ff, &sidecar.to_string_lossy()).unwrap() > 0);
+    assert!(copy_final.is_file() && fs::metadata(&copy_final).unwrap().len() > 0);
+    assert_eq!(fs::read(&source).unwrap(), source_bytes, "stream copy never modifies the source file");
+    assert_eq!(finalizing, 1, "100% finalizing owns the publish step");
+    assert!(!pcts.is_empty(), "fast path reports real progress");
+    eprintln!("separate stream-copy overall progress ticks: {pcts:?}");
+    assert!(pcts.windows(2).all(|w| w[1] + 1e-9 >= w[0]), "copy progress must never rewind: {pcts:?}");
+    assert!(pcts.iter().all(|p| *p <= 97.0001), "tail stays reserved for finalizing: {pcts:?}");
+    assert!(pcts.iter().any(|p| *p > 48.0), "the copy mux advances past the audio phases: {pcts:?}");
+    assert!(!out_copy.join(".anque-video-converter").exists(), "private work tree cleaned after publish");
+
+    // OFF: the original re-encoding path and its selected quality apply again.
+    let out_encode = dir.join("out-encode");
+    let mut encode_job = job_for(&ff, &source, &out_encode, template, "h264_cpu");
+    encode_job.output_content = OutputContent::Separate;
+    encode_job.copy_video_stream = false;
+    encode_job.audio_format = AudioFormat::Mp3;
+    encode_job.quality = Quality::Low;
+    let encoded = PathBuf::from(run_job(encode_job).expect("disabled switch re-encodes video"));
+    assert_eq!(encoded, out_encode.join("clip.mp4"));
+    let eb = banner(&ff, &encoded);
+    assert!(eb.contains("Video: h264") && eb.contains("Audio: aac"), "{eb}");
+    assert_ne!(video_stream_hash(&ff, &encoded), src_hash, "turning the switch off must actually re-encode the picture through the selected encoder/quality");
+    assert_eq!(count_video_frames(&ff, &encoded.to_string_lossy()).unwrap(), 48);
+    assert_eq!(count_audio_samples(&ff, &encoded.to_string_lossy()).unwrap(), src_samples);
+    let encoded_sidecar = out_encode.join("clip_audio.mp3");
+    assert!(encoded_sidecar.is_file());
+    assert!(banner(&ff, &encoded_sidecar).contains("Audio: mp3"));
+    assert!(!out_encode.join(".anque-video-converter").exists());
+    eprintln!("separate fast copy kept {} bytes of compressed video packets; OFF re-encoded through h264_cpu/Low", source_bytes.len());
     let _ = fs::remove_dir_all(&dir);
 }
 
@@ -364,6 +475,7 @@ fn separate_with_trim_and_loudness_processes_both_the_muxed_track_and_sidecar() 
     let out_dir = dir.join("out");
     let mut job = job_for(&ff, &source, &out_dir, template, "h264_cpu");
     job.output_content = OutputContent::Separate;
+    job.copy_video_stream = false; // trimming a compressed picture needs encoding; fast copy rejects it
     job.audio_format = AudioFormat::Flac;
     job.loudness = true;
     // 4.04 s: long enough for EBU R128 gated measurement to settle. Both the
@@ -615,5 +727,91 @@ fn loudness_switch_levels_quiet_audio_to_minus_fourteen_and_is_off_by_default() 
     assert!(plain_lufs < -30.0, "default-off export must stay quiet, got {plain_lufs}");
     assert!((-15.2..=-12.8).contains(&norm_lufs), "loudnorm should land near -14 LUFS, got {norm_lufs}");
     assert!(norm_lufs - plain_lufs > 15.0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore]
+fn audio_only_uses_source_preserving_quality_not_the_video_tier() {
+    let ff = ffmpeg();
+    let dir = scratch("audio-source-quality");
+    // AAC ~128 kb/s inside MP4. The stale Low video tier used to force a
+    // 96 kb/s MP3; extraction must ignore it and give the transcode headroom.
+    let source = make_short_clip(&ff, &dir, "aac source.mp4", true);
+    let template = template_by_id("h264-mp4").unwrap();
+    let out_dir = dir.join("out-mp3");
+    let mut job = job_for(&ff, &source, &out_dir, template, "h264_cpu");
+    job.output_content = OutputContent::AudioOnly;
+    job.audio_format = AudioFormat::Mp3;
+    job.quality = Quality::Low;
+    job.finals = vec![out_dir.join("clip.mp3").to_string_lossy().into_owned()];
+    let mp3 = PathBuf::from(run_job(job).expect("AAC -> MP3 extraction"));
+    let mb = banner(&ff, &mp3);
+    assert!(mb.contains("Audio: mp3"), "{mb}");
+    assert!(mb.contains("192 kb/s"), "MP3 must follow protected source quality, not Low/96k:\n{mb}");
+    assert!(!mb.contains("Video:"), "{mb}");
+
+    // A higher-bitrate source raises the target bitrate with it.
+    let rich = dir.join("rich source.m4a");
+    run_ff(
+        &ff,
+        &["-hide_banner", "-loglevel", "error", "-y", "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000", "-t", "2", "-c:a", "aac", "-b:a", "256k", &rich.to_string_lossy()],
+    );
+    let out_dir = dir.join("out-256");
+    let mut job = job_for(&ff, &rich, &out_dir, template, "h264_cpu");
+    job.output_content = OutputContent::AudioOnly;
+    job.audio_format = AudioFormat::Mp3;
+    job.quality = Quality::Low;
+    job.finals = vec![out_dir.join("clip.mp3").to_string_lossy().into_owned()];
+    let rich_mp3 = PathBuf::from(run_job(job).expect("256k source -> MP3 extraction"));
+    let rb = banner(&ff, &rich_mp3);
+    assert!(rb.contains("256 kb/s"), "target bitrate should track a rich source:\n{rb}");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore]
+fn separate_progress_weights_audio_small_and_never_rewinds_when_video_starts() {
+    let ff = ffmpeg();
+    let dir = scratch("separate-progress");
+    // Twelve seconds gives the picture encoder enough time to report several ticks.
+    let source = make_long_clip(&ff, &dir);
+    let template = template_by_id("h264-mp4").unwrap();
+    let out_dir = dir.join("out");
+    let mut job = job_for(&ff, &source, &out_dir, template, "h264_cpu");
+    job.output_content = OutputContent::Separate;
+    job.copy_video_stream = false; // this regression pins the original video-encode progress ranges
+    job.audio_format = AudioFormat::Mp3;
+    job.finals = vec![out_dir.join("clip.mp4").to_string_lossy().into_owned()];
+    let (control, rx) = worker::spawn_batch(job);
+    let mut pcts: Vec<f64> = Vec::new();
+    let mut finalizing = 0usize;
+    let mut done = None;
+    loop {
+        match rx.recv_timeout(Duration::from_secs(180)).expect("separate worker reports") {
+            WorkerEvent::FileProgress { pct: Some(p), .. } => pcts.push(p),
+            WorkerEvent::FileFinalizing { .. } => finalizing += 1,
+            WorkerEvent::FileFinished { outcome: FileOutcome::Done { final_path }, .. } => done = Some(final_path),
+            WorkerEvent::FileFinished { outcome, .. } => panic!("separate job failed: {outcome:?}"),
+            WorkerEvent::AllFinished { stopped, .. } => {
+                assert!(!stopped);
+                break;
+            }
+            _ => {}
+        }
+    }
+    drop(control);
+    assert_eq!(PathBuf::from(done.expect("done outcome")), out_dir.join("clip.mp4"));
+    assert!(out_dir.join("clip_audio.mp3").is_file(), "sidecar was delivered");
+    assert!(!pcts.is_empty(), "worker emitted progress");
+    eprintln!("separate overall progress ticks: {pcts:?}");
+    assert_eq!(finalizing, 1, "integrity/publish owns the last step");
+    assert!(pcts[0] <= 3.0001, "the first (audio sidecar) contribution is capped at 3%, got {}", pcts[0]);
+    assert!(pcts.windows(2).all(|w| w[1] + 1e-9 >= w[0]), "progress rewound: {pcts:?}");
+    assert!(pcts.iter().all(|p| *p <= 97.0001), "picture copy/finalize is reserved the tail: {pcts:?}");
+    assert!(pcts.iter().any(|p| *p > 3.0001), "video runs above the audio allowance: {pcts:?}");
+    let peak = pcts.iter().copied().fold(0.0f64, f64::max);
+    assert!(peak > 80.0, "picture encoder should visibly advance overall progress, peaked at {peak}");
+    assert!(pcts.iter().all(|p| *p < 100.0), "100% is reserved for FileFinalizing/Done: {pcts:?}");
     let _ = fs::remove_dir_all(&dir);
 }

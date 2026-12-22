@@ -104,6 +104,7 @@ fn run_template(
         audio_format: anque_video_converter::p0::AudioFormat::M4a,
         remux_only: false,
         loudness: false,
+        copy_video_stream: true,
         extras: Vec::new(),
     };
     let (control, rx) = worker::spawn_batch(job);

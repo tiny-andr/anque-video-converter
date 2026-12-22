@@ -146,6 +146,7 @@ struct SessionStash {
     audio_format: AudioFormat,
     remux_only: bool,
     loudness: bool,
+    copy_video_stream: bool,
     selected_backend: Option<&'static str>,
 }
 
@@ -199,6 +200,7 @@ struct ActiveBatch {
     audio_format: AudioFormat,
     remux_only: bool,
     loudness: bool,
+    copy_video_stream: bool,
     extras_by_id: HashMap<u64, TaskExtras>,
     finals: Vec<String>,
     sidecars: Vec<Option<String>>,
@@ -237,6 +239,7 @@ impl ActiveBatch {
             "audio_format": self.audio_format.key(),
             "remux_only": self.remux_only,
             "loudness": self.loudness,
+            "copy_video_stream": self.copy_video_stream,
             "items": items,
         })
     }
@@ -253,6 +256,7 @@ struct LastBatch {
     audio_format: AudioFormat,
     remux_only: bool,
     loudness: bool,
+    copy_video_stream: bool,
 }
 
 impl LastBatch {
@@ -267,6 +271,7 @@ impl LastBatch {
             "audio_format": self.audio_format.key(),
             "remux_only": self.remux_only,
             "loudness": self.loudness,
+            "copy_video_stream": self.copy_video_stream,
         })
     }
 }
@@ -503,6 +508,7 @@ pub struct HeadlessSession {
     audio_format: AudioFormat,
     remux_only: bool,
     loudness: bool,
+    copy_video_stream: bool,
     selected_backend: Option<&'static str>,
     availability: BTreeMap<&'static str, bool>,
     next_item_id: u64,
@@ -553,6 +559,7 @@ impl HeadlessSession {
             audio_format: AudioFormat::DEFAULT,
             remux_only: false,
             loudness: false,
+            copy_video_stream: true,
             selected_backend: None,
             availability: BTreeMap::new(),
             next_item_id: 1,
@@ -704,6 +711,8 @@ impl HeadlessSession {
         let backend_key = if self.remux_only || self.output_content == OutputContent::AudioOnly {
             first_backend_for(template.video).key.to_string()
         } else {
+            // Kept in copy snapshots for editing, but prepare_batch ignores it
+            // and no video encoder is validated/probed/launched while copying.
             self.selected_backend
                 .and_then(backend_by_key)
                 .filter(|b| b.video == template.video)
@@ -722,6 +731,7 @@ impl HeadlessSession {
             audio_format: self.audio_format,
             remux_only: self.remux_only,
             loudness: self.loudness && !self.remux_only,
+            copy_video_stream: self.copy_video_stream,
         }
         .normalized()
     }
@@ -737,6 +747,7 @@ impl HeadlessSession {
         self.audio_format = p.audio_format;
         self.remux_only = p.remux_only;
         self.loudness = p.loudness;
+        self.copy_video_stream = p.copy_video_stream;
         self.selected_backend = backend_by_key(&p.backend_key)
             .filter(|b| b.video == p.template.video)
             .map(|b| b.key);
@@ -756,6 +767,9 @@ impl HeadlessSession {
             "audio_format": p.audio_format.key(),
             "remux_only": p.remux_only,
             "loudness": p.loudness,
+            "copy_video_stream": p.copy_video_stream,
+            "video_stream_copied": p.copies_video_stream(),
+            "video_encoding_active": p.uses_video_encoder(),
         })
     }
 
@@ -888,6 +902,7 @@ impl HeadlessSession {
             "audio_format": self.audio_format.key(),
             "remux_only": self.remux_only,
             "loudness": self.loudness,
+            "copy_video_stream": self.copy_video_stream,
             "output_dir": self.output_dir,
             "language": self.language.key(),
             "theme": self.theme.key(),
@@ -1057,6 +1072,10 @@ impl HeadlessSession {
         if self.remux_only && self.queue.iter().any(|q| self.extras.get(&q.id).and_then(|e| e.trim).is_some()) {
             return Err(ApiError::conflict("remux_blocked", "Remux only cannot be combined with a trimmed file"));
         }
+        let copy_video_stream = self.output_content == OutputContent::Separate && self.copy_video_stream && !self.remux_only;
+        if copy_video_stream && self.queue.iter().any(|q| self.extras.get(&q.id).and_then(|e| e.trim).is_some()) {
+            return Err(ApiError::conflict("copy_video_blocked", "Copy video stream only cannot be combined with a trimmed file; turn it off to re-encode"));
+        }
         for item in &self.queue {
             if let Some(extras) = self.extras.get(&item.id) {
                 if extras.subtitles.iter().any(|sub| !p0::subtitle_supported(sub, self.template.container)) {
@@ -1074,7 +1093,7 @@ impl HeadlessSession {
         let prores_profile = self.prores_profile;
         let resolution = self.resolution;
         let concurrency = self.concurrency.clamp(1, 16) as usize;
-        let needs_video_encoder = !remux_only && output_content != OutputContent::AudioOnly;
+        let needs_video_encoder = !remux_only && output_content != OutputContent::AudioOnly && !copy_video_stream;
         let backend_key: &'static str = if needs_video_encoder {
             let video = template.video;
             let incumbent = self.selected_backend.and_then(backend_by_key).filter(|b| b.video == video).map(|b| b.key);
@@ -1178,6 +1197,7 @@ impl HeadlessSession {
             audio_format,
             remux_only,
             loudness,
+            copy_video_stream,
             extras: extras_vec,
         };
         let (control, rx) = crate::worker::spawn_batch(job);
@@ -1214,6 +1234,7 @@ impl HeadlessSession {
             audio_format,
             remux_only,
             loudness,
+            copy_video_stream,
             extras_by_id: HashMap::new(),
             finals: plan.finals.clone(),
             sidecars: plan.sidecars.clone(),
@@ -1224,11 +1245,58 @@ impl HeadlessSession {
         self.lifecycle = Lifecycle::Running;
         // Log the run and announce the batch.
         let audio_only_now = output_content == OutputContent::AudioOnly;
+        if copy_video_stream {
+            // Mirror the GUI's truthful fast-path readout: no video encoder
+            // was selected, probed or launched for this batch.
+            let line = tf(
+                self.language,
+                "log_start_copy_video",
+                &[
+                    ("total", &total.to_string()),
+                    ("n", &concurrency.to_string()),
+                    ("container", template.container.display()),
+                    ("audio", audio_format.display()),
+                ],
+            );
+            self.log_event(line, "accent");
+            let line = tf(self.language, "log_output_dir", &[("path", &self.output_dir)]);
+            self.log_event(line, "normal");
+            for (src, dst) in sources.iter().zip(plan.finals.iter()) {
+                let line = tf(self.language, "log_output_planned", &[("src", src), ("dst", dst)]);
+                self.log_event(line, "normal");
+            }
+            self.push_event(json!({
+                "type": "batch_started",
+                "batch_id": batch_id,
+                "template": template.id,
+                "backend": backend_key,
+                "finals": plan.finals.clone(),
+                "sidecars": plan.sidecars.clone(),
+                "output_content": output_content.key(),
+                "audio_format": audio_format.key(),
+                "remux_only": remux_only,
+                "loudness": loudness,
+                "copy_video_stream": true,
+            }));
+            return Ok(json!({
+                "batch_id": batch_id,
+                "run_id": self.run_id,
+                "backend": backend_key,
+                "template": template.id,
+                "output_content": output_content.key(),
+                "audio_format": audio_format.key(),
+                "remux_only": remux_only,
+                "loudness": loudness,
+                "copy_video_stream": true,
+                "finals": plan.finals,
+                "sidecars": plan.sidecars,
+            }));
+        }
         let grade = if remux_only {
             tr(self.language, "remux_log_detail").to_string()
-        } else if audio_only_now && matches!(audio_format, AudioFormat::Flac | AudioFormat::Wav) {
-            tr(self.language, "lossless_grade").to_string()
-        } else if template.video == VideoCodec::ProRes && !audio_only_now {
+        } else if audio_only_now {
+            tr(self.language, "audio_quality_source").to_string()
+        } else if template.video == VideoCodec::ProRes {
             prores_profile.display().to_string()
         } else {
             tr(self.language, quality.label_key()).to_string()
@@ -1277,6 +1345,7 @@ impl HeadlessSession {
             "audio_format": audio_format.key(),
             "remux_only": remux_only,
             "loudness": loudness,
+            "copy_video_stream": false,
         }));
         Ok(json!({
             "batch_id": batch_id,
@@ -1287,6 +1356,7 @@ impl HeadlessSession {
             "audio_format": audio_format.key(),
             "remux_only": remux_only,
             "loudness": loudness,
+            "copy_video_stream": false,
             "finals": plan.finals,
             "sidecars": plan.sidecars,
         }))
@@ -1390,6 +1460,7 @@ impl HeadlessSession {
             audio_format: self.audio_format,
             remux_only: self.remux_only,
             loudness: self.loudness,
+            copy_video_stream: self.copy_video_stream,
             selected_backend: self.selected_backend,
         }
     }
@@ -1407,6 +1478,7 @@ impl HeadlessSession {
         self.audio_format = stash.audio_format;
         self.remux_only = stash.remux_only;
         self.loudness = stash.loudness;
+        self.copy_video_stream = stash.copy_video_stream;
         self.selected_backend = stash.selected_backend;
     }
 
@@ -1428,6 +1500,7 @@ impl HeadlessSession {
                 "audio_format",
                 "remux_only",
                 "loudness",
+                "copy_video_stream",
             ],
         )?;
         let mut p = base;
@@ -1479,6 +1552,9 @@ impl HeadlessSession {
         }
         if let Some(v) = obj.get("loudness") {
             p.loudness = v.as_bool().ok_or_else(|| ApiError::invalid_argument("loudness must be a boolean"))?;
+        }
+        if let Some(v) = obj.get("copy_video_stream") {
+            p.copy_video_stream = v.as_bool().ok_or_else(|| ApiError::invalid_argument("copy_video_stream must be a boolean"))?;
         }
         Ok(p.normalized())
     }
@@ -1641,6 +1717,9 @@ impl HeadlessSession {
         }
         if inputs.is_empty() {
             return Err(ApiError::invalid_argument("no files to enqueue"));
+        }
+        if params.copies_video_stream() && inputs.iter().any(|i| i.extras.trim.is_some()) {
+            return Err(ApiError::invalid_argument("copy_video_stream cannot be combined with a trimmed file; turn it off to re-encode"));
         }
         let Some(task_id) = self.tasks.enqueue(params, inputs) else {
             return Err(ApiError::invalid_argument("no files to enqueue"));
@@ -1818,6 +1897,9 @@ impl HeadlessSession {
                 extras: self.extras.get(&item.id).cloned().unwrap_or_default(),
             })
             .collect();
+        if params.copies_video_stream() && inputs.iter().any(|i| i.extras.trim.is_some()) {
+            return Err(ApiError::invalid_argument("copy_video_stream cannot be combined with a trimmed file; turn it off to re-encode"));
+        }
         let was_partial = self.tasks.get(id).map(|t| t.state.is_interrupted()).unwrap_or(false);
         if !self.tasks.update_snapshot(id, params, inputs) {
             return Err(ApiError::invalid_argument("unknown task id"));
@@ -1868,6 +1950,10 @@ impl HeadlessSession {
                 FailureReason::InvalidCombination,
                 format!("remux only works on whole files; cannot trim: {file}"),
             ),
+            PrepareError::TrimInVideoCopy(file) => (
+                FailureReason::InvalidCombination,
+                format!("copy video stream only cannot trim compressed video: {file}. Turn it off to re-encode."),
+            ),
             PrepareError::SubtitleUnsupported { file, subtitle, target } => (
                 FailureReason::SubtitleUnsupported,
                 format!("subtitle is not supported by the target container: {file} / {subtitle} -> {target}"),
@@ -1915,6 +2001,7 @@ impl HeadlessSession {
                     let audio_format = job.audio_format;
                     let remux_only = job.remux_only;
                     let loudness = job.loudness;
+                    let copy_video_stream = job.copy_video_stream;
                     let finals = job.finals.clone();
                     let sources = job.sources.clone();
                     let (control, rx) = crate::worker::spawn_batch(job);
@@ -1964,6 +2051,7 @@ impl HeadlessSession {
                         audio_format,
                         remux_only,
                         loudness,
+                        copy_video_stream,
                         extras_by_id: HashMap::new(),
                         finals: finals.clone(),
                         sidecars: vec![None; total],
@@ -1980,16 +2068,26 @@ impl HeadlessSession {
                         "kind": task.kind().key(),
                         "total": total,
                         "finals": finals,
+                        "copy_video_stream": copy_video_stream,
                     }));
-                    let target_label = template.label();
-                    let line = tf(self.language, "log_start", &[
-                        ("total", &total.to_string()),
-                        ("n", &self.concurrency.clamp(1, 16).to_string()),
-                        ("label", &backend_by_key(backend_key).map(|b| b.label).unwrap_or("?")),
-                        ("target", &target_label),
-                        ("quality", tr(self.language, task.params.quality.label_key())),
-                        ("resolution", tr(self.language, task.params.resolution.label_key())),
-                    ]);
+                    let line = if copy_video_stream {
+                        tf(self.language, "log_start_copy_video", &[
+                            ("total", &total.to_string()),
+                            ("n", &self.concurrency.clamp(1, 16).to_string()),
+                            ("container", template.container.display()),
+                            ("audio", audio_format.display()),
+                        ])
+                    } else {
+                        let target_label = template.label();
+                        tf(self.language, "log_start", &[
+                            ("total", &total.to_string()),
+                            ("n", &self.concurrency.clamp(1, 16).to_string()),
+                            ("label", &backend_by_key(backend_key).map(|b| b.label).unwrap_or("?")),
+                            ("target", &target_label),
+                            ("quality", tr(self.language, task.params.quality.label_key())),
+                            ("resolution", tr(self.language, task.params.resolution.label_key())),
+                        ])
+                    };
                     self.log_event(line, "accent");
                     for (src, dst) in sources.iter().zip(finals.iter()) {
                         let line = tf(self.language, "log_output_planned", &[("src", src), ("dst", dst)]);
@@ -2322,6 +2420,31 @@ impl HeadlessSession {
                     "remux_only": self.remux_only,
                     "output_content": self.output_content.key(),
                     "loudness": self.loudness,
+                })
+            }
+            "set_copy_video_stream" => {
+                check_keys(obj, &["enabled"])?;
+                let enabled = req_bool(obj, "enabled")?;
+                if enabled
+                    && self.output_content == OutputContent::Separate
+                    && self.queue.iter().any(|q| self.extras.get(&q.id).and_then(|e| e.trim).is_some())
+                {
+                    return Err(ApiError::conflict("copy_video_blocked", "Copy video stream only cannot be combined with a trimmed file; turn it off to re-encode"));
+                }
+                if self.copy_video_stream != enabled {
+                    self.copy_video_stream = enabled;
+                    let key = if enabled { "log_copy_video_on" } else { "log_copy_video_off" };
+                    let line = tr(self.language, key).to_string();
+                    self.log_event(line, if enabled { "accent" } else { "normal" });
+                }
+                // Recipe-only switch: latched into the next task snapshot or
+                // flat start, never persisted and never retroactive to a run.
+                self.refresh_planned();
+                self.persist();
+                json!({
+                    "copy_video_stream": self.copy_video_stream,
+                    "video_stream_copied": self.output_content == OutputContent::Separate && self.copy_video_stream,
+                    "video_encoding_active": !(self.output_content == OutputContent::Separate && self.copy_video_stream) && !self.remux_only && self.output_content != OutputContent::AudioOnly,
                 })
             }
             "set_loudness" => {
@@ -2704,6 +2827,7 @@ impl HeadlessSession {
             audio_format: active.audio_format,
             remux_only: active.remux_only,
             loudness: active.loudness,
+            copy_video_stream: active.copy_video_stream,
         };
         let event = json!({
             "type": "batch_finished",
@@ -2716,6 +2840,7 @@ impl HeadlessSession {
             "audio_format": last.audio_format.key(),
             "remux_only": last.remux_only,
             "loudness": last.loudness,
+            "copy_video_stream": last.copy_video_stream,
         });
         self.last_batch = Some(last);
         self.push_event(event);
@@ -2748,6 +2873,7 @@ impl HeadlessSession {
             audio_format: active.audio_format,
             remux_only: active.remux_only,
             loudness: active.loudness,
+            copy_video_stream: active.copy_video_stream,
         };
         let event = json!({
             "type": "batch_finished",
@@ -2760,6 +2886,7 @@ impl HeadlessSession {
             "audio_format": last.audio_format.key(),
             "remux_only": last.remux_only,
             "loudness": last.loudness,
+            "copy_video_stream": last.copy_video_stream,
         });
         self.last_batch = Some(last);
         self.push_event(event);
@@ -3038,6 +3165,7 @@ impl HeadlessSession {
                     audio_format: active.audio_format,
                     remux_only: active.remux_only,
                     loudness: active.loudness,
+                    copy_video_stream: active.copy_video_stream,
                 };
                 let event = json!({
                     "type": "batch_finished",
@@ -3051,6 +3179,7 @@ impl HeadlessSession {
                     "audio_format": last.audio_format.key(),
                     "remux_only": last.remux_only,
                     "loudness": last.loudness,
+                    "copy_video_stream": last.copy_video_stream,
                 });
                 let stopped_flag = last.stopped;
                 let done_count = last.done;

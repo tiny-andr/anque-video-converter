@@ -97,6 +97,12 @@ pub struct TaskParams {
     pub audio_format: AudioFormat,
     pub remux_only: bool,
     pub loudness: bool,
+    /// Separate-save only, and the fresh-draft default: copy the source's
+    /// first video stream without decoding or re-encoding it. The value is
+    /// kept while another task kind is selected, so returning to Separate
+    /// remembers the user's choice; `copies_video_stream` decides whether it
+    /// actually applies. Audio is unaffected and is still processed normally.
+    pub copy_video_stream: bool,
 }
 
 impl TaskParams {
@@ -129,10 +135,16 @@ impl TaskParams {
         })
     }
 
+    /// Whether the fast picture path applies: Separate with the switch on.
+    pub fn copies_video_stream(&self) -> bool {
+        self.output_content == OutputContent::Separate && self.copy_video_stream && !self.remux_only
+    }
+
     /// Whether the video encoder / quality / ProRes / resolution controls
-    /// apply. Remux and audio extraction do not touch video encoding.
+    /// apply. Remux, audio extraction and Separate's stream-copy fast path do
+    /// not touch video encoding.
     pub fn uses_video_encoder(&self) -> bool {
-        !self.remux_only && self.output_content != OutputContent::AudioOnly
+        !self.remux_only && self.output_content != OutputContent::AudioOnly && !self.copies_video_stream()
     }
 
     /// Whether the video output template card applies.
@@ -154,16 +166,18 @@ impl TaskParams {
     /// Which controls the template menu should keep enabled for this kind.
     pub fn control_state(&self) -> ControlState {
         let kind = self.kind();
+        let encodes_video = self.uses_video_encoder();
         ControlState {
             task_template: true,
             video_template: kind != TaskKind::AudioOnly,
-            video_encoder: !matches!(kind, TaskKind::Remux | TaskKind::AudioOnly),
-            quality: !matches!(kind, TaskKind::Remux | TaskKind::AudioOnly),
-            resolution: !matches!(kind, TaskKind::Remux | TaskKind::AudioOnly),
+            video_encoder: encodes_video,
+            quality: encodes_video,
+            resolution: encodes_video,
             audio_format: matches!(kind, TaskKind::AudioOnly | TaskKind::Separate),
             loudness: matches!(kind, TaskKind::Convert | TaskKind::AudioOnly | TaskKind::Separate),
             output_content: kind != TaskKind::Remux,
             remux_switch: kind == TaskKind::Convert,
+            copy_video_switch: kind == TaskKind::Separate,
             file_name_mode: kind != TaskKind::AudioOnly,
             output_dir: true,
         }
@@ -183,6 +197,8 @@ pub struct ControlState {
     pub loudness: bool,
     pub output_content: bool,
     pub remux_switch: bool,
+    /// Whether Separate's "copy video stream only (fast)" switch applies.
+    pub copy_video_switch: bool,
     pub file_name_mode: bool,
     pub output_dir: bool,
 }
@@ -359,6 +375,20 @@ impl TaskQueue {
 
     pub fn checked_count(&self) -> usize {
         self.tasks.iter().filter(|t| t.checked && !t.state.is_completed()).count()
+    }
+
+    /// Flip every unfinished task's selection independently. Completed work is
+    /// terminal and never becomes runnable again through a selection toggle.
+    pub fn invert_checked(&mut self) -> usize {
+        let mut changed = 0;
+        for task in &mut self.tasks {
+            if task.state.is_completed() {
+                continue;
+            }
+            task.checked = !task.checked;
+            changed += 1;
+        }
+        changed
     }
 
     /// Move a task so it ends up at `to` in the resulting order (clamped).
@@ -602,6 +632,7 @@ mod tests {
             audio_format: AudioFormat::M4a,
             remux_only: false,
             loudness: false,
+            copy_video_stream: true,
         }
     }
 
@@ -641,7 +672,41 @@ mod tests {
         assert!(!n2.remux_only);
         assert_eq!(n2.kind(), TaskKind::AudioOnly);
         let cs2 = n2.control_state();
-        assert!(!cs2.video_template && !cs2.video_encoder && cs2.audio_format && cs2.loudness);
+        assert!(!cs2.video_template && !cs2.video_encoder && cs2.audio_format && cs2.loudness && !cs2.copy_video_switch);
+    }
+
+    #[test]
+    fn separate_copies_video_by_default_and_only_dims_video_encoding_when_on() {
+        let mut p = params();
+        p.output_content = OutputContent::Separate;
+        p.backend_key = "not-an-encoder".into();
+        p.quality = Quality::Low;
+        p.resolution = Resolution::Hd720;
+        p.prores_profile = ProResProfile::Proxy;
+        assert!(p.copy_video_stream, "fresh tasks default to the fast stream-copy path");
+        assert!(p.copies_video_stream());
+        assert!(!p.uses_video_encoder(), "the fast path never needs a video encoder");
+        let on = p.control_state();
+        assert!(on.copy_video_switch && on.audio_format && on.loudness && on.video_template && on.file_name_mode);
+        assert!(!on.video_encoder && !on.quality && !on.resolution, "all picture-encoding controls are disabled");
+        assert!(!on.remux_switch && on.output_content);
+
+        p.copy_video_stream = false;
+        assert!(!p.copies_video_stream());
+        assert!(p.uses_video_encoder());
+        let off = p.control_state();
+        assert!(off.video_encoder && off.quality && off.resolution, "turning it off restores every encoding control");
+        assert!(off.copy_video_switch && off.audio_format && off.loudness, "audio and its format stay available");
+        assert_eq!(p.quality, Quality::Low, "disabled choices are preserved, not overwritten");
+        assert_eq!(p.resolution, Resolution::Hd720);
+        assert_eq!(p.prores_profile, ProResProfile::Proxy);
+
+        // The switch is Separate-only: a stale value cannot change other kinds.
+        let mut convert = params();
+        convert.copy_video_stream = true;
+        assert!(!convert.copies_video_stream() && convert.uses_video_encoder());
+        let cc = convert.control_state();
+        assert!(cc.video_encoder && cc.quality && cc.resolution && !cc.copy_video_switch);
     }
 
     #[test]
@@ -681,6 +746,26 @@ mod tests {
         assert_eq!(q.next_runnable().unwrap().id, d);
         assert!(!q.move_task(999, 0));
         assert!(!q.move_task(d, q.len() - 1));
+    }
+
+    #[test]
+    fn invert_checked_flips_only_unfinished_tasks() {
+        let mut q = TaskQueue::new(1, 1);
+        let a = q.enqueue(params(), vec![TaskInput::new(1, "a.mp4")]).unwrap();
+        let b = q.enqueue(params(), vec![TaskInput::new(2, "b.mp4")]).unwrap();
+        let c = q.enqueue(params(), vec![TaskInput::new(3, "c.mp4")]).unwrap();
+        q.set_checked(b, false);
+        q.mark_completed(a, 1, 0);
+        assert_eq!(q.invert_checked(), 2, "only unfinished tasks participate");
+        assert!(q.get(a).unwrap().checked, "a completed card keeps its saved checkmark untouched");
+        assert!(q.get(b).unwrap().checked);
+        assert!(!q.get(c).unwrap().checked);
+        assert_eq!(q.checked_count(), 1);
+        assert_eq!(q.next_runnable().unwrap().id, b);
+        assert_eq!(q.invert_checked(), 2, "inverting again restores the previous unfinished selection");
+        assert!(!q.get(b).unwrap().checked);
+        assert!(q.get(c).unwrap().checked);
+        assert!(q.get(a).unwrap().checked);
     }
 
     #[test]

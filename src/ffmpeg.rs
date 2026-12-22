@@ -252,14 +252,46 @@ pub fn audio_command_processed(
     source_sample_rate: Option<u32>,
     audio_path: &str,
 ) -> Vec<String> {
-    let mut cmd = vec![
-        ffmpeg.to_string(),
-        "-hide_banner".into(),
-        "-loglevel".into(),
-        "error".into(),
-        "-nostats".into(),
-        "-y".into(),
-    ];
+    audio_command_processed_inner(ffmpeg, source, codec, quality, start_sec, duration_sec, loudnorm, source_sample_rate, audio_path, false)
+}
+
+/// Same template audio pass, reporting progress on stdout. Used by Separate's
+/// stream-copy fast path: without a video encode dominating the batch, the
+/// audio passes are the work the person is actually waiting for and deserve
+/// real progress instead of a motionless early percentage.
+#[allow(clippy::too_many_arguments)]
+pub fn audio_command_processed_reporting(
+    ffmpeg: &str,
+    source: &str,
+    codec: AudioCodec,
+    quality: Quality,
+    start_sec: Option<f64>,
+    duration_sec: Option<f64>,
+    loudnorm: bool,
+    source_sample_rate: Option<u32>,
+    audio_path: &str,
+) -> Vec<String> {
+    audio_command_processed_inner(ffmpeg, source, codec, quality, start_sec, duration_sec, loudnorm, source_sample_rate, audio_path, true)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn audio_command_processed_inner(
+    ffmpeg: &str,
+    source: &str,
+    codec: AudioCodec,
+    quality: Quality,
+    start_sec: Option<f64>,
+    duration_sec: Option<f64>,
+    loudnorm: bool,
+    source_sample_rate: Option<u32>,
+    audio_path: &str,
+    report_progress: bool,
+) -> Vec<String> {
+    let mut cmd = vec![ffmpeg.to_string(), "-hide_banner".into(), "-loglevel".into(), "error".into(), "-nostats".into()];
+    if report_progress {
+        cmd.extend(["-progress".into(), "pipe:1".into()]);
+    }
+    cmd.push("-y".into());
     // Frame-exact sample boundaries: decode the audio from the start and let
     // atrim select [start, start+duration) rather than relying on coarse seek.
     cmd.extend(["-i".into(), source.to_string()]);
@@ -457,6 +489,46 @@ pub fn audio_export_command(
     source_sample_rate: Option<u32>,
     out_path: &str,
 ) -> Vec<String> {
+    audio_export_command_with(ffmpeg, source, format, start_sec, duration_sec, loudnorm, source_audio_codec, source_sample_rate, out_path, || {
+        format.encoder_args(quality)
+    })
+}
+
+/// Audio-only extraction. There is no quality picker for this task: matching
+/// codecs are still copied packet-for-packet; any unavoidable transcode uses
+/// [`AudioFormat::source_preserving_encoder_args`] driven by the probed source
+/// bitrate instead of the video quality tier.
+#[allow(clippy::too_many_arguments)]
+pub fn audio_export_preserving_command(
+    ffmpeg: &str,
+    source: &str,
+    format: AudioFormat,
+    start_sec: Option<f64>,
+    duration_sec: Option<f64>,
+    loudnorm: bool,
+    source_audio_codec: Option<&str>,
+    source_sample_rate: Option<u32>,
+    source_bit_rate_kbps: Option<u32>,
+    out_path: &str,
+) -> Vec<String> {
+    audio_export_command_with(ffmpeg, source, format, start_sec, duration_sec, loudnorm, source_audio_codec, source_sample_rate, out_path, || {
+        format.source_preserving_encoder_args(source_bit_rate_kbps)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn audio_export_command_with(
+    ffmpeg: &str,
+    source: &str,
+    format: AudioFormat,
+    start_sec: Option<f64>,
+    duration_sec: Option<f64>,
+    loudnorm: bool,
+    source_audio_codec: Option<&str>,
+    source_sample_rate: Option<u32>,
+    out_path: &str,
+    lossy_args: impl FnOnce() -> Vec<String>,
+) -> Vec<String> {
     let mut cmd = vec![
         ffmpeg.to_string(),
         "-hide_banner".into(),
@@ -475,7 +547,7 @@ pub fn audio_export_command(
         if let Some(filter) = audio_filter_with_rate(start_sec, duration_sec, loudnorm, source_sample_rate) {
             cmd.extend(["-af".into(), filter]);
         }
-        cmd.extend(format.encoder_args(quality));
+        cmd.extend(lossy_args());
     }
     cmd.extend(["-f".into(), format.muxer().into(), out_path.to_string()]);
     cmd
@@ -497,6 +569,8 @@ pub fn remux_command(
         "-loglevel".into(),
         "error".into(),
         "-nostats".into(),
+        "-progress".into(),
+        "pipe:1".into(),
         "-y".into(),
         "-i".into(),
         source.to_string(),
@@ -530,6 +604,54 @@ pub fn remux_command(
     // audio are always stream-copied, and bitmap subtitles fail loudly if the
     // destination cannot carry them rather than disappearing.
     cmd.extend(subtitle_codec_args(container));
+    if container.faststart() {
+        cmd.extend(["-movflags".into(), "+faststart".into()]);
+    }
+    cmd.extend(["-f".into(), container.muxer().into(), work_path.to_string()]);
+    cmd
+}
+
+/// Fast picture path for Separate: copy the source's first video stream packet
+/// for packet, mux it with the already prepared/encoded template audio track
+/// and any external subtitles. No video encoder is opened. Audio is stream-
+/// copied from its private intermediate because it was encoded in its own
+/// tracked pass; only text subtitles may be converted to a compatible codec.
+/// The target container is the selected template's container; if it cannot
+/// carry the source video codec FFmpeg fails loudly and nothing is published.
+pub fn copy_video_mux_command(
+    ffmpeg: &str,
+    source: &str,
+    audio_path: &str,
+    subtitles: &[String],
+    work_path: &str,
+    container: Container,
+) -> Vec<String> {
+    let mut cmd = vec![
+        ffmpeg.to_string(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-nostats".into(),
+        "-progress".into(),
+        "pipe:1".into(),
+        "-y".into(),
+        "-i".into(),
+        source.to_string(),
+        "-i".into(),
+        audio_path.to_string(),
+    ];
+    for sub in subtitles {
+        cmd.extend(["-i".into(), sub.clone()]);
+    }
+    cmd.extend(["-map".into(), "0:v:0".into(), "-map".into(), "1:a:0".into()]);
+    for j in 0..subtitles.len() {
+        cmd.extend(["-map".into(), format!("{}:s:0", 2 + j)]);
+    }
+    cmd.extend(["-c:v".into(), "copy".into(), "-c:a".into(), "copy".into()]);
+    if !subtitles.is_empty() {
+        cmd.extend(subtitle_codec_args(container));
+        cmd.extend(["-disposition:s:0".into(), "default".into()]);
+    }
     if container.faststart() {
         cmd.extend(["-movflags".into(), "+faststart".into()]);
     }
@@ -585,6 +707,10 @@ pub struct MediaInfo {
     /// Sample rate announced for the first audio stream (`48000 Hz`). Used
     /// only to undo loudnorm's internal upsampling before encoding.
     pub audio_sample_rate: Option<u32>,
+    /// Nominal bitrate announced for the first audio stream, in kbps. Audio
+    /// extraction uses it to choose a source-preserving transcode bitrate;
+    /// it is never treated as a duration or progress measurement.
+    pub audio_bit_rate_kbps: Option<u32>,
 }
 
 /// Parse the banner printed by `ffmpeg -hide_banner -i <source>`. Stream lines
@@ -607,11 +733,18 @@ pub fn parse_media_banner(lines: impl IntoIterator<Item = String>) -> MediaInfo 
                     }
                     let tokens: Vec<&str> = right.split(|c: char| c.is_whitespace() || c == ',').filter(|t| !t.is_empty()).collect();
                     for pair in tokens.windows(2) {
-                        if pair[1] == "Hz" {
+                        if pair[1] == "Hz" && info.audio_sample_rate.is_none() {
                             if let Ok(rate) = pair[0].parse::<u32>() {
                                 if (8_000..=384_000).contains(&rate) {
                                     info.audio_sample_rate = Some(rate);
-                                    break;
+                                }
+                            }
+                        } else if pair[1] == "kb/s" && info.audio_bit_rate_kbps.is_none() {
+                            // A VBR/unknown banner has no numeric token here;
+                            // leave it None for the protected fallback.
+                            if let Ok(kbps) = pair[0].replace(',', "").parse::<u32>() {
+                                if kbps > 0 {
+                                    info.audio_bit_rate_kbps = Some(kbps);
                                 }
                             }
                         }
@@ -733,7 +866,8 @@ pub fn count_audio_samples_stream(ffmpeg: &str, path: &str, stream_index: usize)
 
 #[cfg(test)]
 mod tests {
-    use super::{parse_media_banner, MediaInfo};
+    use super::{audio_command_processed_reporting, copy_video_mux_command, parse_media_banner, MediaInfo};
+    use crate::formats::{AudioCodec, Container, Quality};
 
     const VIDEO_ONLY: &str = "\
 Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'remix.mp4':
@@ -762,8 +896,96 @@ Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'clip.mp4':
     #[test]
     fn audio_streams_are_counted_and_duration_is_preserved() {
         let info = parse_media_banner(VIDEO_AND_AUDIO.lines().map(str::to_string));
-        assert_eq!(info, MediaInfo { duration: Some(24.0), audio_streams: 1, audio_codec: Some("aac".into()), audio_sample_rate: Some(48000) });
-        let two_tracks = "  Stream #0:1: Audio: aac\n  Stream #0:2: Audio: opus\n  Stream #0:3: Subtitle: mov_text";
-        assert_eq!(parse_media_banner(two_tracks.lines().map(str::to_string)).audio_streams, 2);
+        assert_eq!(
+            info,
+            MediaInfo {
+                duration: Some(24.0),
+                audio_streams: 1,
+                audio_codec: Some("aac".into()),
+                audio_sample_rate: Some(48000),
+                audio_bit_rate_kbps: Some(128),
+            }
+        );
+        let two_tracks = "  Stream #0:1: Audio: aac, 48000 Hz, stereo, fltp, 192 kb/s\n  Stream #0:2: Audio: opus, 48000 Hz, stereo, flt, 96 kb/s\n  Stream #0:3: Subtitle: mov_text";
+        let both = parse_media_banner(two_tracks.lines().map(str::to_string));
+        assert_eq!(both.audio_streams, 2);
+        assert_eq!(both.audio_bit_rate_kbps, Some(192), "the first audio stream is the extraction source");
+    }
+
+    #[test]
+    fn missing_or_non_numeric_audio_bitrate_stays_unknown() {
+        for line in [
+            "  Stream #0:1: Audio: opus, 48000 Hz, stereo, flt, N/A",
+            "  Stream #0:1: Audio: aac, 48000 Hz, stereo, fltp",
+        ] {
+            let info = parse_media_banner([line.to_string()]);
+            assert_eq!(info.audio_codec.as_deref(), Some(if line.contains("opus") { "opus" } else { "aac" }));
+            assert_eq!(info.audio_bit_rate_kbps, None, "{line}");
+        }
+    }
+
+    #[test]
+    fn copy_video_mux_copies_picture_and_prepared_audio_without_a_video_encoder() {
+        let cmd = copy_video_mux_command(
+            "ffmpeg.exe",
+            r"C:\in\source.mkv",
+            r"E:\work\audio.m4a",
+            &[r"C:\in\a.srt".into(), r"C:\in\b.ass".into()],
+            r"E:\work\deliver.mp4.part",
+            Container::Mp4,
+        );
+        let pair = |a: &str, b: &str| cmd.windows(2).any(|w| w[0] == a && w[1] == b);
+        assert_eq!(&cmd[..2], ["ffmpeg.exe", "-hide_banner"]);
+        assert!(pair("-progress", "pipe:1"));
+        assert!(pair("-i", r"C:\in\source.mkv"));
+        assert!(pair("-i", r"E:\work\audio.m4a"));
+        assert!(pair("-map", "0:v:0") && pair("-map", "1:a:0"));
+        assert!(pair("-map", "2:s:0") && pair("-map", "3:s:0"));
+        assert!(pair("-c:v", "copy"), "picture is copied packet-for-packet");
+        assert!(pair("-c:a", "copy"), "prepared audio is muxed losslessly");
+        assert!(pair("-c:s", "mov_text"));
+        assert!(pair("-movflags", "+faststart"));
+        assert!(pair("-f", "mp4"));
+        assert_eq!(cmd.last().unwrap(), r"E:\work\deliver.mp4.part");
+        for forbidden in ["libx264", "libx265", "h264_nvenc", "hevc_nvenc", "libsvtav1", "libopus", "libmp3lame", "-crf", "-b:v", "-vf"] {
+            assert!(!cmd.iter().any(|a| a == forbidden), "copy mux must not configure an encoder: {forbidden} in {cmd:?}");
+        }
+
+        // MKV keeps its own muxer and copies plain-text subtitles unchanged.
+        let mkv = copy_video_mux_command("ffmpeg.exe", "src", "audio", &["sub.srt".into()], "out.mkv.part", Container::Mkv);
+        assert!(mkv.windows(2).any(|w| w[0] == "-f" && w[1] == "matroska"));
+        assert!(mkv.windows(2).any(|w| w[0] == "-c:s" && w[1] == "copy"));
+        assert!(!mkv.iter().any(|a| a == "+faststart" || a == "-movflags"));
+    }
+
+    #[test]
+    fn reporting_audio_pass_adds_progress_without_changing_the_pinned_legacy_command() {
+        let report = audio_command_processed_reporting(
+            "ffmpeg.exe",
+            r"C:\in\ep.mkv",
+            AudioCodec::Aac,
+            Quality::Medium,
+            None,
+            None,
+            false,
+            None,
+            r"E:\work\audio.m4a",
+        );
+        assert_eq!(report.windows(2).filter(|w| w[0] == "-progress" && w[1] == "pipe:1").count(), 1);
+        assert!(report.windows(2).any(|w| w[0] == "-b:a" && w[1] == "128k"));
+        assert_eq!(report.iter().filter(|a| *a == "-progress").count(), 1);
+        assert_eq!(report.last().unwrap(), r"E:\work\audio.m4a");
+        let legacy = super::audio_command_processed(
+            "ffmpeg.exe",
+            r"C:\in\ep.mkv",
+            AudioCodec::Aac,
+            Quality::Medium,
+            None,
+            None,
+            false,
+            None,
+            r"E:\work\audio.m4a",
+        );
+        assert!(!legacy.iter().any(|a| a == "-progress"), "the legacy pinned helper stays unchanged");
     }
 }

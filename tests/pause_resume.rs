@@ -53,6 +53,7 @@ fn job(batch_id: u64, ff: &str, source: &Path, out_dir: &Path, final_path: &Path
         audio_format: anque_video_converter::p0::AudioFormat::M4a,
         remux_only: false,
         loudness: false,
+        copy_video_stream: true,
         extras: Vec::new(),
     }
 }

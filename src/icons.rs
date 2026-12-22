@@ -126,6 +126,41 @@ pub fn check(p: &Painter, r: Rect, color: Color32, w: f32) {
     }
 }
 
+/// The same tick as [`check`], drawn along its stroke up to `progress`
+/// (0..=1). Used while a task checkbox eases between unchecked and checked.
+pub fn check_partial(p: &Painter, r: Rect, color: Color32, w: f32, progress: f32) {
+    let progress = progress.clamp(0.0, 1.0);
+    if progress <= 0.0 {
+        return;
+    }
+    let pts = [at(r, 0.18, 0.54), at(r, 0.41, 0.76), at(r, 0.84, 0.25)];
+    let first = pts[1] - pts[0];
+    let second = pts[2] - pts[1];
+    let total = first.length() + second.length();
+    let mut left = total * progress;
+    if left <= first.length() {
+        let end = pts[0] + first * (left / first.length());
+        p.line_segment([pts[0], end], Stroke::new(w, color));
+        p.circle_filled(pts[0], w * 0.5, color);
+        if left >= first.length() - 0.01 {
+            p.circle_filled(pts[1], w * 0.5, color);
+        } else {
+            p.circle_filled(end, w * 0.5, color);
+        }
+        return;
+    }
+    p.line_segment([pts[0], pts[1]], Stroke::new(w, color));
+    p.circle_filled(pts[0], w * 0.5, color);
+    p.circle_filled(pts[1], w * 0.5, color);
+    left -= first.length();
+    let end = pts[1] + second * (left / second.length()).clamp(0.0, 1.0);
+    p.line_segment([pts[1], end], Stroke::new(w, color));
+    p.circle_filled(end, w * 0.5, color);
+    if left >= second.length() - 0.01 {
+        p.circle_filled(pts[2], w * 0.5, color);
+    }
+}
+
 pub fn alert(p: &Painter, r: Rect, color: Color32, w: f32) {
     let pts = [at(r, 0.5, 0.14), at(r, 0.90, 0.82), at(r, 0.10, 0.82)];
     for pt in pts {

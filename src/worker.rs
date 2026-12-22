@@ -21,9 +21,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::ffmpeg::{
-    audio_command_processed, audio_export_command, command_with_no_window, count_audio_samples, count_audio_samples_stream,
-    count_video_frames, finalize_command_with_subtitles, parse_media_banner, parse_segment_list,
-    remux_command, video_run_command_for, video_trim_command_for, MediaInfo,
+    audio_command_processed, audio_command_processed_reporting, audio_export_command, audio_export_preserving_command,
+    command_with_no_window, copy_video_mux_command, finalize_command_with_subtitles, parse_media_banner,
+    parse_segment_list, remux_command, video_run_command_for, video_trim_command_for, MediaInfo,
 };
 use crate::formats::{build_video_args_for, FileNameMode, OutputTemplate, ProResProfile, Quality, Resolution};
 use crate::naming;
@@ -58,6 +58,10 @@ pub struct BatchJob {
     pub audio_format: AudioFormat,
     pub remux_only: bool,
     pub loudness: bool,
+    /// Separate-only fast path: copy the source video stream instead of
+    /// encoding it. Audio (muxed template track and standalone sidecar) is
+    /// processed exactly as before. Always false for other content kinds.
+    pub copy_video_stream: bool,
     /// One entry per source; missing entries are treated as defaults.
     pub extras: Vec<TaskExtras>,
 }
@@ -645,6 +649,65 @@ fn closed_parts(list_path: &Path, run_dir: &Path, run_name: &str) -> Vec<ClosedP
     parts
 }
 
+/// Overall per-file progress range (in percent) owned by one FFmpeg stage.
+/// Raw encoder progress is always relative to that stage's own media clock;
+/// mapping it into a shared range keeps file progress monotonic when work
+/// moves from an audio pass to the video encode.
+#[derive(Clone, Copy, Debug)]
+struct ProgressSpan {
+    start: f64,
+    end: f64,
+}
+
+impl ProgressSpan {
+    const FULL: Self = Self { start: 0.0, end: 100.0 };
+    const REMUX_COPY: Self = Self { start: 0.0, end: 97.0 };
+    /// The separate soundtrack is a small auxiliary output. Its export must
+    /// never masquerade as a finished main video just because audio decoding
+    /// is much faster than encoding the picture.
+    const SEPARATE_SIDECAR: Self = Self { start: 0.0, end: 3.0 };
+    /// Main video of "separate" continues where the sidecar stopped. The last
+    /// few percent stay reserved for integrity checks and publishing, which
+    /// become the 100% finalizing state only when the work is really there.
+    const SEPARATE_VIDEO: Self = Self { start: 3.0, end: 97.0 };
+    /// Separate with "copy video stream only (fast)". There is no picture
+    /// encode to own almost the whole bar: exporting the MP3 sidecar and
+    /// encoding the muxed template audio are now the real work, while the
+    /// final copy-mux mainly reads and writes compressed packets.
+    const SEPARATE_COPY_SIDECAR: Self = Self { start: 0.0, end: 22.0 };
+    const SEPARATE_COPY_AUDIO: Self = Self { start: 22.0, end: 48.0 };
+    const SEPARATE_COPY_MUX: Self = Self { start: 48.0, end: 97.0 };
+
+    fn map(self, raw_pct: f64) -> f64 {
+        let t = (raw_pct / 100.0).clamp(0.0, 1.0);
+        self.start + (self.end - self.start) * t
+    }
+}
+
+fn remux_progress_span() -> ProgressSpan {
+    ProgressSpan::REMUX_COPY
+}
+
+fn separate_sidecar_span() -> ProgressSpan {
+    ProgressSpan::SEPARATE_SIDECAR
+}
+
+fn separate_video_span() -> ProgressSpan {
+    ProgressSpan::SEPARATE_VIDEO
+}
+
+fn separate_copy_sidecar_span() -> ProgressSpan {
+    ProgressSpan::SEPARATE_COPY_SIDECAR
+}
+
+fn separate_copy_audio_span() -> ProgressSpan {
+    ProgressSpan::SEPARATE_COPY_AUDIO
+}
+
+fn separate_copy_mux_span() -> ProgressSpan {
+    ProgressSpan::SEPARATE_COPY_MUX
+}
+
 /// Run one P0 helper FFmpeg process under the batch's pause/stop control.
 /// `Ok(Ok(()))` = success, `Ok(Err(detail))` = process failed, `Err(())` = the
 /// batch was stopped and the task was already reported canceled.
@@ -654,6 +717,7 @@ fn run_simple_tracked(
     cwd: &Path,
     slot: usize,
     total: Option<f64>,
+    span: ProgressSpan,
 ) -> Result<Result<(), String>, ()> {
     let batch_id = shared.job.batch_id;
     let mut cmd = command_with_no_window(&args[0]);
@@ -685,7 +749,7 @@ fn run_simple_tracked(
                     let line = text.trim_end_matches(['\r', '\n']);
                     let (_, position) = tracker.feed(line);
                     if position > 0.0 || line.starts_with("out_time") {
-                        let pct = total.filter(|t| *t > 0.0).map(|t| (position / t * 100.0).clamp(0.0, 100.0));
+                        let pct = total.filter(|t| *t > 0.0).map(|t| span.map(position / t * 100.0));
                         let _ = shared.tx.send(WorkerEvent::FileProgress { batch_id, idx: slot, pct, eta: None, position });
                     } else if !line.is_empty() && !PROTOCOL_PREFIXES.iter().any(|p| line.starts_with(p)) {
                         errors.push(line.to_string());
@@ -703,12 +767,157 @@ fn run_simple_tracked(
     }
     let ok = status.as_ref().map(|s| s.success()).unwrap_or(false);
     if ok {
+        // Land exactly on this stage's upper bound even when a very fast
+        // stream-copy emits no intermediate progress tick. The following
+        // stage continues from there rather than starting at zero again.
+        if let Some(t) = total.filter(|t| t.is_finite() && *t > 0.0) {
+            let _ = shared.tx.send(WorkerEvent::FileProgress { batch_id, idx: slot, pct: Some(span.end), eta: None, position: t });
+        }
         Ok(Ok(()))
     } else {
         let code = status.as_ref().ok().and_then(|s| s.code()).unwrap_or(-1);
         let joined = errors.into_iter().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect::<Vec<_>>().join("\n");
         Ok(Err(if joined.is_empty() { format!("ffmpeg exited with code {code}") } else { joined }))
     }
+}
+
+struct CapturedRun {
+    success: bool,
+    stdout: Vec<String>,
+    stderr: Vec<String>,
+}
+
+/// Run a short helper (integrity counter) with both pipes drained on reader
+/// threads. Unlike the old untracked `Command::output()`, Stop can terminate
+/// this child at any time; the join then returns as soon as its pipes close.
+fn run_capture_tracked(shared: &Arc<Shared>, args: &[String]) -> Result<CapturedRun, String> {
+    let mut cmd = command_with_no_window(&args[0]);
+    cmd.args(&args[1..]);
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    let mut child = match spawn_tracked(shared, &mut cmd) {
+        Ok(Some(child)) => child,
+        Ok(None) => return Err("canceled".into()),
+        Err(err) => return Err(format!("cannot start integrity check: {err}")),
+    };
+    let pid = child.id();
+    let out_pipe = child.stdout.take();
+    let err_pipe = child.stderr.take();
+    let out_thread = std::thread::spawn(move || out_pipe.map(read_all_lines).unwrap_or_default());
+    let err_thread = std::thread::spawn(move || err_pipe.map(read_all_lines).unwrap_or_default());
+    let status = child.wait();
+    unregister_child(shared, pid);
+    let stdout = out_thread.join().unwrap_or_default();
+    let stderr = err_thread.join().unwrap_or_default();
+    if shared.mode.load(Ordering::SeqCst) == MODE_STOP {
+        return Err("canceled".into());
+    }
+    Ok(CapturedRun {
+        success: status.as_ref().map(|s| s.success()).unwrap_or(false),
+        stdout,
+        stderr,
+    })
+}
+
+/// Decode-to-null frame counter used by encode integrity gates. Same numbers
+/// as `ffmpeg::count_video_frames`, but cancellable and visible to Stop.
+fn count_video_frames_tracked(shared: &Arc<Shared>, path: &str) -> Result<u64, String> {
+    let args: Vec<String> = vec![
+        shared.job.ffmpeg.clone(),
+        "-hide_banner".into(),
+        "-loglevel".into(),
+        "error".into(),
+        "-nostats".into(),
+        "-progress".into(),
+        "pipe:1".into(),
+        "-i".into(),
+        path.to_string(),
+        "-map".into(),
+        "0:v:0".into(),
+        "-an".into(),
+        "-f".into(),
+        "null".into(),
+        "-".into(),
+    ];
+    let run = run_capture_tracked(shared, &args)?;
+    if !run.success {
+        let err = run.stderr.join("\n");
+        return Err(format!("frame check could not decode {path}: {}", err.trim()));
+    }
+    let mut frames = None;
+    for line in &run.stdout {
+        if let Some(v) = line.trim().strip_prefix("frame=") {
+            if let Ok(n) = v.trim().parse::<u64>() {
+                frames = Some(n);
+            }
+        }
+    }
+    frames.ok_or_else(|| format!("frame check produced no frame count for {path}"))
+}
+
+/// Decoded PCM sample counter for one audio stream; tracked like the frame
+/// counter so a paused/stopped batch never waits on an orphaned verifier.
+fn count_audio_samples_stream_tracked(shared: &Arc<Shared>, path: &str, stream_index: usize) -> Result<u64, String> {
+    let args: Vec<String> = vec![
+        shared.job.ffmpeg.clone(),
+        "-hide_banner".into(),
+        "-nostats".into(),
+        "-loglevel".into(),
+        "info".into(),
+        "-i".into(),
+        path.to_string(),
+        "-map".into(),
+        format!("0:a:{stream_index}"),
+        "-vn".into(),
+        "-af".into(),
+        "astats=metadata=0:reset=0".into(),
+        "-f".into(),
+        "null".into(),
+        "-".into(),
+    ];
+    let run = run_capture_tracked(shared, &args)?;
+    if !run.success {
+        return Err(format!(
+            "audio check could not decode {path}: {}",
+            run.stderr.last().map(|s| s.trim()).unwrap_or("")
+        ));
+    }
+    let mut samples = None;
+    for line in &run.stderr {
+        let line = line.trim();
+        if let Some((_, value)) = line.rsplit_once("Number of samples:") {
+            if let Ok(n) = value.trim().parse::<u64>() {
+                samples = Some(n);
+            }
+        }
+    }
+    samples.ok_or_else(|| format!("audio check produced no sample count for {path}"))
+}
+
+/// `None` means the task was already settled as failed or canceled while the
+/// counted child was running; callers simply return.
+fn checked_video_frames(shared: &Arc<Shared>, task: &Task, path: &str) -> Option<u64> {
+    run_capture_tracked_guard(shared, task, || count_video_frames_tracked(shared, path))
+}
+
+fn run_capture_tracked_guard(shared: &Arc<Shared>, task: &Task, run: impl FnOnce() -> Result<u64, String>) -> Option<u64> {
+    // Inspect the stop mode before classifying a closed pipe as a bad file:
+    // cancellation is normal cleanup, never a corrupt/undecodable failure.
+    let result = run();
+    if shared.mode.load(Ordering::SeqCst) == MODE_STOP {
+        canceled(shared, task);
+        return None;
+    }
+    match result {
+        Ok(n) => Some(n),
+        Err(msg) => {
+            fail_task(shared, task, FailKind::SpawnOther(msg.clone()), msg);
+            None
+        }
+    }
+}
+
+fn checked_audio_samples(shared: &Arc<Shared>, task: &Task, path: &str, stream_index: usize) -> Option<u64> {
+    run_capture_tracked_guard(shared, task, || count_audio_samples_stream_tracked(shared, path, stream_index))
 }
 
 /// Publish a finished private work file using the existing never-overwrite
@@ -765,11 +974,13 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
     let audio_absent = info.as_ref().map(|m| m.audio_streams == 0).unwrap_or(false);
     let source_audio_codec = info.as_ref().and_then(|m| m.audio_codec.clone());
     let source_sample_rate = info.as_ref().and_then(|m| m.audio_sample_rate);
+    let source_bit_rate_kbps = info.as_ref().and_then(|m| m.audio_bit_rate_kbps);
     let extras = shared.job.extras.get(slot).cloned().unwrap_or_default();
     let content = shared.job.output_content;
     let remux_only = shared.job.remux_only;
     let loudness = shared.job.loudness;
     let audio_format = shared.job.audio_format;
+    let copy_video = content == OutputContent::Separate && shared.job.copy_video_stream;
 
     // P0 guards: combinations that would silently drop content or make an
     // exact promise impossible are rejected loudly, never approximated.
@@ -783,6 +994,13 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
     for sub in &extras.subtitles {
         if !crate::p0::subtitle_supported(sub, shared.job.template.container) {
             let msg = format!("subtitle is not supported by the target container: {sub}");
+            fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
+            return;
+        }
+    }
+    if copy_video {
+        if extras.trim.is_some() {
+            let msg = "copy video stream only handles whole files; it cannot trim compressed video without re-encoding. Turn off “copy video stream only (fast)” to trim this file.".to_string();
             fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
             return;
         }
@@ -803,7 +1021,14 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
             &task.work_path,
             shared.job.template.container,
         );
-        match run_simple_tracked(shared, &args, &task.work_dir, slot, None) {
+        // This FFmpeg process only demuxes and remuxes: `-c copy` on video and
+        // audio, no decoder is opened for them. Do not "verify" it afterwards
+        // by fully decoding both files at original resolution. That old check
+        // burned CPU like an encode, could take about a minute on long 4K
+        // sources, and its untracked child processes ignored Stop. Success of
+        // the tracked stream-copy muxer plus a non-empty output is the gate;
+        // real-media tests independently compare decoded samples/frames.
+        match run_simple_tracked(shared, &args, &task.work_dir, slot, total, remux_progress_span()) {
             Err(()) => { canceled(shared, &task); return; }
             Ok(Err(detail)) => { fail_task(shared, &task, FailKind::SpawnOther(detail.clone()), detail); return; }
             Ok(Ok(())) => {}
@@ -813,25 +1038,7 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
             fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
             return;
         }
-        let expected = count_video_frames(&shared.job.ffmpeg, &task.source);
-        let actual = count_video_frames(&shared.job.ffmpeg, &task.work_path);
-        if expected != actual || expected.as_ref().map(|n| *n == 0).unwrap_or(true) {
-            let msg = format!("remux frame check failed: {:?} source frames vs {:?} output frames; output was not published", expected, actual);
-            fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
-            return;
-        }
-        // Remux copies every audio stream (not just the first); verify each one
-        // survived with the same decoded sample count.
-        let audio_streams = info.as_ref().map(|m| m.audio_streams).unwrap_or(0);
-        for index in 0..audio_streams {
-            let ea = count_audio_samples_stream(&shared.job.ffmpeg, &task.source, index);
-            let oa = count_audio_samples_stream(&shared.job.ffmpeg, &task.work_path, index);
-            if ea != oa || ea.is_err() {
-                let msg = format!("remux audio stream {} check failed: {:?} source samples vs {:?} output samples; output was not published", index, ea, oa);
-                fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
-                return;
-            }
-        }
+        let _ = shared.tx.send(WorkerEvent::FileFinalizing { batch_id, idx: slot });
         match publish_or_rename(shared, &task, Path::new(&task.work_path), &task.final_path, shared.job.template.extension()) {
             Ok(actual_final) => {
                 let _ = fs::remove_dir_all(&task.work_dir);
@@ -850,9 +1057,22 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
             return;
         }
         let (ss, dur) = match extras.trim { Some(t) => (Some(t.start_sec), Some(t.duration_sec())), None => (None, None) };
-        let args = audio_export_command(&shared.job.ffmpeg, &task.source, audio_format, shared.job.quality, ss, dur, loudness, source_audio_codec.as_deref(), source_sample_rate, &task.work_path);
+        // Audio-only has no quality tier. Video/sidecar quality never reaches
+        // this encoder: matching codecs copy, other targets follow the source.
+        let args = audio_export_preserving_command(
+            &shared.job.ffmpeg,
+            &task.source,
+            audio_format,
+            ss,
+            dur,
+            loudness,
+            source_audio_codec.as_deref(),
+            source_sample_rate,
+            source_bit_rate_kbps,
+            &task.work_path,
+        );
         let progress_total = dur.or(total);
-        match run_simple_tracked(shared, &args, &task.work_dir, slot, progress_total) {
+        match run_simple_tracked(shared, &args, &task.work_dir, slot, progress_total, ProgressSpan::FULL) {
             Err(()) => { canceled(shared, &task); return; }
             Ok(Err(detail)) => { fail_task(shared, &task, FailKind::SpawnOther(detail.clone()), detail); return; }
             Ok(Ok(())) => {}
@@ -863,10 +1083,10 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
             return;
         }
         if extras.trim.is_none() && !loudness {
-            let ea = count_audio_samples(&shared.job.ffmpeg, &task.source);
-            let oa = count_audio_samples(&shared.job.ffmpeg, &task.work_path);
-            if ea != oa || ea.is_err() {
-                let msg = format!("audio export sample check failed: {:?} source samples vs {:?} exported samples; output was not published", ea, oa);
+            let Some(ea) = checked_audio_samples(shared, &task, &task.source, 0) else { return };
+            let Some(oa) = checked_audio_samples(shared, &task, &task.work_path, 0) else { return };
+            if ea != oa {
+                let msg = format!("audio export sample check failed: {ea} source samples vs {oa} exported samples; output was not published");
                 fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
                 return;
             }
@@ -893,7 +1113,8 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
         let work = task.work_dir.join(format!("sidecar{}", audio_format.extension())).to_string_lossy().into_owned();
         let (ss, dur) = match extras.trim { Some(t) => (Some(t.start_sec), Some(t.duration_sec())), None => (None, None) };
         let args = audio_export_command(&shared.job.ffmpeg, &task.source, audio_format, shared.job.quality, ss, dur, loudness, source_audio_codec.as_deref(), source_sample_rate, &work);
-        match run_simple_tracked(shared, &args, &task.work_dir, slot, dur.or(total)) {
+        let sidecar_span = if copy_video { separate_copy_sidecar_span() } else { separate_sidecar_span() };
+        match run_simple_tracked(shared, &args, &task.work_dir, slot, dur.or(total), sidecar_span) {
             Err(()) => { canceled(shared, &task); return; }
             Ok(Err(detail)) => { fail_task(shared, &task, FailKind::SpawnOther(detail.clone()), detail); return; }
             Ok(Ok(())) => {}
@@ -904,10 +1125,10 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
             return;
         }
         if extras.trim.is_none() && !loudness {
-            let ea = count_audio_samples(&shared.job.ffmpeg, &task.source);
-            let oa = count_audio_samples(&shared.job.ffmpeg, &work);
-            if ea != oa || ea.is_err() {
-                let msg = format!("audio sidecar sample check failed: {:?} source samples vs {:?} exported samples", ea, oa);
+            let Some(ea) = checked_audio_samples(shared, &task, &task.source, 0) else { return };
+            let Some(oa) = checked_audio_samples(shared, &task, &work, 0) else { return };
+            if ea != oa {
+                let msg = format!("audio sidecar sample check failed: {ea} source samples vs {oa} exported samples");
                 fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
                 return;
             }
@@ -919,17 +1140,26 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
     let encode_audio_here = matches!(content, OutputContent::FullVideo | OutputContent::Separate) && !audio_absent;
     if encode_audio_here {
         let (ss, dur) = match extras.trim { Some(t) => (Some(t.start_sec), Some(t.duration_sec())), None => (None, None) };
-        let args = audio_command_processed(
-            &shared.job.ffmpeg,
-            &task.source,
-            audio,
-            shared.job.quality,
-            ss,
-            dur,
-            loudness,
-            source_sample_rate,
-            &audio_path.to_string_lossy(),
-        );
+        let audio_out = audio_path.to_string_lossy().into_owned();
+        let args = if copy_video {
+            audio_command_processed_reporting(&shared.job.ffmpeg, &task.source, audio, shared.job.quality, ss, dur, loudness, source_sample_rate, &audio_out)
+        } else {
+            audio_command_processed(&shared.job.ffmpeg, &task.source, audio, shared.job.quality, ss, dur, loudness, source_sample_rate, &audio_out)
+        };
+        if copy_video {
+            // The picture is not being encoded, so report the muxed template
+            // audio's own progress inside its weighted share of the bar.
+            match run_simple_tracked(shared, &args, &task.work_dir, slot, dur.or(total), separate_copy_audio_span()) {
+                Err(()) => { canceled(shared, &task); return; }
+                Ok(Err(detail)) => { fail_task(shared, &task, FailKind::SpawnOther(detail.clone()), detail); return; }
+                Ok(Ok(())) => {}
+            }
+            if fs::metadata(&audio_path).map(|m| m.len() == 0).unwrap_or(true) {
+                let msg = "audio pass finished without producing an output file".to_string();
+                fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
+                return;
+            }
+        } else {
         let mut cmd = command_with_no_window(&args[0]);
         cmd.args(&args[1..]);
         cmd.current_dir(&task.work_dir);
@@ -964,9 +1194,41 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
             fail_task(shared, &task, FailKind::Exit(code), detail);
             return;
         }
+        }
     }
 
-    // --------------------------------------------------------------- video
+    // --------------------------------------------------------------- picture
+    if copy_video {
+        // Fast path: the source's compressed video packets are copied as-is.
+        // No encoder starts and no quality/profile/resolution option reaches
+        // this mux. Audio arrives from its tracked template pass above; the
+        // independent sidecar, if any, was exported first. Mux success plus a
+        // non-empty container is the delivery gate, like whole-file Remux:
+        // do not decode the whole picture here or the "fast" path would burn
+        // the same CPU it exists to avoid and delay Stop.
+        let args = copy_video_mux_command(
+            &shared.job.ffmpeg,
+            &task.source,
+            &audio_path.to_string_lossy(),
+            &extras.subtitles,
+            &task.work_path,
+            shared.job.template.container,
+        );
+        match run_simple_tracked(shared, &args, &task.work_dir, slot, total, separate_copy_mux_span()) {
+            Err(()) => { canceled(shared, &task); return; }
+            Ok(Err(detail)) => { fail_task(shared, &task, FailKind::SpawnOther(detail.clone()), detail); return; }
+            Ok(Ok(())) => {}
+        }
+        if fs::metadata(&task.work_path).map(|m| m.len() == 0).unwrap_or(true) {
+            let msg = "video stream copy finished without producing an output file".to_string();
+            fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
+            return;
+        }
+        // The copied picture and prepared audio are now inside the private
+        // work container. Only publishing (and the sidecar beside it) remains.
+        let _ = shared.tx.send(WorkerEvent::FileFinalizing { batch_id, idx: slot });
+    } else {
+    // ------------------------------------------------------ video encode
     let run_name = "run_000";
     let run_dir = task.work_dir.join(run_name);
     if let Err(err) = fs::create_dir_all(&run_dir) {
@@ -1036,8 +1298,14 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
                     let line = text.trim_end_matches(['\r', '\n']);
                     let (_, position) = tracker.feed(line);
                     if position > 0.0 || line.starts_with("out_time") {
+                        // Separate's picture is the main work after two audio passes: it
+                        // resumes at the sidecar's 3% and runs to 97%, never back
+                        // through zero. Other modes keep their 0–100 picture scale.
                         let pct = match video_total {
-                            Some(t) if t > 0.0 => Some((position / t * 100.0).clamp(0.0, 100.0)),
+                            Some(t) if t > 0.0 => {
+                                let raw = (position / t * 100.0).clamp(0.0, 100.0);
+                                Some(if content == OutputContent::Separate { separate_video_span().map(raw) } else { ProgressSpan::FULL.map(raw) })
+                            }
                             _ => None,
                         };
                         let key = (position * 10.0).round() as i64;
@@ -1117,23 +1385,17 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
     // assemble. Any mismatch fails the task before a deliverable exists.
     let expected_frames = match extras.trim {
         Some(t) => t.frame_count(),
-        None => match count_video_frames(&shared.job.ffmpeg, &task.source) {
-            Ok(n) => n,
-            Err(msg) => {
-                fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
-                return;
-            }
+        None => match checked_video_frames(shared, &task, &task.source) {
+            Some(n) => n,
+            None => return,
         },
     };
     let mut encoded_frames = 0u64;
     for part in &parts {
         let path = task.work_dir.join(&part.name);
-        match count_video_frames(&shared.job.ffmpeg, &path.to_string_lossy()) {
-            Ok(n) => encoded_frames += n,
-            Err(msg) => {
-                fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
-                return;
-            }
+        match checked_video_frames(shared, &task, &path.to_string_lossy()) {
+            Some(n) => encoded_frames += n,
+            None => return,
         }
     }
     if expected_frames == 0 || encoded_frames != expected_frames {
@@ -1201,19 +1463,16 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
     // Re-open the assembled deliverable before it can be published. Stream
     // copy assembly is normally frame-exact, but only decoding the final
     // container proves it; a mismatch is a failed task, never a green row.
-    match count_video_frames(&shared.job.ffmpeg, &task.work_path) {
-        Ok(n) if n == expected_frames => {}
-        Ok(n) => {
+    match checked_video_frames(shared, &task, &task.work_path) {
+        Some(n) if n == expected_frames => {}
+        Some(n) => {
             let msg = format!(
                 "frame check failed: source decoded {expected_frames} video frames, assembled output decoded {n}; output was not published"
             );
             fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
             return;
         }
-        Err(msg) => {
-            fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
-            return;
-        }
+        None => return,
     }
     // Audio completeness: compare decoded PCM sample counts between the
     // source's first audio stream and the assembled output. AAC/Opus gapless
@@ -1228,28 +1487,24 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
         } else {
             task.source.clone()
         };
-        let expected_audio = match count_audio_samples(&shared.job.ffmpeg, &audio_reference) {
-            Ok(n) => n,
-            Err(msg) => {
-                fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
-                return;
-            }
+        let expected_audio = match checked_audio_samples(shared, &task, &audio_reference, 0) {
+            Some(n) => n,
+            None => return,
         };
-        match count_audio_samples(&shared.job.ffmpeg, &task.work_path) {
-            Ok(n) if n == expected_audio => {}
-            Ok(n) => {
+        match checked_audio_samples(shared, &task, &task.work_path, 0) {
+            Some(n) if n == expected_audio => {}
+            Some(n) => {
                 let msg = format!(
                     "audio check failed: source decoded {expected_audio} samples per channel, assembled output decoded {n}; output was not published"
                 );
                 fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
                 return;
             }
-            Err(msg) => {
-                fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
-                return;
-            }
+            None => return,
         }
     }
+
+    } // copy_video vs encode
 
     // Never overwrite. If the planned name was created by someone else,
     // choose another free destination: Original numbers (2), (3)…;
@@ -1305,7 +1560,10 @@ const PROTOCOL_PREFIXES: &[&str] = &[
 
 #[cfg(test)]
 mod tests {
-    use super::publish_finished;
+    use super::{
+    publish_finished, remux_progress_span, separate_copy_audio_span, separate_copy_mux_span,
+    separate_copy_sidecar_span, separate_sidecar_span, separate_video_span, ProgressSpan,
+};
     use std::fs;
     use std::path::PathBuf;
     use std::sync::atomic::{AtomicU32, Ordering};
@@ -1359,5 +1617,55 @@ mod tests {
         publish_finished(&work, &fin).unwrap();
         assert_eq!(fs::read(&fin).unwrap(), b"video");
         let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn separate_progress_is_weighted_and_never_rewinds_when_video_starts() {
+        let sidecar = separate_sidecar_span();
+        let video = separate_video_span();
+        assert!(sidecar.end < 5.0, "audio sidecar owns less than 5% of the task bar");
+        let audio_ticks: Vec<f64> = [0.0, 10.0, 50.0, 99.0, 100.0].into_iter().map(|raw| sidecar.map(raw)).collect();
+        assert_eq!(audio_ticks[0], 0.0);
+        assert_eq!(*audio_ticks.last().unwrap(), 3.0);
+        assert!(audio_ticks.windows(2).all(|w| w[1] >= w[0]), "{audio_ticks:?}");
+        let video_ticks: Vec<f64> = [0.0, 0.2, 25.0, 50.0, 75.0, 100.0].into_iter().map(|raw| video.map(raw)).collect();
+        assert!(video_ticks.windows(2).all(|w| w[1] > w[0]), "{video_ticks:?}");
+        assert!(video_ticks[0] >= audio_ticks[audio_ticks.len() - 1], "picture picks up where the audio contribution ended");
+        assert_eq!(*video_ticks.last().unwrap(), 97.0);
+        let sequence: Vec<f64> = audio_ticks.into_iter().chain(video_ticks).collect();
+        assert!(sequence.windows(2).all(|w| w[1] >= w[0]), "combined file progress must be monotonic: {sequence:?}");
+    }
+
+    #[test]
+    fn separate_stream_copy_progress_weights_audio_as_real_work_and_stays_monotonic() {
+        let sidecar = separate_copy_sidecar_span();
+        let audio = separate_copy_audio_span();
+        let mux = separate_copy_mux_span();
+        assert_eq!(sidecar.start, 0.0);
+        assert!(sidecar.end > 3.0, "without a picture encode the audio passes own more than the old video-dominated 3%");
+        assert!(sidecar.end < audio.start + 1e-9 && audio.end < mux.start + 1e-9);
+        assert!(audio.end - audio.start >= 20.0, "muxed template audio has a visible share");
+        assert!(mux.end > mux.start && mux.end <= 97.0);
+        let ticks = |span: ProgressSpan| [0.0, 0.2, 25.0, 50.0, 75.0, 100.0].into_iter().map(|raw| span.map(raw)).collect::<Vec<_>>();
+        let sequence: Vec<f64> = ticks(sidecar).into_iter().chain(ticks(audio)).chain(ticks(mux)).collect();
+        assert!(sequence.windows(2).all(|w| w[1] >= w[0]), "stages must never make the bar rewind: {sequence:?}");
+        assert_eq!(mux.map(100.0), 97.0, "the tail remains reserved for finalizing and publishing");
+        // The original video-encoding weights are untouched for the OFF path.
+        assert_eq!(separate_sidecar_span().map(100.0), 3.0);
+        assert_eq!(separate_video_span().map(100.0), 97.0);
+    }
+
+    #[test]
+    fn remux_and_plain_encode_progress_ranges_keep_their_contracts() {
+        assert_eq!(ProgressSpan::FULL.map(0.0), 0.0);
+        assert_eq!(ProgressSpan::FULL.map(100.0), 100.0);
+        let remux = remux_progress_span();
+        assert_eq!(remux.map(0.0), 0.0);
+        assert_eq!(remux.map(50.0), 48.5);
+        assert_eq!(remux.map(100.0), 97.0);
+        assert!(remux.end < 100.0, "finalizing retains the last step until publishing actually finishes");
+        // Out-of-range protocol values are clamped, never inverted.
+        assert_eq!(remux.map(-5.0), 0.0);
+        assert_eq!(remux.map(150.0), 97.0);
     }
 }
