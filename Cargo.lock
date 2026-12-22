@@ -66,6 +66,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "anque-video-converter"
+version = "1.0.5"
+dependencies = [
+ "eframe",
+ "getrandom 0.2.17",
+ "rfd",
+ "semver",
+ "serde_json",
+ "sha2",
+ "ureq",
+ "url",
+ "winresource",
+]
+
+[[package]]
 name = "arboard"
 version = "3.7.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -102,21 +117,6 @@ name = "autocfg"
 version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c"
-
-[[package]]
-name = "anque-video-converter"
-version = "1.0.5"
-dependencies = [
- "eframe",
- "getrandom 0.2.17",
- "rfd",
- "semver",
- "serde_json",
- "sha2",
- "ureq",
- "url",
- "winresource",
-]
 
 [[package]]
 name = "base64"
@@ -3050,8 +3050,6 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 [[package]]
 name = "winit"
 version = "0.30.13"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a6755fa58a9f8350bd1e472d4c3fcc25f824ec358933bba33306d0b63df5978d"
 dependencies = [
  "android-activity",
  "atomic-waker",

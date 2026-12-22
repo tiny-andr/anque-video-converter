@@ -53,3 +53,8 @@ opt-level = 1
 
 [profile.dev.package."*"]
 opt-level = 2
+
+# Local winit 0.30.13 with the Windows interactive-move DPI fix
+# (vendor/winit/src/platform_impl/windows/event_loop.rs, WM_DPICHANGED).
+[patch.crates-io]
+winit = { path = "vendor/winit" }
