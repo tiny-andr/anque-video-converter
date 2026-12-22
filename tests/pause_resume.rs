@@ -49,6 +49,11 @@ fn job(batch_id: u64, ff: &str, source: &Path, out_dir: &Path, final_path: &Path
         output_dir: out_dir.to_string_lossy().into_owned(),
         sources: vec![source.to_string_lossy().into_owned()],
         finals: vec![final_path.to_string_lossy().into_owned()],
+        output_content: anque_video_converter::p0::OutputContent::FullVideo,
+        audio_format: anque_video_converter::p0::AudioFormat::M4a,
+        remux_only: false,
+        loudness: false,
+        extras: Vec::new(),
     }
 }
 

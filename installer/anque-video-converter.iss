@@ -51,6 +51,7 @@ Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{
 
 [Files]
 Source: "..\dist\{#MyAppExe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\dist\libmpv-2.dll"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\FFmpeg-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\dist\FFmpeg-README.txt"; DestDir: "{app}"; Flags: ignoreversion

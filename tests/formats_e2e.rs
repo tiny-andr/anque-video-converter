@@ -100,6 +100,11 @@ fn run_template(
         output_dir: out_dir.to_string_lossy().into_owned(),
         sources: vec![source.to_string_lossy().into_owned()],
         finals: vec![final_path.to_string_lossy().into_owned()],
+        output_content: anque_video_converter::p0::OutputContent::FullVideo,
+        audio_format: anque_video_converter::p0::AudioFormat::M4a,
+        remux_only: false,
+        loudness: false,
+        extras: Vec::new(),
     };
     let (control, rx) = worker::spawn_batch(job);
     let mut reported = None;
@@ -318,5 +323,39 @@ fn available_hardware_backends_run_the_complete_pipeline() {
     if exercised == 0 {
         eprintln!("no hardware encoder initialized on this machine; software paths are covered by the other tests");
     }
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// Real regression for the libx265 CPU frame-loss bug (2026-12-22): a
+/// 25 fps / 17.3 s source spans multiple GOPs. With libx265's default B-frames
+/// the segment muxer emitted 237 + 192 = 429 of 432 frames and left a 0.12 s
+/// gap. The worker's frame-level assembly gate now rejects any such loss;
+/// with B-frames disabled for this backend every source frame survives.
+#[test]
+#[ignore = "real libx265 CPU multi-segment encode; roughly 5-15 s"]
+fn hevc_cpu_multisegment_encode_keeps_every_source_frame() {
+    let ff = ffmpeg();
+    let dir = scratch("libx265-frames");
+    let source = dir.join("source 25fps 17.3s.mp4");
+    let status = Command::new(&ff)
+        .args([
+            "-hide_banner", "-loglevel", "error", "-y",
+            "-f", "lavfi", "-i", "testsrc2=s=160x90:r=25",
+            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000",
+            "-t", "17.3", "-c:v", "libx264", "-preset", "ultrafast", "-pix_fmt", "yuv420p", "-g", "48",
+            "-c:a", "aac", "-b:a", "128k", "-shortest",
+        ])
+        .arg(&source)
+        .status()
+        .expect("generate multi-GOP fixture");
+    assert!(status.success());
+    let expected = anque_video_converter::ffmpeg::count_video_frames(&ff, &source.to_string_lossy()).expect("count source frames");
+    assert!(expected >= 430, "fixture should span several GOPs, got {expected} frames");
+    let out_dir = dir.join("out");
+    let template = template_by_id("hevc-mp4").unwrap();
+    let output = run_template(&ff, &source, &out_dir, template, "hevc_cpu", Quality::Medium, ProResProfile::DEFAULT);
+    validate(&output, &ff, template, true);
+    let actual = anque_video_converter::ffmpeg::count_video_frames(&ff, &output.to_string_lossy()).expect("count output frames");
+    assert_eq!(actual, expected, "libx265 CPU output must keep every decoded source frame");
     let _ = fs::remove_dir_all(&dir);
 }

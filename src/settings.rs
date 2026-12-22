@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use crate::formats::{
     default_template, template_by_id, FileNameMode, OutputTemplate, ProResProfile, Quality, Resolution,
 };
+use crate::p0::{AudioFormat, OutputContent};
 
 /// The default output folder: `%USERPROFILE%\Videos` as a full real path.
 pub fn default_output_dir() -> String {
@@ -86,6 +87,14 @@ pub fn save_settings(settings: &Map<String, Value>, path: &Path) -> bool {
     }
 }
 
+/// A boolean switch; only a real JSON boolean is accepted, junk falls back.
+pub fn saved_bool(settings: &Map<String, Value>, key: &str, fallback: bool) -> bool {
+    match settings.get(key) {
+        Some(Value::Bool(b)) => *b,
+        _ => fallback,
+    }
+}
+
 /// An integer setting clamped to a sane range, falling back on junk.
 pub fn saved_int(settings: &Map<String, Value>, key: &str, fallback: i64, low: i64, high: i64) -> i64 {
     let value = match settings.get(key) {
@@ -145,6 +154,12 @@ pub struct SavedState {
     pub prores_profile: ProResProfile,
     pub language: Option<String>,
     pub theme: Option<String>,
+    /// P0 batch-level output choices. Older configs without them restore the
+    /// original behaviour: full video, re-encode, loudness off, M4A.
+    pub output_content: OutputContent,
+    pub audio_format: AudioFormat,
+    pub remux_only: bool,
+    pub loudness: bool,
 }
 
 impl SavedState {
@@ -157,6 +172,19 @@ impl SavedState {
             },
             _ => (default_template(), false),
         };
+        let output_content = saved_choice(settings, "output_content", OutputContent::from_key, OutputContent::DEFAULT);
+        let audio_format = saved_choice(settings, "audio_format", AudioFormat::from_key, AudioFormat::DEFAULT);
+        // Remux is only meaningful for whole full-video files. Saved states
+        // that contradict that are normalised instead of producing a job the
+        // worker must refuse. Loudness and remux are mutually exclusive.
+        let mut remux_only = saved_bool(settings, "remux_only", false) && output_content == OutputContent::FullVideo;
+        let mut loudness = saved_bool(settings, "loudness", false);
+        if remux_only {
+            loudness = false;
+        }
+        if output_content == OutputContent::AudioOnly {
+            remux_only = false;
+        }
         SavedState {
             output_dir: if saved_dir.is_empty() { default_output_dir() } else { saved_dir },
             concurrency: saved_int(settings, "concurrency", 1, 1, 16),
@@ -168,6 +196,10 @@ impl SavedState {
             prores_profile: saved_choice(settings, "prores_profile", ProResProfile::from_key, ProResProfile::DEFAULT),
             language: saved_string(settings, "language", &["zh", "ja", "en"]),
             theme: saved_string(settings, "theme", &["dark", "light"]),
+            output_content,
+            audio_format,
+            remux_only,
+            loudness,
         }
     }
 
@@ -191,6 +223,10 @@ pub struct SettingsRecord<'a> {
     pub prores_profile: ProResProfile,
     pub language: &'a str,
     pub theme: &'a str,
+    pub output_content: OutputContent,
+    pub audio_format: AudioFormat,
+    pub remux_only: bool,
+    pub loudness: bool,
 }
 
 impl SettingsRecord<'_> {
@@ -206,6 +242,10 @@ impl SettingsRecord<'_> {
         map.insert("prores_profile".into(), Value::String(self.prores_profile.key().to_string()));
         map.insert("language".into(), Value::String(self.language.to_string()));
         map.insert("theme".into(), Value::String(self.theme.to_string()));
+        map.insert("output_content".into(), Value::String(self.output_content.key().to_string()));
+        map.insert("audio_format".into(), Value::String(self.audio_format.key().to_string()));
+        map.insert("remux_only".into(), Value::Bool(self.remux_only));
+        map.insert("loudness".into(), Value::Bool(self.loudness));
         map
     }
 }

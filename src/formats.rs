@@ -556,12 +556,13 @@ pub struct Backend {
 }
 
 impl Backend {
-    /// Optional pace hint shown inline after this encoder's name. Software
-    /// x264 is notably slower than the hardware rows above it; the label is a
-    /// quiet guideline only and never changes probing, ordering or arguments.
+    /// Optional pace-hint localization key shown inline after this encoder's
+    /// name. Software x264 is notably slower than the hardware rows above it;
+    /// this is a quiet guideline only and never changes probing, ordering or
+    /// encoder arguments.
     pub fn speed_note(&self) -> Option<&'static str> {
         match self.key {
-            "h264_cpu" => Some("low speed"),
+            "h264_cpu" => Some("encoder_note_low_speed"),
             _ => None,
         }
     }
@@ -725,9 +726,13 @@ pub static ALL_BACKENDS: &[Backend] = &[
         short: "x265",
         hardware: false,
         video: VideoCodec::Hevc,
-        medium: &["-preset", "medium", "-crf", "26"],
-        high: &["-preset", "medium", "-crf", "22"],
-        low: &["-preset", "medium", "-crf", "32"],
+        // libx265's default B-frame reordering loses frames at `-f segment`
+        // boundaries (about three per cut, with a gap in the segment list).
+        // Disabling B-frames keeps the same GOP length and frame-exact
+        // segmentation; verified against single-pass libx265 output.
+        medium: &["-preset", "medium", "-crf", "26", "-x265-params", "bframes=0"],
+        high: &["-preset", "medium", "-crf", "22", "-x265-params", "bframes=0"],
+        low: &["-preset", "medium", "-crf", "32", "-x265-params", "bframes=0"],
     },
     // ---------------------------------------------------------------- VP9 (CPU)
     Backend {

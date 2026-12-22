@@ -2,7 +2,7 @@
 setlocal EnableExtensions
 pushd "%~dp0"
 
-echo [1/4] Checking the pinned ffmpeg binary ...
+echo [1/4] Checking the pinned ffmpeg and libmpv runtimes ...
 where python >nul 2>nul
 if errorlevel 1 (
     echo [ERROR] Python 3 was not found on PATH. It is only used to fetch ffmpeg.
@@ -11,6 +11,11 @@ if errorlevel 1 (
 python "vendor\fetch_ffmpeg.py"
 if errorlevel 1 (
     echo [ERROR] could not obtain vendor\ffmpeg\ffmpeg.exe
+    goto :fail
+)
+python "vendor\fetch_libmpv.py"
+if errorlevel 1 (
+    echo [ERROR] could not obtain vendor\libmpv\libmpv-2.dll
     goto :fail
 )
 
@@ -45,6 +50,11 @@ if errorlevel 1 (
 copy /Y "LICENSE" "dist\LICENSE.txt" >nul
 copy /Y "vendor\ffmpeg\LICENSE" "dist\FFmpeg-LICENSE.txt" >nul
 copy /Y "vendor\ffmpeg\README-ffmpeg.txt" "dist\FFmpeg-README.txt" >nul
+copy /Y "vendor\libmpv\libmpv-2.dll" "dist\libmpv-2.dll" >nul
+if errorlevel 1 (
+    echo [ERROR] could not copy libmpv-2.dll into dist
+    goto :fail
+)
 
 echo.
 echo [4/4] Building the Windows installer ...

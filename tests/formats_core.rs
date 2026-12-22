@@ -364,7 +364,11 @@ fn backends_are_grouped_by_codec_in_preference_order() {
     assert_eq!(knob_summary_for("h264_nvidia", Quality::Medium, ProResProfile::DEFAULT), "CQ 28 · VBR · P7");
     // The one pace hint requested for the encoder list: only software x264.
     let notes: Vec<(&str, &str)> = ALL_BACKENDS.iter().filter_map(|b| b.speed_note().map(|n| (b.key, n))).collect();
-    assert_eq!(notes, vec![("h264_cpu", "low speed")]);
+    assert_eq!(notes, vec![("h264_cpu", "encoder_note_low_speed")]);
+    // The hint is localized rather than a hard-coded English phrase.
+    assert_eq!(anque_video_converter::i18n::tr(anque_video_converter::i18n::Lang::Zh, notes[0].1), "较慢");
+    assert_eq!(anque_video_converter::i18n::tr(anque_video_converter::i18n::Lang::Ja, notes[0].1), "低速");
+    assert_eq!(anque_video_converter::i18n::tr(anque_video_converter::i18n::Lang::En, notes[0].1), "low speed");
     assert_eq!(knob_summary_for("h264_cpu", Quality::Medium, ProResProfile::DEFAULT), "CRF 23 · preset medium");
     assert_eq!(knob_summary_for("hevc_cpu", Quality::High, ProResProfile::DEFAULT), "CRF 22 · preset medium");
     assert_eq!(knob_summary_for("vp9_cpu", Quality::Low, ProResProfile::DEFAULT), "CRF 38 · cpu-used 2");
@@ -389,5 +393,24 @@ fn staged_common_args_keep_the_original_av1_mp4_tail_and_drop_mp4_only_flags_els
         if matches!(t.container, Container::Mkv | Container::WebM) {
             assert!(!args.iter().any(|a| a == "-movflags" || a == "+faststart"), "{}: {args:?}", t.id);
         }
+    }
+}
+
+/// Regression guard for the libx265 CPU frame-loss bug: every quality tier
+/// of the software HEVC backend must disable B-frames while keeping the
+/// existing GOP length. Without this, the segment muxer lost ~3 frames per cut.
+#[test]
+fn libx265_cpu_tiers_disable_b_frames_for_lossless_segmentation() {
+    for q in Quality::ALL {
+        let args = build_video_args_for("hevc_cpu", q, ProResProfile::DEFAULT, Resolution::Source);
+        assert_eq!(&args[args.len() - 2..], strs(&["-g", "240"]).as_slice());
+        let p = args.iter().position(|a| a == "-x265-params").expect("x265 params present");
+        assert_eq!(args[p + 1], "bframes=0");
+        assert_eq!(args.iter().filter(|a| *a == "-x265-params").count(), 1);
+    }
+    // Hardware HEVC encoders are unaffected and must not inherit CPU-only args.
+    for key in ["hevc_intel", "hevc_nvidia", "hevc_amd"] {
+        let args = build_video_args_for(key, Quality::Medium, ProResProfile::DEFAULT, Resolution::Source);
+        assert!(!args.iter().any(|a| a == "-x265-params"), "{key} must not carry libx265 params");
     }
 }

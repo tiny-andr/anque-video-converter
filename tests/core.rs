@@ -558,6 +558,10 @@ fn settings_record_persists_the_filename_mode() {
         prores_profile: ProResProfile::Four4444,
         language: "zh",
         theme: "dark",
+        output_content: anque_video_converter::p0::OutputContent::FullVideo,
+        audio_format: anque_video_converter::p0::AudioFormat::M4a,
+        remux_only: false,
+        loudness: false,
     };
     let map = rec.to_map();
     assert_eq!(map.get("file_name_mode"), Some(&json!("random_suffix")));

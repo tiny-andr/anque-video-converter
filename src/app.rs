@@ -1,6 +1,6 @@
 //! The application: state, worker plumbing and the whole drawn interface.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
@@ -20,6 +20,9 @@ use crate::formats::{
 };
 use crate::theme::{self, Palette, ThemeKind};
 use crate::update::{self, ReleaseManifest, UpdateReport, UpdateStage, UpdaterEvent};
+use crate::p0::{self, AudioFormat, OutputContent, TaskExtras};
+use crate::preview::PreviewEngine;
+use crate::subtitles::{self, EmbeddedSubtitle};
 use crate::worker::{BatchControl, BatchJob, FailKind, FileOutcome, WorkerEvent};
 use crate::{explorer, ffmpeg, icons, naming, progress, settings, worker};
 
@@ -198,6 +201,10 @@ struct BatchRun {
     /// Filename mode latched for this batch. Changing the sidebar setting
     /// while running or paused only affects the next batch.
     file_name_mode: FileNameMode,
+    /// P0 batch settings latched for footer readouts and next-batch badges.
+    output_content: OutputContent,
+    audio_format: AudioFormat,
+    remux_only: bool,
     /// Task id for every worker slot, parallel to `fractions` / `displayed`.
     item_ids: Vec<ItemId>,
     total: usize,
@@ -347,6 +354,14 @@ enum Action {
     CloseDialogCancel,
     CloseDialogQuit,
     StartUpdate,
+    // ---- P0 additions.
+    OpenTrim(ItemId),
+    OpenSubtitles(ItemId),
+    SetOutputContent(OutputContent),
+    SetAudioFormat(AudioFormat),
+    SetRemuxOnly(bool),
+    SetLoudness(bool),
+    ToggleAdvanced,
 }
 
 #[derive(Clone, Copy)]
@@ -485,6 +500,24 @@ pub struct ConverterApp {
     template_from_last_session: bool,
     /// Remembered ProRes profile. Ignored by lossy codecs, which use `quality`.
     prores_profile: ProResProfile,
+    // ---- P0 batch-level choices (persisted, latched when Start is pressed).
+    output_content: OutputContent,
+    audio_format: AudioFormat,
+    remux_only: bool,
+    loudness: bool,
+    /// Whether the sidebar's secondary "附加处理" tray shows its controls.
+    advanced_open: bool,
+    /// Per-file trim and external subtitle choices, keyed by stable queue id.
+    extras: HashMap<ItemId, TaskExtras>,
+    /// Focused 剪辑 window. It owns the only live libmpv engine; closing or
+    /// dropping this Option destroys mpv and releases the DLL.
+    trim_dialog: Option<TrimDialog>,
+    /// Per-file soft subtitle and embedded extraction panel.
+    subtitle_dialog: Option<SubtitleDialog>,
+    /// Background embedded-subtitle extraction, independent of the panel so
+    /// closing it never loses a completion report.
+    extraction_rx: Option<Receiver<ExtractionDone>>,
+    extracting_label: Option<String>,
     /// Whether the template picker popup is open.
     template_menu_open: bool,
     /// Keyboard/hover highlight inside the open template picker, indexing
@@ -592,6 +625,16 @@ impl ConverterApp {
             template: saved.output_template,
             template_from_last_session: saved.output_template_remembered,
             prores_profile: saved.prores_profile,
+            output_content: saved.output_content,
+            audio_format: saved.audio_format,
+            remux_only: saved.remux_only,
+            loudness: saved.loudness,
+            advanced_open: false,
+            extras: HashMap::new(),
+            trim_dialog: None,
+            subtitle_dialog: None,
+            extraction_rx: None,
+            extracting_label: None,
             template_menu_open: false,
             template_menu_highlight: 0,
             availability: ALL_BACKENDS.iter().map(|b| (b.key, ProbeState::Pending)).collect(),
@@ -689,6 +732,10 @@ impl ConverterApp {
             prores_profile: self.prores_profile,
             language: self.lang.key(),
             theme: self.theme.key(),
+            output_content: self.output_content,
+            audio_format: self.audio_format,
+            remux_only: self.remux_only,
+            loudness: self.loudness,
         };
         settings::save_current(&rec);
         self.output_dirty_at = None;
@@ -961,6 +1008,7 @@ impl ConverterApp {
             let id = self.next_item_id;
             self.next_item_id += 1;
             self.queue.push(FileItem::from_path(id, path));
+            self.attach_discovered_subtitles(id, &self.queue.last().unwrap().path.clone());
             added += 1;
         }
         if added > 0 {
@@ -980,7 +1028,8 @@ impl ConverterApp {
         }
         let sources: Vec<String> = self.queue.iter().map(|f| f.path.clone()).collect();
         let dir = clean_path(&settings::resolve_output_dir(&self.output_text));
-        let plan = naming::plan_outputs(&sources, &dir, self.file_name_mode);
+        let ext = p0::output_extension(self.template, self.output_content, self.audio_format);
+        let plan = naming::plan_outputs_for(&sources, &dir, self.file_name_mode, ext);
         for (item, (_, dst)) in self.queue.iter_mut().zip(plan.into_iter()) {
             item.planned = Some(dst);
         }
@@ -1171,11 +1220,13 @@ impl ConverterApp {
         let mut indices: Vec<usize> = self.selected.iter().copied().collect();
         indices.sort_unstable();
         let removed = indices.len();
+        let removed_ids: Vec<ItemId> = indices.iter().filter_map(|i| self.queue.get(*i).map(|f| f.id)).collect();
         for idx in indices.into_iter().rev() {
             if idx < self.queue.len() {
                 self.queue.remove(idx);
             }
         }
+        self.extras_forget_ids(removed_ids.iter());
         self.selected.clear();
         self.focus_idx = None;
         self.anchor_idx = None;
@@ -1194,7 +1245,9 @@ impl ConverterApp {
             self.set_status(self.t("status_cannot_add").into());
             return;
         }
+        let ids: Vec<ItemId> = self.queue.iter().map(|f| f.id).collect();
         self.queue.clear();
+        self.extras_forget_ids(ids.iter());
         self.selected.clear();
         self.focus_idx = None;
         self.anchor_idx = None;
@@ -1206,6 +1259,8 @@ impl ConverterApp {
     /// "Clear completed" forgets the finished history. Pending rows and the
     /// files written to disk are left exactly as they are.
     fn clear_completed(&mut self) {
+        let ids: Vec<ItemId> = self.completed.iter().map(|f| f.id).collect();
+        self.extras_forget_ids(ids.iter());
         self.completed.clear();
         self.completion = None;
         self.set_status(self.t("status_completed_cleared").into());
@@ -1214,6 +1269,7 @@ impl ConverterApp {
     fn remove_completed(&mut self, id: ItemId) {
         let Some(pos) = self.completed.iter().position(|f| f.id == id) else { return };
         self.completed.remove(pos);
+        self.extras.remove(&id);
         self.completion = None;
         self.set_status(self.t("status_completed_removed").into());
     }
@@ -1252,6 +1308,10 @@ impl ConverterApp {
             self.set_notice(NoticeKind::Info, self.t("mb_busy_title").into(), self.t("mb_busy_msg").into());
             return;
         }
+        if self.trim_dialog.is_some() || self.subtitle_dialog.is_some() {
+            self.set_notice(NoticeKind::Info, self.t("finish_dialog_title").into(), self.t("finish_dialog_body").into());
+            return;
+        }
         if self.is_updating() {
             self.set_notice(NoticeKind::Info, self.t("update_running_title").into(), self.t("update_running_msg").into());
             return;
@@ -1261,20 +1321,33 @@ impl ConverterApp {
             return;
         }
         let video = self.template.video;
-        if !self.codec_probe_done(video) {
-            // Normally the probe was launched when the template was chosen.
-            // Starting here is a defensive fallback; the notice matches the
-            // existing "Checking encoders…" state.
-            self.start_probing_codec(video, false);
-            self.set_notice(NoticeKind::Info, self.t("probing").into(), String::new());
-            return;
-        }
-        let Some(backend) = self.backend() else {
-            let body = tf(self.lang, "mb_no_encoder_msg", &[("codec", video.display())]);
-            self.set_notice(NoticeKind::Error, self.t("mb_no_encoder_title").into(), body);
-            return;
+        let output_content = self.output_content;
+        let audio_format = self.audio_format;
+        // Audio-only extraction and remux-only never start a video encoder,
+        // so they neither wait for a codec probe nor require a usable GPU/CPU
+        // encoder. The chosen template still supplies the remux container or
+        // (for video modes) the codec.
+        let needs_video_encoder = !self.remux_only && output_content != OutputContent::AudioOnly;
+        let backend_key: &'static str = if needs_video_encoder {
+            if !self.codec_probe_done(video) {
+                // Normally the probe was launched when the template was chosen.
+                // Starting here is a defensive fallback; the notice matches the
+                // existing "Checking encoders…" state.
+                self.start_probing_codec(video, false);
+                self.set_notice(NoticeKind::Info, self.t("probing").into(), String::new());
+                return;
+            }
+            let Some(backend) = self.backend() else {
+                let body = tf(self.lang, "mb_no_encoder_msg", &[("codec", video.display())]);
+                self.set_notice(NoticeKind::Error, self.t("mb_no_encoder_title").into(), body);
+                return;
+            };
+            backend.key
+        } else {
+            // A valid placeholder only; this backend is not launched and is
+            // not shown as the active encoder for these content modes.
+            first_backend_for(video).key
         };
-        let backend_key = backend.key;
         let template = self.template;
 
         let output_dir = settings::resolve_output_dir(&self.output_text);
@@ -1321,8 +1394,28 @@ impl ConverterApp {
         // folder. `plan_outputs` enforces the same gate independently.
         self.enforce_file_name_policy();
         let file_name_mode = self.effective_file_name_mode();
-        let plan = naming::plan_outputs_for(&sources, &output_dir, file_name_mode, template.extension());
+        let plan_ext = p0::output_extension(template, output_content, audio_format);
+        let plan = naming::plan_outputs_for(&sources, &output_dir, file_name_mode, plan_ext);
         let finals: Vec<String> = plan.iter().map(|(_, dst)| dst.clone()).collect();
+
+        // Per-file choices are snapshotted with the rest of the batch job.
+        let extras: Vec<TaskExtras> = self.queue.iter().map(|f| self.extras.get(&f.id).cloned().unwrap_or_default()).collect();
+        if self.remux_only {
+            let trimmed = self.queue.iter().zip(extras.iter()).find(|(_, e)| e.trim.is_some());
+            if let Some((file, _)) = trimmed {
+                self.set_notice(NoticeKind::Warn, self.t("remux_blocked_title").into(), tf(self.lang, "remux_blocked_trim_batch", &[("name", &file.name)]));
+                return;
+            }
+        }
+        if output_content != OutputContent::AudioOnly {
+            for (file, e) in self.queue.iter().zip(extras.iter()) {
+                if let Some(bad) = e.subtitles.iter().find(|s| !p0::subtitle_supported(s, template.container)) {
+                    let body = tf(self.lang, "mb_subtitle_incompatible_msg", &[("file", &file.name), ("sub", &Path::new(bad).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()), ("target", &template.label())]);
+                    self.set_notice(NoticeKind::Error, self.t("mb_subtitle_incompatible_title").into(), body);
+                    return;
+                }
+            }
+        }
         for (item, dst) in self.queue.iter_mut().zip(finals.iter()) {
             item.planned = Some(dst.clone());
         }
@@ -1334,6 +1427,8 @@ impl ConverterApp {
         let quality = self.quality;
         let prores_profile = self.prores_profile;
         let resolution = self.resolution;
+        let remux_only = self.remux_only;
+        let loudness = self.loudness && !remux_only;
         let concurrency = self.concurrency.clamp(1, 16) as usize;
         let batch_id = self.next_batch_id;
         self.next_batch_id += 1;
@@ -1341,7 +1436,7 @@ impl ConverterApp {
         let job = BatchJob {
             batch_id,
             ffmpeg: self.ffmpeg_cmd.clone(),
-            backend_key: backend.key.to_string(),
+            backend_key: backend_key.to_string(),
             template,
             quality,
             prores_profile,
@@ -1351,6 +1446,11 @@ impl ConverterApp {
             output_dir: output_dir.clone(),
             sources: sources.clone(),
             finals: finals.clone(),
+            output_content,
+            audio_format,
+            remux_only,
+            loudness,
+            extras,
         };
         let (control, rx) = worker::spawn_batch(job);
         self.worker_rx = Some(rx);
@@ -1366,6 +1466,9 @@ impl ConverterApp {
             prores_profile,
             resolution,
             file_name_mode,
+            output_content,
+            audio_format,
+            remux_only,
             item_ids,
             total,
             finished: 0,
@@ -1381,28 +1484,41 @@ impl ConverterApp {
 
         // Log the run exactly the way 1.0.2 did.
         let lang = self.lang;
-        let grade = if template.video == VideoCodec::ProRes {
+        let audio_only_now = output_content == OutputContent::AudioOnly;
+        let grade = if remux_only {
+            tr(lang, "remux_log_detail").to_string()
+        } else if audio_only_now && matches!(audio_format, AudioFormat::Flac | AudioFormat::Wav) {
+            tr(lang, "lossless_grade").to_string()
+        } else if template.video == VideoCodec::ProRes && !audio_only_now {
             prores_profile.display().to_string()
         } else {
             tr(lang, quality.label_key()).to_string()
         };
-        let rlabel = tr(lang, resolution.label_key());
-        let target = template.label();
+        let rlabel = if remux_only || audio_only_now { "—".to_string() } else { tr(lang, resolution.label_key()).to_string() };
+        let label_now = if remux_only {
+            tr(lang, "remux_log_label").to_string()
+        } else if audio_only_now {
+            tr(lang, "audio_log_label").to_string()
+        } else {
+            backend_by_key(backend_key).map(|b| b.label.to_string()).unwrap_or_else(|| "?".into())
+        };
+        let audio_target = format!("{} {}", audio_format.display(), tr(lang, "content_audio_only"));
+        let target = if audio_only_now { audio_target.clone() } else { template.label().to_string() };
         let start_line = tf(
             lang,
             "log_start",
             &[
                 ("total", &total.to_string()),
                 ("n", &concurrency.to_string()),
-                ("label", backend.label),
+                ("label", &label_now),
                 ("target", &target),
                 ("quality", &grade),
-                ("resolution", rlabel),
+                ("resolution", &rlabel),
             ],
         );
         self.log(start_line, LogTone::Accent);
         self.log_output_plan(&sources, &finals, &output_dir);
-        if backend.codec == "libsvtav1" {
+        if needs_video_encoder && backend_by_key(backend_key).map(|b| b.codec) == Some("libsvtav1") {
             let line = tf(lang, "log_cpu_slow", &[]);
             self.log(line, LogTone::Dim);
         }
@@ -1937,6 +2053,13 @@ impl ConverterApp {
                 self.copied_at = Some(Instant::now());
             }
             Action::StartUpdate => self.begin_update(ctx),
+            Action::OpenTrim(id) => self.open_trim_dialog(id),
+            Action::OpenSubtitles(id) => self.open_subtitle_dialog(id),
+            Action::SetOutputContent(content) => self.set_output_content(content),
+            Action::SetAudioFormat(format) => self.set_audio_format(format),
+            Action::SetRemuxOnly(enabled) => self.set_remux_only(enabled),
+            Action::SetLoudness(enabled) => self.set_loudness(enabled),
+            Action::ToggleAdvanced => self.advanced_open = !self.advanced_open,
             Action::CloseDialogCancel => self.close_dialog = false,
             Action::CloseDialogQuit => {
                 self.close_dialog = false;
@@ -2002,6 +2125,9 @@ impl ConverterApp {
         radius: u8,
     ) -> (Response, bool) {
         let p = &self.pal;
+        // A parent `ui.disable()` used while a modal owns input must also silence
+        // our custom-painted buttons (including their Enter/Space shortcut).
+        let enabled = enabled && ui.is_enabled();
         let sense = if enabled { Sense::click() } else { Sense::hover() };
         let mut resp = ui.interact(rect, id, sense);
         if enabled {
@@ -2096,7 +2222,7 @@ impl ConverterApp {
 // ------------------------------------------------------------------ frame
 
 impl ConverterApp {
-    pub fn update_ui(&mut self, ui: &mut Ui, ctx: &egui::Context) {
+    pub fn update_ui(&mut self, ui: &mut Ui, ctx: &egui::Context, gl: Option<&eframe::glow::Context>) {
         let now = ctx.input(|i| i.time);
         let dt = ((now - self.last_frame) as f32).clamp(0.0, 0.25);
         self.last_frame = now;
@@ -2160,6 +2286,7 @@ impl ConverterApp {
         self.poll_probe(ctx);
         self.poll_worker(ctx);
         self.poll_update(ctx);
+        self.poll_extraction(ctx);
 
         // Smooth the per-file progress so bars glide between ffmpeg reports.
         if let Some(batch) = &mut self.batch {
@@ -2185,14 +2312,18 @@ impl ConverterApp {
             }
         }
 
-        // Files dropped onto the window.
+        let had_overlay = self.trim_dialog.is_some() || self.subtitle_dialog.is_some() || self.close_dialog || self.update_needs_poll();
+
+        // Files dropped onto the window. OS drop events bypass widget hit-testing,
+        // so ignore them explicitly while a dialog owns the window: a modal must
+        // not silently add or remove queue entries behind the user's dialog.
         let dropped: Vec<String> = ctx.input(|i| {
             i.raw.dropped_files.iter().map(|f| f.path().to_string_lossy().into_owned()).collect()
         });
-        if !dropped.is_empty() {
+        if !dropped.is_empty() && !had_overlay {
             self.handle_drop(dropped);
         }
-        let drop_hover = ctx.input(|i| !i.raw.hovered_files.is_empty());
+        let drop_hover = !had_overlay && ctx.input(|i| !i.raw.hovered_files.is_empty());
         if drop_hover {
             ctx.set_cursor_icon(CursorIcon::Copy);
         }
@@ -2215,21 +2346,48 @@ impl ConverterApp {
         let sidebar = Rect::from_min_max(pos2(body.right() - sidebar_w, body.top()), body.max);
         let queue = Rect::from_min_max(body.min, pos2(body.right() - sidebar_w, body.bottom()));
 
-        let mut actions: Vec<Action> = Vec::new();
-        self.draw_header(ui, ctx, header, &mut actions);
-        self.draw_sidebar(ui, ctx, sidebar, &mut actions);
-        self.draw_queue(ui, ctx, queue, drop_hover, now as f32, &mut actions);
-        self.draw_footer(ui, ctx, footer, &mut actions);
-        if drop_hover {
-            self.draw_drop_overlay(&painter, full, now as f32);
+        if had_overlay {
+            // Dialog owns focus while open: drop any old keyboard focus on the
+            // queue/settings before drawing the disabled main surface.
+            ctx.memory_mut(|m| m.stop_text_input());
         }
+        let mut actions: Vec<Action> = Vec::new();
+        // One disabled child scope for the whole main surface. Custom-painted
+        // widgets still allocate/draw, but no button, row, checkbox or slider
+        // underneath can become hovered/clicked while a dialog is open.
+        let blank_clicked = ui
+            .scope(|ui| {
+                if had_overlay {
+                    ui.disable();
+                }
+                // Registered before every real control so it only wins hit-testing on
+                // inert canvas space. Clicking controls, rows, scrollbar handles keeps
+                // selection; clicking genuine blank space dismisses it.
+                let blank_click = ui.interact(full, Id::new("canvas_blank_dismiss"), Sense::click());
+                self.draw_header(ui, ctx, header, &mut actions);
+                self.draw_sidebar(ui, ctx, sidebar, &mut actions);
+                self.draw_queue(ui, ctx, queue, drop_hover, now as f32, &mut actions);
+                self.draw_footer(ui, ctx, footer, &mut actions);
+                if drop_hover {
+                    self.draw_drop_overlay(&painter, full, now as f32);
+                }
+                blank_click.clicked()
+            })
+            .inner;
         if self.close_dialog {
             self.draw_close_dialog(ctx);
         }
         self.draw_update_dialogs(ctx);
+        self.draw_p0_dialogs(ui, ctx, gl);
 
         for action in actions {
             self.apply_action(action, ctx);
+        }
+        if blank_clicked && !had_overlay && !self.selected.is_empty() {
+            self.selected.clear();
+            self.anchor_idx = None;
+            self.focus_idx = None;
+            ctx.request_repaint();
         }
 
         // The log lives in its own native viewport/window. It is rendered
@@ -2268,7 +2426,7 @@ impl ConverterApp {
         let batch_phase = self.batch.as_ref().map(|b| (b.phase, b.stopping));
         let animating = matches!(batch_phase, Some((BatchPhase::Running, _)) | Some((BatchPhase::Paused, true)));
         let poll_paused = matches!(batch_phase, Some((BatchPhase::Paused, false)));
-        let needs_clock = animating || self.current_codec_probing() || self.queue.is_empty() || self.close_dialog || self.update_needs_poll();
+        let needs_clock = animating || self.current_codec_probing() || self.queue.is_empty() || self.close_dialog || self.update_needs_poll() || self.trim_dialog.is_some() || self.extraction_rx.is_some();
         if needs_clock {
             ctx.request_repaint_after(Duration::from_millis(50));
         } else if poll_paused {
@@ -2470,7 +2628,7 @@ impl ConverterApp {
                 }
             }
         } else {
-            let has_files = !self.queue.is_empty();
+            let has_files = !self.queue.is_empty() && self.trim_dialog.is_none() && self.subtitle_dialog.is_none();
             let (_, clicked) = self.button(ui, btn_rect, Id::new("btn_transport"), tr(lang, "start_conversion"), Some(Icon::Play), BtnKind::Primary, has_files, btn_font, 12);
             if clicked {
                 actions.push(Action::Start);
@@ -2512,19 +2670,34 @@ impl ConverterApp {
             };
             let title_font = theme::font_semibold(13.5);
             painter.text(pos2(mid_left, top + 23.0), Align2::LEFT_CENTER, &title, title_font.clone(), p.text);
-            let backend = backend_by_key(batch.backend_key);
-            let grade = if batch.template.video == VideoCodec::ProRes {
-                batch.prores_profile.display().to_string()
+            let detail = if batch.remux_only {
+                format!("{} · {}", tr(lang, "remux_log_label"), batch.template.label())
+            } else if batch.output_content == OutputContent::AudioOnly {
+                let lossless = matches!(batch.audio_format, AudioFormat::Flac | AudioFormat::Wav);
+                let grade = if lossless { tr(lang, "lossless_grade").to_string() } else { tr(lang, batch.quality.label_key()).to_string() };
+                format!("{} · {} · {}", tr(lang, "content_audio_only"), batch.audio_format.display(), grade)
             } else {
-                tr(lang, batch.quality.label_key()).to_string()
+                let backend = backend_by_key(batch.backend_key);
+                let grade = if batch.template.video == VideoCodec::ProRes {
+                    batch.prores_profile.display().to_string()
+                } else {
+                    tr(lang, batch.quality.label_key()).to_string()
+                };
+                let mode = match batch.output_content {
+                    OutputContent::FullVideo => String::new(),
+                    OutputContent::VideoOnly => format!(" · {}", tr(lang, "content_video_only")),
+                    OutputContent::Separate => format!(" · {}", tr(lang, "content_separate")),
+                    OutputContent::AudioOnly => String::new(),
+                };
+                format!(
+                    "{} · {}{} · {} · {}",
+                    backend.map(|b| b.label).unwrap_or("?"),
+                    batch.template.label(),
+                    mode,
+                    grade,
+                    tr(lang, batch.resolution.label_key())
+                )
             };
-            let detail = format!(
-                "{} · {} · {} · {}",
-                backend.map(|b| b.label).unwrap_or("?"),
-                batch.template.label(),
-                grade,
-                tr(lang, batch.resolution.label_key())
-            );
             let title_w = painter.layout_no_wrap(title, title_font, Color32::WHITE).size().x;
             let detail_font = theme::font(11.5);
             let detail = self.elide(&painter, &detail, &detail_font, mid_w - title_w - 18.0);
@@ -2925,9 +3098,12 @@ include!("app_sidebar.rs");
 
 include!("app_update.rs");
 
+include!("app_p0.rs");
+
 impl eframe::App for ConverterApp {
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
-        self.update_ui(ui, &ctx);
+        let gl = frame.gl().map(|ctx| ctx.as_ref());
+        self.update_ui(ui, &ctx, gl);
     }
 }

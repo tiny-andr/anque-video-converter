@@ -23,6 +23,10 @@ anque_video_converter.json
 # Never commit the binary itself; release builds embed a local verified copy.
 vendor/ffmpeg/
 
+# libmpv runtime for the lazy trim preview (~123 MB DLL), fetched and
+# hash-verified by vendor/fetch_libmpv.py. Releases ship it beside the exe.
+vendor/libmpv/
+
 # Local design-tool runtime and sidecars. DESIGN.md and PRODUCT.md are the
 # committed design sources; Impeccable state stays on the authoring machine.
 .impeccable/

@@ -23,6 +23,12 @@ const ROW_SUB_Y: f32 = 32.0;
 /// box and the row above / the next row below.
 const DETAIL_PAD_Y: f32 = 10.0;
 const DETAIL_GAP: f32 = 8.0;
+/// Per-file processing markers (trim, subtitles, removed tracks) must be
+/// readable without any UI scaling: at least body-text size, on an accent chip.
+const ROW_CHIP_FONT: f32 = 12.0;
+const ROW_CHIP_H: f32 = 26.0;
+const ROW_CHIP_PAD_X: f32 = 11.0;
+const ROW_CHIP_GAP: f32 = 8.0;
 
 /// Width available to a row's name and secondary lines (the source path in
 /// the pending queue, the output location in completed history). The
@@ -115,6 +121,11 @@ impl ConverterApp {
         let header_mid = top + 16.0;
         let row_top = top + 34.0;
         let busy = self.is_busy();
+        let single_selected_id: Option<ItemId> = if self.selected.len() == 1 {
+            self.selected.iter().next().and_then(|idx| self.queue.get(*idx)).map(|f| f.id)
+        } else {
+            None
+        };
 
         // Title and live collection stats. The title keeps its size and ink
         // weight at regular so it sits calmly above the dense toolbar beside it.
@@ -137,9 +148,31 @@ impl ConverterApp {
                 let rem_label = tr(lang, "remove_selected");
                 let w_rem = self.measure_button(ui, rem_label, Some(Icon::Trash), btn_font.clone(), 12.0);
                 let r_rem = Rect::from_min_size(pos2(rx - w_rem, header_mid - 16.0), vec2(w_rem, 32.0));
-                rx -= w_rem + 10.0;
+                rx -= w_rem + 8.0;
                 if self.button(ui, r_rem, Id::new("btn_remove_sel"), rem_label, Some(Icon::Trash), BtnKind::Secondary, !busy, btn_font.clone(), 8).1 {
                     actions.push(Action::RemoveSelected);
+                }
+                // P0 per-file tools act on exactly one selected row; multi-row
+                // selections keep the existing bulk remove/clear behavior.
+                if let Some(item_id) = single_selected_id {
+                    let subs_label = tr(lang, "action_subtitles");
+                    let w_subs = self.measure_button(ui, subs_label, None, btn_font.clone(), 12.0);
+                    let r_subs = Rect::from_min_size(pos2(rx - w_subs, header_mid - 16.0), vec2(w_subs, 32.0));
+                    rx -= w_subs + 6.0;
+                    let (sr, sc) = self.button(ui, r_subs, Id::new("btn_subtitles_sel"), subs_label, None, BtnKind::Secondary, !busy, btn_font.clone(), 8);
+                    let _ = sr.on_hover_text(tr(lang, "tip_action_subtitles"));
+                    if sc {
+                        actions.push(Action::OpenSubtitles(item_id));
+                    }
+                    let trim_label = tr(lang, "action_trim");
+                    let w_trim = self.measure_button(ui, trim_label, None, btn_font.clone(), 12.0);
+                    let r_trim = Rect::from_min_size(pos2(rx - w_trim, header_mid - 16.0), vec2(w_trim, 32.0));
+                    rx -= w_trim + 10.0;
+                    let (trim_resp, trim_click) = self.button(ui, r_trim, Id::new("btn_trim_sel"), trim_label, None, BtnKind::Secondary, !busy, btn_font.clone(), 8);
+                    let _ = trim_resp.on_hover_text(tr(lang, "tip_action_trim"));
+                    if trim_click {
+                        actions.push(Action::OpenTrim(item_id));
+                    }
                 }
                 let sel_label = tf(lang, "status_selected", &[("n", &self.selected.len().to_string())]);
                 let sel_font = theme::font(12.5);
@@ -453,6 +486,9 @@ impl ConverterApp {
 
         // Keyboard focus target for the list as a whole.
         let list_focus_id = Id::new("queue_list_focus");
+        // Focus may still point at the list when a per-file dialog opens. Raw
+        // keyboard handlers below must ignore it until the dialog closes.
+        let input_allowed = self.trim_dialog.is_none() && self.subtitle_dialog.is_none() && !self.close_dialog && !self.update_needs_poll();
         let bg_resp = ui.interact(Rect::from_min_max(inner.min, inner.max), list_focus_id, Sense::click());
 
         let scroll_to = self.scroll_to_idx.take();
@@ -530,11 +566,39 @@ impl ConverterApp {
                     // must elide here instead of running underneath the bar.
                     // Names stay regular weight in both troughs so the list reads
                     // as calm rows, not a wall of bold titles.
+                    let item_id = self.queue[idx].id;
                     let name_font = theme::font(13.0);
-                    let text_w = row_text_width(width, text_x_off, right_w, 24.0);
+                    let text_w_full = row_text_width(width, text_x_off, right_w, 24.0);
+                    // Per-file processing chips ride at the right end of the first line
+                    // in accent ink on a tinted pill: they are operational settings,
+                    // not faint metadata. The name keeps a usable minimum before
+                    // any chip is admitted; the trim chip has first priority.
+                    let chip_font = theme::font_semibold(ROW_CHIP_FONT);
+                    let chip_h = ROW_CHIP_H;
+                    let chip_pad = ROW_CHIP_PAD_X;
+                    let chip_gap = ROW_CHIP_GAP;
+                    let mut chip_boxes: Vec<(String, f32)> = Vec::new();
+                    let mut chip_total = 0.0f32;
+                    for label in self.p0_row_chips(item_id) {
+                        let cw = painter.layout_no_wrap(label.clone(), chip_font.clone(), Color32::WHITE).size().x + chip_pad * 2.0;
+                        let next_total = chip_total + if chip_boxes.is_empty() { 0.0 } else { chip_gap } + cw;
+                        if next_total <= (text_w_full - 96.0).max(0.0) {
+                            chip_total = next_total;
+                            chip_boxes.push((label, cw));
+                        }
+                    }
+                    let text_w = text_w_full - if chip_total > 0.0 { chip_total + 12.0 } else { 0.0 };
                     let shown_name = self.elide(&painter, &self.queue[idx].name, &name_font, text_w);
                     let name_truncated = shown_name.ends_with('…') && shown_name != self.queue[idx].name;
                     painter.text(pos2(rect.left() + text_x_off, rect.top() + ROW_NAME_Y), Align2::LEFT_CENTER, shown_name, name_font, p.text);
+                    let mut chip_x = rect.left() + text_x_off + text_w_full - chip_total;
+                    for (label, cw) in &chip_boxes {
+                        let chip = Rect::from_min_size(pos2(chip_x, rect.top() + ROW_NAME_Y - chip_h / 2.0), vec2(*cw, chip_h));
+                        painter.rect_filled(chip, CornerRadius::same(13), p.accent_tint);
+                        painter.rect_stroke(chip, CornerRadius::same(13), Stroke::new(1.0, p.accent_border), StrokeKind::Inside);
+                        painter.text(chip.center(), Align2::CENTER_CENTER, label, chip_font.clone(), p.accent_text);
+                        chip_x += *cw + chip_gap;
+                    }
 
                     // Second line: the source file path itself, plain and direct.
                     // It fits in full when there is room; an overlong path is
@@ -643,7 +707,6 @@ impl ConverterApp {
 
                     // Interaction: selection and reveal. Reveal carries the stable id so a
                     // popup opened while rows are still finishing cannot drift.
-                    let item_id = self.queue[idx].id;
                     if row_resp.double_clicked() {
                         actions.push(Action::RevealSource(item_id));
                     } else if row_resp.clicked() {
@@ -681,8 +744,23 @@ impl ConverterApp {
                     let l_copy = tr(lang, "menu_copy").to_string();
                     let l_open = tr(lang, "menu_open_output").to_string();
                     let has_output_dir = !self.output_text.trim().is_empty();
+                    let l_trim = tr(lang, "action_trim").to_string();
+                    let l_subs = tr(lang, "action_subtitles").to_string();
+                    let can_trim_menu = !busy && !self.remux_only;
+                    let can_subs_menu = !busy && self.output_content != OutputContent::AudioOnly;
                     let _ = row_resp.context_menu(|ui| {
                         ui.set_min_width(200.0);
+                        let trim_click = ui.add_enabled(can_trim_menu, egui::Button::new(&l_trim)).on_hover_text(tr(lang, "tip_action_trim")).clicked();
+                        if can_trim_menu && trim_click {
+                            actions.push(Action::OpenTrim(item_id));
+                            ui.close();
+                        }
+                        let subs_click = ui.add_enabled(can_subs_menu, egui::Button::new(&l_subs)).on_hover_text(tr(lang, "tip_action_subtitles")).clicked();
+                        if can_subs_menu && subs_click {
+                            actions.push(Action::OpenSubtitles(item_id));
+                            ui.close();
+                        }
+                        ui.separator();
                         if ui.add_enabled(!busy, egui::Button::new(&l_remove)).clicked() {
                             actions.push(Action::RemoveSelected);
                             ui.close();
@@ -712,9 +790,19 @@ impl ConverterApp {
             });
         });
 
+        // The queue trough's own background senses clicks underneath the
+        // rows. A click that reaches it landed on blank space inside the list
+        // (including below the last row), so dismiss any pending selection.
+        if input_allowed && bg_resp.clicked() && !self.selected.is_empty() {
+            self.selected.clear();
+            self.anchor_idx = None;
+            self.focus_idx = None;
+            ctx.request_repaint();
+        }
+
         // Keyboard navigation while the list holds focus.
         let list_focused = ctx.memory(|m| m.has_focus(list_focus_id)) || bg_resp.has_focus();
-        if list_focused && n > 0 {
+        if input_allowed && list_focused && n > 0 {
             let (up, down, home, end, del, select_all, esc, space, ctrl, shift) = ctx.input(|i| {
                 (
                     i.key_pressed(Key::ArrowUp),
@@ -791,6 +879,9 @@ impl ConverterApp {
         let inner_w = inner.width();
         let n = self.completed.len();
         let busy = self.is_busy();
+        // Raw pointer checks for status chips bypass Response.clicked(), so
+        // explicitly ignore them while a per-file modal owns the input.
+        let input_allowed = self.trim_dialog.is_none() && self.subtitle_dialog.is_none() && !self.close_dialog && !self.update_needs_poll();
 
         ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
             ScrollArea::vertical().id_salt("completed_rows_scroll").auto_shrink([false, false]).show(ui, |ui| {
@@ -947,7 +1038,7 @@ impl ConverterApp {
                     let pointer_in_chip = chip_rect
                         .map(|c| ctx.input(|i| i.pointer.interact_pos().map(|pos| c.contains(pos)).unwrap_or(false)))
                         .unwrap_or(false);
-                    if row_resp.double_clicked() && !pointer_in_chip {
+                    if input_allowed && row_resp.double_clicked() && !pointer_in_chip {
                         match &status_snapshot {
                             RowStatus::Done { .. } => actions.push(Action::RevealCompletedOutput(item_id)),
                             RowStatus::Failed { .. } => actions.push(Action::ToggleCompletedError(item_id)),
@@ -955,7 +1046,7 @@ impl ConverterApp {
                         }
                     }
                     if let Some(chip) = chip_rect {
-                        let clicked_now = ctx.input(|i| i.pointer.primary_clicked() && i.pointer.interact_pos().map(|pos| chip.contains(pos)).unwrap_or(false));
+                        let clicked_now = input_allowed && ctx.input(|i| i.pointer.primary_clicked() && i.pointer.interact_pos().map(|pos| chip.contains(pos)).unwrap_or(false));
                         if clicked_now {
                             match &status_snapshot {
                                 RowStatus::Done { .. } => actions.push(Action::RevealCompletedOutput(item_id)),
@@ -1135,8 +1226,8 @@ impl ConverterApp {
 #[cfg(test)]
 mod row_layout_tests {
     use super::{
-        row_text_width, split_troughs, COMPLETED_EMPTY_H, COMPLETED_HEADER_H, EMPTY_QUEUE_MIN_H, ROW_H, ROW_RIGHT_PAD,
-        ROW_STATUS_W, ROW_TEXT_X, SECTION_GAP,
+        row_text_width, split_troughs, COMPLETED_EMPTY_H, COMPLETED_HEADER_H, EMPTY_QUEUE_MIN_H, ROW_CHIP_FONT, ROW_CHIP_H,
+        ROW_H, ROW_RIGHT_PAD, ROW_STATUS_W, ROW_TEXT_X, SECTION_GAP,
     };
 
     fn rows_that_fit(outer_h: f32) -> usize {
@@ -1172,6 +1263,8 @@ mod row_layout_tests {
     #[test]
     fn compact_rows_fit_at_least_ten_tasks() {
         assert!(ROW_H <= 46.0);
+        // The app has no UI scale control: processing chips must be readable at 100%.
+        assert!(ROW_CHIP_FONT >= 12.0 && ROW_CHIP_H >= 26.0, "chip readability must not regress to tiny metadata");
         let (queue_h, completed_h) = split_troughs(DEFAULT_REGION_H, 12, true, 0.0);
         assert_eq!(completed_h, COMPLETED_EMPTY_H);
         assert_eq!(queue_h + SECTION_GAP + COMPLETED_HEADER_H + completed_h, DEFAULT_REGION_H);
