@@ -39,31 +39,29 @@ fn h264_mp4_aac_is_the_product_default() {
     assert_eq!(t.container, Container::Mp4);
     assert_eq!(t.audio, AudioCodec::Aac);
     assert_eq!(t.label(), "H.264 MP4");
-    // A fresh or old settings file gets that default; an explicit saved choice wins.
-    let restored = SavedState::from_map(&serde_json::Map::new());
-    assert_eq!(restored.output_template.id, "h264-mp4");
-    assert!(!restored.output_template_remembered, "a fresh config only fell back to the default; it was not chosen last time");
-    assert_eq!(restored.prores_profile, ProResProfile::Hq);
-    let old = serde_json::json!({"output_dir": "C:/Videos", "quality": "high"}).as_object().unwrap().clone();
-    let restored = SavedState::from_map(&old);
-    assert_eq!(restored.output_template.id, "h264-mp4");
-    assert!(!restored.output_template_remembered, "an old config without the key is a fallback, not a last-used choice");
-    let chosen = serde_json::json!({"output_template": "av1-webm", "prores_profile": "4444_xq"}).as_object().unwrap().clone();
-    let restored = SavedState::from_map(&chosen);
-    assert_eq!(restored.output_template.id, "av1-webm");
-    assert!(restored.output_template_remembered);
-    assert_eq!(restored.prores_profile, ProResProfile::Four4444Xq);
-    // An explicit saved default is still a remembered choice and gets the tag.
-    let explicit_default = serde_json::json!({"output_template": "h264-mp4"}).as_object().unwrap().clone();
-    let restored = SavedState::from_map(&explicit_default);
-    assert_eq!(restored.output_template.id, "h264-mp4");
-    assert!(restored.output_template_remembered);
-    for junk in [serde_json::json!("vvc-mp4"), serde_json::json!(""), serde_json::json!(7), serde_json::json!(null)] {
-        let map = serde_json::json!({"output_template": junk, "prores_profile": junk}).as_object().unwrap().clone();
+    // A fresh launch is always the new-task default: H.264 MP4 with default
+    // recipe values. Legacy recipe keys are ignored entirely.
+    let fresh = SavedState::from_map(&serde_json::Map::new());
+    assert_eq!(fresh.concurrency, 1);
+    assert_eq!(fresh.language, None);
+    assert_eq!(fresh.theme, None);
+    assert_eq!(default_template().id, "h264-mp4");
+    assert_eq!(Quality::DEFAULT, Quality::Medium);
+    assert_eq!(Resolution::DEFAULT, Resolution::Source);
+    assert_eq!(FileNameMode::DEFAULT, FileNameMode::Original);
+    assert_eq!(ProResProfile::DEFAULT, ProResProfile::Hq);
+    for legacy in [
+        serde_json::json!({"output_template": "av1-webm", "prores_profile": "4444_xq"}),
+        serde_json::json!({"output_template": "h264-mp4", "quality": "high"}),
+        serde_json::json!({"output_template": "vvc-mp4", "resolution": "1080p", "file_name_mode": "random_suffix"}),
+        serde_json::json!({"output_content": "audio_only", "audio_format": "flac", "loudness": true}),
+    ] {
+        let map = legacy.as_object().unwrap().clone();
         let restored = SavedState::from_map(&map);
-        assert_eq!(restored.output_template.id, "h264-mp4");
-        assert!(!restored.output_template_remembered, "invalid saved template {junk} fell back and must not be labelled last used");
-        assert_eq!(restored.prores_profile, ProResProfile::Hq);
+        assert_eq!(restored.concurrency, 1);
+        assert_eq!(restored.language, None);
+        assert_eq!(restored.theme, None);
+        assert_eq!(default_template().id, "h264-mp4");
     }
 }
 

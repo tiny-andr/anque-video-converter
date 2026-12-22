@@ -14,7 +14,7 @@ use eframe::egui::{
 use crate::ffmpeg::FfmpegSource;
 use crate::i18n::{tf, tr, Lang};
 use crate::formats::{
-    backend_by_key, backends_for, build_video_args_for, first_backend_for, knob_summary_for, scale_filter,
+    backend_by_key, backends_for, build_video_args_for, default_template, first_backend_for, knob_summary_for, scale_filter,
     staged_common_args, Backend, FileNameMode, OutputTemplate, ProResProfile, Quality, Resolution, VideoCodec,
     ALL_BACKENDS, OUTPUT_TEMPLATES,
 };
@@ -23,16 +23,23 @@ use crate::update::{self, ReleaseManifest, UpdateReport, UpdateStage, UpdaterEve
 use crate::p0::{self, AudioFormat, OutputContent, TaskExtras};
 use crate::preview::PreviewEngine;
 use crate::subtitles::{self, EmbeddedSubtitle};
+use crate::task_exec::{prepare_batch, PrepareError};
+use crate::task_model::{
+    classify_worker_failure, FailureReason, FailureReport, Lifecycle, Task, TaskInput, TaskKind,
+    TaskParams, TaskQueue, TaskState,
+};
 use crate::worker::{BatchControl, BatchJob, FailKind, FileOutcome, WorkerEvent};
 use crate::{explorer, ffmpeg, icons, naming, progress, settings, worker};
 
 const HEADER_H: f32 = 62.0;
-const FOOTER_H: f32 = 88.0;
+/// Footer: 84 px transport/readout row + 28 px lifecycle status strip.
+const FOOTER_H: f32 = 112.0;
+const STATUS_BAR_H: f32 = 28.0;
 const SIDEBAR_W: f32 = 344.0;
 const PAD_X: f32 = 24.0;
 /// Compact row height shared by both lists, so two stacked troughs still show
 /// a dozen tasks in the default window.
-const ROW_H: f32 = 46.0;
+const ROW_H: f32 = 42.0;
 
 // ------------------------------------------------------------------ state types
 
@@ -60,8 +67,10 @@ enum RowStatus {
     Running { pct: Option<f64>, eta: Option<f64>, finalizing: bool },
     /// Finished successfully and kept in the completed list.
     Done { final_path: String },
-    /// Finished unsuccessfully and kept in the completed list.
-    Failed { detail: String },
+    /// Finished unsuccessfully and kept in the completed list. `reason` is the
+    /// friendly classification; `detail` stays the raw engine text so it can be
+    /// searched or copied verbatim.
+    Failed { detail: String, reason: Option<FailureReason> },
 }
 
 #[derive(Clone, Debug)]
@@ -186,6 +195,8 @@ enum BatchPhase {
 
 struct BatchRun {
     id: u64,
+    /// The sealed task this batch belongs to.
+    task_id: u64,
     control: Option<BatchControl>,
     /// Wall time accumulated only while the batch was actually running.
     active_elapsed: f64,
@@ -240,6 +251,114 @@ struct Completion {
     failed: usize,
     total: usize,
     elapsed: f64,
+}
+
+/// Everything the draft area owned before entering snapshot-edit mode, so the
+/// user's unfinished draft is stashed in memory and restored untouched.
+struct DraftStash {
+    queue: Vec<FileItem>,
+    extras: HashMap<ItemId, TaskExtras>,
+    selected: HashSet<usize>,
+    focus_idx: Option<usize>,
+    anchor_idx: Option<usize>,
+    template: &'static OutputTemplate,
+    prores_profile: ProResProfile,
+    quality: Quality,
+    resolution: Resolution,
+    file_name_mode: FileNameMode,
+    output_text: String,
+    output_content: OutputContent,
+    audio_format: AudioFormat,
+    remux_only: bool,
+    loudness: bool,
+    selected_backend: Option<&'static str>,
+    preview_dirty: bool,
+}
+
+struct EditSession {
+    task_id: u64,
+    original: Task,
+    stash: DraftStash,
+}
+
+/// Per-group animation alpha (1 = enabled, ~0.38 = dimmed/disabled).
+#[derive(Clone, Copy)]
+struct ControlAnim {
+    video_template: f32,
+    video_encoder: f32,
+    quality: f32,
+    resolution: f32,
+    audio_format: f32,
+    loudness: f32,
+    output_content: f32,
+    remux_switch: f32,
+    file_name_mode: f32,
+}
+
+impl ControlAnim {
+    fn new(on: bool) -> Self {
+        let v = if on { 1.0 } else { 0.38 };
+        Self {
+            video_template: v,
+            video_encoder: v,
+            quality: v,
+            resolution: v,
+            audio_format: v,
+            loudness: v,
+            output_content: v,
+            remux_switch: v,
+            file_name_mode: v,
+        }
+    }
+    fn snap(&mut self, cs: &crate::task_model::ControlState) {
+        let t = |on: bool| if on { 1.0 } else { 0.38 };
+        self.video_template = t(cs.video_template);
+        self.video_encoder = t(cs.video_encoder);
+        self.quality = t(cs.quality);
+        self.resolution = t(cs.resolution);
+        self.audio_format = t(cs.audio_format);
+        self.loudness = t(cs.loudness);
+        self.output_content = t(cs.output_content);
+        self.remux_switch = t(cs.remux_switch);
+        self.file_name_mode = t(cs.file_name_mode);
+    }
+    fn approach(&mut self, cs: &crate::task_model::ControlState, dt: f32) {
+        let k = 1.0 - (-dt * 15.0).exp();
+        let step = |cur: &mut f32, on: bool| {
+            let target = if on { 1.0 } else { 0.38 };
+            *cur += (target - *cur) * k;
+        };
+        step(&mut self.video_template, cs.video_template);
+        step(&mut self.video_encoder, cs.video_encoder);
+        step(&mut self.quality, cs.quality);
+        step(&mut self.resolution, cs.resolution);
+        step(&mut self.audio_format, cs.audio_format);
+        step(&mut self.loudness, cs.loudness);
+        step(&mut self.output_content, cs.output_content);
+        step(&mut self.remux_switch, cs.remux_switch);
+        step(&mut self.file_name_mode, cs.file_name_mode);
+    }
+    fn settled(&self, cs: &crate::task_model::ControlState) -> bool {
+        let t = |on: bool| if on { 1.0 } else { 0.38 };
+        (self.video_template - t(cs.video_template)).abs() < 0.002
+            && (self.video_encoder - t(cs.video_encoder)).abs() < 0.002
+            && (self.quality - t(cs.quality)).abs() < 0.002
+            && (self.resolution - t(cs.resolution)).abs() < 0.002
+            && (self.audio_format - t(cs.audio_format)).abs() < 0.002
+            && (self.loudness - t(cs.loudness)).abs() < 0.002
+            && (self.output_content - t(cs.output_content)).abs() < 0.002
+            && (self.remux_switch - t(cs.remux_switch)).abs() < 0.002
+            && (self.file_name_mode - t(cs.file_name_mode)).abs() < 0.002
+    }
+}
+
+/// Overall run accounting across sequentially dispatched tasks.
+struct RunInfo {
+    finished_tasks: usize,
+    done_files: usize,
+    failed_files: usize,
+    elapsed: f64,
+    active_since: Option<Instant>,
 }
 
 enum ProbeEvent {
@@ -310,18 +429,10 @@ enum Action {
     AddFiles,
     AddFolder,
     LoadList,
-    /// Empty the pending queue only; completed history is untouched.
+    /// Empty the draft list only; sealed tasks and their outputs are untouched.
     ClearQueue,
     RemoveSelected,
     ClearSelection,
-    /// Empty the completed list only; pending tasks and outputs are untouched.
-    ClearCompleted,
-    /// Completed-list actions carry the stable task id, never a row index:
-    /// the list keeps growing at the top while a batch finishes, and an open
-    /// context menu must still act on the row it was opened for.
-    RemoveCompleted(ItemId),
-    /// Move a failed item from the completed list back into the pending queue.
-    RequeueCompleted(ItemId),
     Start,
     Stop,
     Pause,
@@ -345,11 +456,8 @@ enum Action {
     SetResolution(Resolution),
     SetFileNameMode(FileNameMode),
     StepConcurrency(i64),
-    /// Reveal the source file of a pending/running row.
+    /// Reveal the source file of a draft row.
     RevealSource(ItemId),
-    RevealCompletedSource(ItemId),
-    RevealCompletedOutput(ItemId),
-    ToggleCompletedError(ItemId),
     CopyPath(String),
     CloseDialogCancel,
     CloseDialogQuit,
@@ -362,6 +470,28 @@ enum Action {
     SetRemuxOnly(bool),
     SetLoudness(bool),
     ToggleAdvanced,
+    // ---- Task-model additions.
+    SelectTaskKind(TaskKind),
+    EnqueueTask,
+    BeginEditTask(u64),
+    UpdateTaskSnapshot,
+    CancelEdit,
+    DiscardEditConfirm,
+    DiscardEditKeep,
+    ToggleTaskChecked(u64),
+    SetAllTasksChecked(bool),
+    RemoveTask(u64),
+    ClearTasks,
+    MoveTask(u64, usize),
+    MoveTaskBy(u64, i32),
+    ToggleDraftCollapsed,
+    ToggleTasksCollapsed,
+    ToggleTaskError(u64),
+    RevealTaskSource(u64),
+    /// Open the published output of a finished task from its in-place card.
+    RevealTaskOutput(u64),
+    TaskCardDoubleClicked(u64),
+    ToggleTaskMenu,
 }
 
 #[derive(Clone, Copy)]
@@ -385,6 +515,7 @@ enum Icon {
     Stop,
     Copy,
     Refresh,
+    Pencil,
 }
 
 impl Icon {
@@ -400,6 +531,7 @@ impl Icon {
             Icon::Stop => icons::stop(p, rect, color, w),
             Icon::Copy => icons::copy(p, rect, color, w),
             Icon::Refresh => icons::refresh(p, rect, color, w),
+            Icon::Pencil => icons::pencil(p, rect, color, w),
         }
     }
 }
@@ -491,13 +623,9 @@ pub struct ConverterApp {
     /// RandomSuffix and stays there after the conflict clears; Original simply
     /// becomes selectable again. It never switches back automatically.
     file_name_mode: FileNameMode,
-    /// Selected built-in output template. Changing it while a batch runs only
-    /// affects the next batch; the active batch keeps its latched template.
+    /// Selected built-in output template for this session. Restarting the app
+    /// always starts again from the product default (H.264 MP4).
     template: &'static OutputTemplate,
-    /// True while the shown template is the one restored from the previous
-    /// session's saved settings. Drives the "Last used" tag on the label card;
-    /// choosing a different template this session clears it.
-    template_from_last_session: bool,
     /// Remembered ProRes profile. Ignored by lossy codecs, which use `quality`.
     prores_profile: ProResProfile,
     // ---- P0 batch-level choices (persisted, latched when Start is pressed).
@@ -542,18 +670,47 @@ pub struct ConverterApp {
     ffmpeg_cmd: String,
     ffmpeg_source: FfmpegSource,
 
-    /// Tasks still to do: waiting rows plus the ones a running batch is
-    /// working on. Pressing Start only ever takes items from here.
+    /// Draft file list (the current new-task draft, or the working copy while
+    /// editing a task snapshot). Pressing Start never takes items from here.
     queue: Vec<FileItem>,
-    /// Finished attempts, newest first. Nothing here is ever submitted to a
-    /// batch again unless the user explicitly requeues a failed one.
-    completed: Vec<FileItem>,
+    /// Sealed task queue. Each task owns an immutable parameter snapshot.
+    tasks: TaskQueue,
+    /// Active snapshot-edit working copy, if any.
+    editing: Option<EditSession>,
+    /// Ask before discarding dirty snapshot edits.
+    discard_edit_dialog: bool,
+    /// Final per-file outcomes of sealed tasks, keyed by stable task id. A
+    /// completed task keeps its slot in `tasks`; this map only carries the
+    /// detail (published path, raw failure) the card needs for its status,
+    /// inline error and output shortcut. Interrupted tasks keep the files
+    /// that finished before the stop here until the remainder is run.
+    task_results: HashMap<u64, Vec<FileItem>>,
+    /// Files of the task currently being encoded.
+    active_items: Vec<FileItem>,
+    lifecycle: Lifecycle,
+    run_info: Option<RunInfo>,
     next_item_id: ItemId,
     selected: HashSet<usize>,
     focus_idx: Option<usize>,
     anchor_idx: Option<usize>,
     preview_dirty: bool,
     scroll_to_idx: Option<usize>,
+
+    // Task queue UI state.
+    task_menu_open: bool,
+    task_menu_highlight: usize,
+    draft_collapsed: bool,
+    tasks_collapsed: bool,
+    task_error_open: Option<u64>,
+    task_focus: Option<u64>,
+    task_enter: Option<(u64, Instant)>,
+    task_flash: Option<(u64, Instant)>,
+    scroll_task_to: Option<u64>,
+    drag_task: Option<u64>,
+    drag_insert: Option<usize>,
+    transport_anim: f32,
+    quality_thumb: f32,
+    control_anim: ControlAnim,
 
     batch: Option<BatchRun>,
     worker_rx: Option<Receiver<WorkerEvent>>,
@@ -612,23 +769,53 @@ impl ConverterApp {
         }));
 
         let (ffmpeg_cmd, ffmpeg_source) = ffmpeg::resolve_ffmpeg();
+        let mut app = Self::from_saved(saved, ffmpeg_cmd, ffmpeg_source, restored_report, lang, th);
+        app.log_ffmpeg_source();
+        // Probe the restored template's codec at launch (H.264/AVC on a fresh
+        // config). Other codecs wait until a template asks for them, so their
+        // trial encodes never slow down or clutter the default startup.
+        let startup_video = app.template.video;
+        app.start_probing_codec(startup_video, true);
+        app.start_update_check();
+        update::cleanup_old_binaries();
+        // Paused encoders live only in memory. There is deliberately no
+        // session restore: an unfinished batch does not survive quitting.
+        if !initial_paths.is_empty() {
+            app.handle_initial_paths(initial_paths);
+        }
+        app.enforce_file_name_policy();
+        let cs = app.current_params().control_state();
+        app.control_anim.snap(&cs);
+        app
+    }
+
+    /// Pure state construction shared by `new` and headless UI-state tests.
+    fn from_saved(
+        saved: settings::SavedState,
+        ffmpeg_cmd: String,
+        ffmpeg_source: FfmpegSource,
+        restored_report: Option<UpdateReport>,
+        lang: Lang,
+        th: ThemeKind,
+    ) -> Self {
         let (probe_tx, probe_rx) = mpsc::channel();
-        let mut app = ConverterApp {
+        ConverterApp {
             lang,
             theme: th,
             pal: theme::palette(th),
             output_text: saved.output_dir.clone(),
             concurrency: saved.concurrency,
-            quality: saved.quality,
-            resolution: saved.resolution,
-            file_name_mode: saved.file_name_mode,
-            template: saved.output_template,
-            template_from_last_session: saved.output_template_remembered,
-            prores_profile: saved.prores_profile,
-            output_content: saved.output_content,
-            audio_format: saved.audio_format,
-            remux_only: saved.remux_only,
-            loudness: saved.loudness,
+            // Every launch opens a fresh task draft with product defaults.
+            // Recipe choices only live on this session's draft and snapshots.
+            quality: Quality::DEFAULT,
+            resolution: Resolution::DEFAULT,
+            file_name_mode: FileNameMode::DEFAULT,
+            template: default_template(),
+            prores_profile: ProResProfile::DEFAULT,
+            output_content: OutputContent::DEFAULT,
+            audio_format: AudioFormat::DEFAULT,
+            remux_only: false,
+            loudness: false,
             advanced_open: false,
             extras: HashMap::new(),
             trim_dialog: None,
@@ -647,13 +834,33 @@ impl ConverterApp {
             ffmpeg_cmd,
             ffmpeg_source,
             queue: Vec::new(),
-            completed: Vec::new(),
+            tasks: TaskQueue::new(1, 1),
+            editing: None,
+            discard_edit_dialog: false,
+            task_results: HashMap::new(),
+            active_items: Vec::new(),
+            lifecycle: Lifecycle::Stopped,
+            run_info: None,
             next_item_id: 1,
             selected: HashSet::new(),
             focus_idx: None,
             anchor_idx: None,
             preview_dirty: false,
             scroll_to_idx: None,
+            task_menu_open: false,
+            task_menu_highlight: 0,
+            draft_collapsed: false,
+            tasks_collapsed: true,
+            task_error_open: None,
+            task_focus: None,
+            task_enter: None,
+            task_flash: None,
+            scroll_task_to: None,
+            drag_task: None,
+            drag_insert: None,
+            transport_anim: 0.0,
+            quality_thumb: 1.0,
+            control_anim: ControlAnim::new(true),
             batch: None,
             worker_rx: None,
             next_batch_id: 1,
@@ -678,22 +885,7 @@ impl ConverterApp {
             update_failure: None,
             update_check_error: None,
             update_report: restored_report,
-        };
-        app.log_ffmpeg_source();
-        // Probe the restored template's codec at launch (H.264/AVC on a fresh
-        // config). Other codecs wait until a template asks for them, so their
-        // trial encodes never slow down or clutter the default startup.
-        let startup_video = app.template.video;
-        app.start_probing_codec(startup_video, true);
-        app.start_update_check();
-        update::cleanup_old_binaries();
-        // Paused encoders live only in memory. There is deliberately no
-        // session restore: an unfinished batch does not survive quitting.
-        if !initial_paths.is_empty() {
-            app.handle_initial_paths(initial_paths);
         }
-        app.enforce_file_name_policy();
-        app
     }
 
     fn t(&self, key: &str) -> &'static str {
@@ -721,28 +913,691 @@ impl ConverterApp {
     }
 
     fn save_now(&mut self) {
+        // While editing a task snapshot the sidebar fields hold that task's
+        // working copy; never leak it into the user's saved draft settings.
+        if self.editing.is_some() {
+            return;
+        }
         let rec = settings::SettingsRecord {
             output_dir: self.output_text.trim(),
             concurrency: self.concurrency,
-            encoder: self.selected_backend.unwrap_or(""),
-            quality: self.quality,
-            resolution: self.resolution,
-            file_name_mode: self.file_name_mode,
-            output_template: self.template.id,
-            prores_profile: self.prores_profile,
             language: self.lang.key(),
             theme: self.theme.key(),
-            output_content: self.output_content,
-            audio_format: self.audio_format,
-            remux_only: self.remux_only,
-            loudness: self.loudness,
         };
         settings::save_current(&rec);
         self.output_dirty_at = None;
     }
 
     fn is_busy(&self) -> bool {
-        self.batch.is_some()
+        self.batch.is_some() || self.lifecycle != Lifecycle::Stopped
+    }
+
+    fn now_params(&self) -> TaskParams {
+        let template = self.template;
+        let backend_key = if self.remux_only || self.output_content == OutputContent::AudioOnly {
+            first_backend_for(template.video).key.to_string()
+        } else {
+            self.backend()
+                .or_else(|| backend_by_key(first_backend_for(template.video).key))
+                .map(|b| b.key.to_string())
+                .unwrap_or_else(|| first_backend_for(template.video).key.to_string())
+        };
+        TaskParams {
+            template,
+            backend_key,
+            quality: self.quality,
+            prores_profile: self.prores_profile,
+            resolution: self.resolution,
+            file_name_mode: self.file_name_mode,
+            output_dir: clean_path(&settings::resolve_output_dir(&self.output_text)),
+            output_content: self.output_content,
+            audio_format: self.audio_format,
+            remux_only: self.remux_only,
+            loudness: self.loudness && !self.remux_only,
+        }
+        .normalized()
+    }
+
+    /// Alias used during startup/animations.
+    fn current_params(&self) -> TaskParams {
+        self.now_params()
+    }
+
+    fn apply_params(&mut self, params: &TaskParams) {
+        self.template = params.template;
+        self.quality = params.quality;
+        self.prores_profile = params.prores_profile;
+        self.resolution = params.resolution;
+        self.file_name_mode = params.file_name_mode;
+        self.output_text = params.output_dir.clone();
+        self.output_content = params.output_content;
+        self.audio_format = params.audio_format;
+        self.remux_only = params.remux_only;
+        self.loudness = params.loudness;
+        self.selected_backend = backend_by_key(&params.backend_key)
+            .filter(|b| b.video == params.template.video)
+            .map(|b| b.key);
+        self.template_menu_open = false;
+        self.preview_dirty = true;
+    }
+
+    fn editing_task(&self) -> Option<&Task> {
+        let ed = self.editing.as_ref()?;
+        self.tasks.get(ed.task_id)
+    }
+
+    fn editing_task_number(&self) -> Option<usize> {
+        let ed = self.editing.as_ref()?;
+        self.tasks.index_of(ed.task_id).map(|i| i + 1)
+    }
+
+    fn current_inputs(&self) -> Vec<TaskInput> {
+        self.queue
+            .iter()
+            .map(|f| TaskInput {
+                id: f.id,
+                path: f.path.clone(),
+                extras: self.extras.get(&f.id).cloned().unwrap_or_default(),
+            })
+            .collect()
+    }
+
+    fn edit_is_dirty(&self) -> bool {
+        let Some(ed) = &self.editing else { return false };
+        let params = self.now_params();
+        let inputs = self.current_inputs();
+        let orig = &ed.original;
+        params != orig.params
+            || inputs.len() != orig.inputs.len()
+            || inputs.iter().zip(orig.inputs.iter()).any(|(a, b)| a.id != b.id || a.path != b.path || a.extras != b.extras)
+    }
+
+    fn snapshot_for_stash(&self) -> DraftStash {
+        DraftStash {
+            queue: self.queue.clone(),
+            extras: self.extras.clone(),
+            selected: self.selected.clone(),
+            focus_idx: self.focus_idx,
+            anchor_idx: self.anchor_idx,
+            template: self.template,
+            prores_profile: self.prores_profile,
+            quality: self.quality,
+            resolution: self.resolution,
+            file_name_mode: self.file_name_mode,
+            output_text: self.output_text.clone(),
+            output_content: self.output_content,
+            audio_format: self.audio_format,
+            remux_only: self.remux_only,
+            loudness: self.loudness,
+            selected_backend: self.selected_backend,
+            preview_dirty: self.preview_dirty,
+        }
+    }
+
+    fn restore_stash(&mut self, stash: DraftStash) {
+        self.queue = stash.queue;
+        self.extras = stash.extras;
+        self.selected = stash.selected;
+        self.focus_idx = stash.focus_idx;
+        self.anchor_idx = stash.anchor_idx;
+        self.template = stash.template;
+        self.prores_profile = stash.prores_profile;
+        self.quality = stash.quality;
+        self.resolution = stash.resolution;
+        self.file_name_mode = stash.file_name_mode;
+        self.output_text = stash.output_text;
+        self.output_content = stash.output_content;
+        self.audio_format = stash.audio_format;
+        self.remux_only = stash.remux_only;
+        self.loudness = stash.loudness;
+        self.selected_backend = stash.selected_backend;
+        self.preview_dirty = true;
+    }
+
+    /// A task is named after its first input. Multi-file tasks also carry a
+    /// localized count of the *additional* inputs (total minus the first), so
+    /// the card can keep that count intact while only eliding the filename.
+    fn task_display_parts(task: &Task, lang: Lang) -> (String, Option<String>) {
+        let base = |path: &str| {
+            Path::new(path)
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| path.to_string())
+        };
+        match task.inputs.as_slice() {
+            [] => (String::new(), None),
+            [only] => (base(&only.path), None),
+            [first, rest @ ..] => (
+                base(&first.path),
+                Some(tf(lang, "task_more_files", &[("n", &rest.len().to_string())])),
+            ),
+        }
+    }
+
+    /// One-line name used in logs. On screen the two parts are drawn separately
+    /// so a long first filename can never cut off the additional-file count.
+    fn task_display_name(task: &Task, lang: Lang) -> String {
+        let (first, more) = Self::task_display_parts(task, lang);
+        match more {
+            Some(more) => format!("{first} {more}"),
+            None => first,
+        }
+    }
+
+    fn select_task_kind(&mut self, kind: TaskKind) {
+        match kind {
+            TaskKind::Convert => {
+                self.remux_only = false;
+                self.output_content = OutputContent::FullVideo;
+            }
+            TaskKind::Remux => {
+                if self.queue.iter().any(|f| self.extras.get(&f.id).and_then(|e| e.trim).is_some()) {
+                    self.set_notice(NoticeKind::Warn, self.t("remux_blocked_title").into(), self.t("remux_blocked_body").into());
+                    return;
+                }
+                self.remux_only = true;
+                self.output_content = OutputContent::FullVideo;
+                self.loudness = false;
+            }
+            TaskKind::AudioOnly => {
+                self.remux_only = false;
+                self.output_content = OutputContent::AudioOnly;
+            }
+            TaskKind::VideoOnly => {
+                self.remux_only = false;
+                self.output_content = OutputContent::VideoOnly;
+                self.loudness = false;
+            }
+            TaskKind::Separate => {
+                self.remux_only = false;
+                self.output_content = OutputContent::Separate;
+            }
+            TaskKind::Merge => return,
+        }
+        self.preview_dirty = true;
+        let label = tr(self.lang, kind.label_key());
+        let line = tf(self.lang, "log_template_switched", &[("target", label)]);
+        self.log(line, LogTone::Accent);
+        if self.backend().is_some() && self.now_params().uses_video_encoder() {
+            self.log_encoder_info();
+        }
+        self.save_now();
+    }
+
+    fn enqueue_draft_task(&mut self) {
+        if self.trim_dialog.is_some() || self.subtitle_dialog.is_some() {
+            self.set_notice(NoticeKind::Info, self.t("finish_dialog_title").into(), self.t("finish_dialog_body").into());
+            return;
+        }
+        if self.queue.is_empty() {
+            self.set_notice(NoticeKind::Warn, self.t("mb_no_files_title").into(), self.t("task_enqueue_empty_hint").into());
+            return;
+        }
+        // A valid encoder must exist for the snapshot if this task needs one;
+        // keep the same defensive behaviour as the old Start button.
+        let params = self.now_params();
+        if params.uses_video_encoder() && !self.codec_probe_done(self.template.video) {
+            self.start_probing_codec(self.template.video, false);
+        }
+        let inputs = self.current_inputs();
+        let Some(id) = self.tasks.enqueue(params, inputs) else {
+            self.set_notice(NoticeKind::Warn, self.t("mb_no_files_title").into(), self.t("task_enqueue_empty_hint").into());
+            return;
+        };
+        let now = Instant::now();
+        self.tasks_collapsed = false;
+        self.task_error_open = None;
+        self.task_enter = Some((id, now));
+        self.task_flash = Some((id, now));
+        self.scroll_task_to = Some(id);
+        let file_count = self.queue.len();
+        let lang = self.lang;
+        let name = self.tasks.get(id).map(|task| Self::task_display_name(task, lang)).unwrap_or_default();
+        self.queue.clear();
+        self.extras.clear();
+        self.selected.clear();
+        self.focus_idx = None;
+        self.anchor_idx = None;
+        self.preview_dirty = false;
+        self.notice = None;
+        let line = tf(self.lang, "log_task_enqueued", &[("name", &name), ("n", &file_count.to_string())]);
+        self.log(line, LogTone::Accent);
+        let status = tf(self.lang, "status_task_enqueued", &[("n", &self.tasks.len().to_string())]);
+        self.set_status(status);
+    }
+
+    fn enter_task_edit(&mut self, id: u64) {
+        if self.is_busy() {
+            self.set_notice(NoticeKind::Info, self.t("task_locked_tip").into(), String::new());
+            return;
+        }
+        if self.trim_dialog.is_some() || self.subtitle_dialog.is_some() {
+            return;
+        }
+        if let Some(ed) = &self.editing {
+            if ed.task_id == id {
+                return;
+            }
+            if self.edit_is_dirty() {
+                // Unsaved edits belong to the active snapshot. Keep the working
+                // copy intact; Update or Cancel in the sidebar decides its fate.
+                return;
+            }
+            // Nothing was changed: the current snapshot is only being
+            // inspected, so put the untouched draft back and follow the user's
+            // double-click to the next snapshot without a cancel/discard step.
+            self.restore_after_edit();
+        }
+        let Some(task) = self.tasks.get(id).cloned() else { return };
+        let stash = self.snapshot_for_stash();
+        self.queue = task
+            .inputs
+            .iter()
+            .map(|i| {
+                let mut item = FileItem::from_path(i.id, i.path.clone());
+                item.status = RowStatus::Pending;
+                item
+            })
+            .collect();
+        self.extras = task.inputs.iter().map(|i| (i.id, i.extras.clone())).collect();
+        self.selected.clear();
+        self.focus_idx = None;
+        self.anchor_idx = None;
+        self.apply_params(&task.params);
+        if !self.codec_probe_done(task.params.template.video) {
+            self.start_probing_codec(task.params.template.video, false);
+        }
+        self.editing = Some(EditSession { task_id: id, original: task, stash });
+        self.task_error_open = None;
+        self.notice = None;
+        self.template_menu_open = false;
+        let n = self
+            .tasks
+            .index_of(id)
+            .map(|i| i + 1)
+            .map(|i| format!("{i:02}"))
+            .unwrap_or_else(|| id.to_string());
+        let line = tf(self.lang, "log_task_edit_started", &[("n", &n)]);
+        self.log(line, LogTone::Accent);
+    }
+
+    fn restore_after_edit(&mut self) {
+        if let Some(ed) = self.editing.take() {
+            self.restore_stash(ed.stash);
+        }
+    }
+
+    fn cancel_task_edit(&mut self) {
+        if self.editing.is_none() {
+            return;
+        }
+        if self.edit_is_dirty() {
+            self.discard_edit_dialog = true;
+            return;
+        }
+        self.finish_cancel_task_edit();
+    }
+
+    fn finish_cancel_task_edit(&mut self) {
+        if self.editing.is_none() {
+            return;
+        }
+        self.restore_after_edit();
+        self.discard_edit_dialog = false;
+        self.task_error_open = None;
+        self.template_menu_open = false;
+        self.notice = None;
+        self.set_status(self.t("status_edit_cancelled").into());
+    }
+
+    fn update_task_snapshot(&mut self) {
+        let Some(ed) = &self.editing else { return };
+        let id = ed.task_id;
+        if self.queue.is_empty() {
+            self.set_notice(NoticeKind::Warn, self.t("mb_no_files_title").into(), self.t("task_enqueue_empty_hint").into());
+            return;
+        }
+        let was_partial = self.tasks.get(id).map(|t| t.state.is_interrupted()).unwrap_or(false);
+        let params = self.now_params();
+        let inputs = self.current_inputs();
+        if !self.tasks.update_snapshot(id, params, inputs) {
+            return;
+        }
+        // A half-finished or completed attempt belongs to the old snapshot;
+        // the edited task starts again from its first input.
+        self.task_results.remove(&id);
+        self.task_flash = Some((id, Instant::now()));
+        let lang = self.lang;
+        let name = self.tasks.get(id).map(|task| Self::task_display_name(task, lang)).unwrap_or_default();
+        let n = self.tasks.index_of(id).map(|i| i + 1).unwrap_or(0);
+        let label = format!("{n:02}");
+        self.restore_after_edit();
+        self.discard_edit_dialog = false;
+        self.task_error_open = None;
+        self.template_menu_open = false;
+        self.notice = None;
+        self.preview_dirty = true;
+        let line = tf(self.lang, "log_task_snapshot_updated", &[("n", &label), ("name", &name)]);
+        self.log(line, LogTone::Accent);
+        if was_partial {
+            self.log(self.t("edit_restart_warning").to_string(), LogTone::Dim);
+        }
+        let status = tf(self.lang, "status_task_updated", &[("n", &label)]);
+        self.set_status(status);
+    }
+
+    fn task_failure_defaults(&self, task: &Task, raw: String, reason: FailureReason) -> Vec<FileItem> {
+        task.inputs
+            .iter()
+            .map(|input| {
+                let mut item = FileItem::from_path(input.id, input.path.clone());
+                item.status = RowStatus::Failed { detail: raw.clone(), reason: Some(reason) };
+                item
+            })
+            .collect()
+    }
+
+    fn format_prepare_error(&self, _task: &Task, err: &PrepareError) -> (String, FailureReason) {
+        match err {
+            PrepareError::Empty => ("task has no input files".to_string(), FailureReason::InvalidCombination),
+            PrepareError::MissingSources(paths) => (
+                format!(
+                    "source file is missing or was moved:\n{}",
+                    paths.join("\n")
+                ),
+                FailureReason::SourceMissing,
+            ),
+            PrepareError::OutputDir(dir) => (
+                format!("cannot create or open output directory: {dir}"),
+                FailureReason::OutputUnwritable,
+            ),
+            PrepareError::EncoderUnavailable { codec, key } => (
+                format!("no usable encoder for {codec} (selected backend: {key})"),
+                FailureReason::EncoderUnavailable,
+            ),
+            PrepareError::TrimInRemux(file) => (
+                format!("remux only works on whole files; cannot trim: {file}"),
+                FailureReason::InvalidCombination,
+            ),
+            PrepareError::SubtitleUnsupported { file, subtitle, target } => (
+                format!("subtitle is not supported by the target container: {file} / {subtitle} -> {target}"),
+                FailureReason::SubtitleUnsupported,
+            ),
+        }
+    }
+
+    fn dispatch_next_task(&mut self, ctx: &egui::Context) -> bool {
+        if self.lifecycle != Lifecycle::Running || self.batch.is_some() {
+            return false;
+        }
+        loop {
+            let Some(task_id) = self.tasks.next_runnable().map(|t| t.id) else {
+                return false;
+            };
+            let Some(task) = self.tasks.get(task_id).cloned() else { return false };
+            let pending: Vec<TaskInput> = self.tasks.pending_inputs(task_id).into_iter().cloned().collect();
+            if pending.is_empty() {
+                // Everything was already finished before a Stop landed (or a
+                // stored result covers every input): settle the task in place
+                // instead of picking it again on the next dispatch.
+                let stored = self.task_results.remove(&task_id).unwrap_or_default();
+                let results: Vec<FileItem> = task
+                    .inputs
+                    .iter()
+                    .map(|i| {
+                        if let Some(done) = stored.iter().find(|f| f.id == i.id) {
+                            return done.clone();
+                        }
+                        let mut f = FileItem::from_path(i.id, i.path.clone());
+                        f.status = RowStatus::Done { final_path: String::new() };
+                        f
+                    })
+                    .collect();
+                let done = results.iter().filter(|f| matches!(f.status, RowStatus::Done { .. })).count();
+                let failed = results.iter().filter(|f| matches!(f.status, RowStatus::Failed { .. })).count();
+                self.task_results.insert(task_id, results);
+                self.tasks.mark_completed(task_id, done, failed);
+                continue;
+            }
+            let run_task = Task {
+                id: task.id,
+                params: task.params.clone(),
+                inputs: pending.clone(),
+                checked: task.checked,
+                state: TaskState::Queued,
+            };
+            let batch_id = self.next_batch_id;
+            self.next_batch_id += 1;
+            match prepare_batch(batch_id, &self.ffmpeg_cmd, &run_task, self.concurrency.clamp(1, 16) as usize) {
+                Ok(prepared) => {
+                    let total = prepared.total();
+                    let item_ids = prepared.item_ids.clone();
+                    let job = prepared.job;
+                    let backend_static = backend_by_key(&job.backend_key)
+                        .map(|b| b.key)
+                        .unwrap_or_else(|| first_backend_for(job.template.video).key);
+                    let template = job.template;
+                    let quality = job.quality;
+                    let prores_profile = job.prores_profile;
+                    let resolution = job.resolution;
+                    let file_name_mode = job.file_name_mode;
+                    let output_content = job.output_content;
+                    let audio_format = job.audio_format;
+                    let remux_only = job.remux_only;
+                    let finals = job.finals.clone();
+                    self.log_task_start(&task, &job, total);
+                    let (control, rx) = worker::spawn_batch(job);
+                    self.worker_rx = Some(rx);
+                    self.tasks.set_state(task_id, TaskState::Running);
+                    self.active_items = pending
+                        .iter()
+                        .enumerate()
+                        .map(|(idx, i)| {
+                            let mut item = FileItem::from_path(i.id, i.path.clone());
+                            item.planned = finals.get(idx).cloned();
+                            item.status = RowStatus::Pending;
+                            item
+                        })
+                        .collect();
+                    self.batch = Some(BatchRun {
+                        id: batch_id,
+                        task_id,
+                        control: Some(control),
+                        active_elapsed: 0.0,
+                        active_since: Some(Instant::now()),
+                        phase: BatchPhase::Running,
+                        backend_key: backend_static,
+                        template,
+                        quality,
+                        prores_profile,
+                        resolution,
+                        file_name_mode,
+                        output_content,
+                        audio_format,
+                        remux_only,
+                        item_ids,
+                        total,
+                        finished: 0,
+                        succeeded: 0,
+                        failed: 0,
+                        fractions: vec![0.0; total],
+                        displayed: vec![0.0; total],
+                        stopping: false,
+                    });
+                    self.scroll_to_idx = Some(0);
+                    ctx.request_repaint();
+                    return true;
+                }
+                Err(err) => {
+                    let (raw, reason) = self.format_prepare_error(&task, &err);
+                    let line = tf(self.lang, "log_task_preflight_failed", &[("name", &Self::task_display_name(&task, self.lang)), ("err", &raw)]);
+                    self.log(line, LogTone::Bad);
+                    // Only the inputs still pending in this attempt fail; files
+                    // already published by an earlier portion keep their results.
+                    let files = self.task_failure_defaults(&run_task, raw, reason);
+                    if let Some(info) = &mut self.run_info {
+                        info.failed_files += files.len();
+                        info.finished_tasks += 1;
+                    }
+                    self.store_task_results(task_id, files);
+                    let (done, failed) = self
+                        .task_results
+                        .get(&task_id)
+                        .map(|stored| {
+                            let done = stored.iter().filter(|f| matches!(f.status, RowStatus::Done { .. })).count();
+                            let failed = stored.iter().filter(|f| matches!(f.status, RowStatus::Failed { .. })).count();
+                            (done, failed)
+                        })
+                        .unwrap_or((0, 0));
+                    self.tasks.mark_completed(task_id, done, failed);
+                    continue;
+                }
+            }
+        }
+    }
+
+    fn log_task_start(&mut self, task: &Task, job: &BatchJob, total: usize) {
+        let lang = self.lang;
+        let params = &task.params;
+        let remux_only = job.remux_only;
+        let output_content = job.output_content;
+        let audio_format = job.audio_format;
+        let template = job.template;
+        let concurrency = job.concurrency;
+        let audio_only_now = output_content == OutputContent::AudioOnly;
+        let grade = if remux_only {
+            tr(lang, "remux_log_detail").to_string()
+        } else if audio_only_now && matches!(audio_format, AudioFormat::Flac | AudioFormat::Wav) {
+            tr(lang, "lossless_grade").to_string()
+        } else if template.video == VideoCodec::ProRes && !audio_only_now {
+            job.prores_profile.display().to_string()
+        } else {
+            tr(lang, params.quality.label_key()).to_string()
+        };
+        let rlabel = if remux_only || audio_only_now {
+            "—".to_string()
+        } else {
+            tr(lang, job.resolution.label_key()).to_string()
+        };
+        let label_now = if remux_only {
+            tr(lang, "remux_log_label").to_string()
+        } else if audio_only_now {
+            tr(lang, "audio_log_label").to_string()
+        } else {
+            backend_by_key(job.backend_key.as_str()).map(|b| b.label.to_string()).unwrap_or_else(|| "?".into())
+        };
+        let audio_target = format!("{} {}", audio_format.display(), tr(lang, "content_audio_only"));
+        let target = if audio_only_now { audio_target } else { template.label().to_string() };
+        let start_line = tf(
+            lang,
+            "log_start",
+            &[
+                ("total", &total.to_string()),
+                ("n", &concurrency.to_string()),
+                ("label", &label_now),
+                ("target", &target),
+                ("quality", &grade),
+                ("resolution", &rlabel),
+            ],
+        );
+        self.log(start_line, LogTone::Accent);
+        self.log_output_plan(&job.sources, &job.finals, &job.output_dir);
+        if !remux_only && !audio_only_now && backend_by_key(job.backend_key.as_str()).map(|b| b.codec) == Some("libsvtav1") {
+            let line = tf(lang, "log_cpu_slow", &[]);
+            self.log(line, LogTone::Dim);
+        }
+    }
+
+    /// Settle the task that was running. It always stays in its queue slot:
+    /// a stop keeps it as Interrupted with the unfinished inputs pending, and
+    /// a natural finish marks it Completed in place. Per-file outcomes are
+    /// accumulated here so a resumed task keeps the files it already
+    /// published or failed before the stop.
+    fn archive_active_task(&mut self, task_id: u64, stopped: bool) {
+        if self.tasks.get(task_id).is_none() {
+            self.active_items.clear();
+            return;
+        }
+        let items = std::mem::take(&mut self.active_items);
+        if stopped {
+            let (finished, _unfinished): (Vec<FileItem>, Vec<FileItem>) = items
+                .into_iter()
+                .partition(|f| matches!(f.status, RowStatus::Done { .. } | RowStatus::Failed { .. }));
+            let ids: Vec<u64> = finished.iter().map(|f| f.id).collect();
+            self.tasks.mark_interrupted(task_id, ids);
+            if !finished.is_empty() {
+                self.store_task_results(task_id, finished);
+            }
+        } else {
+            let current: Vec<FileItem> = items
+                .into_iter()
+                .map(|mut f| {
+                    if matches!(f.status, RowStatus::Pending | RowStatus::Running { .. }) {
+                        f.status = RowStatus::Failed {
+                            detail: "task ended without a result for this file".to_string(),
+                            reason: Some(FailureReason::Unknown),
+                        };
+                    }
+                    f
+                })
+                .collect();
+            self.store_task_results(task_id, current);
+            let (done, failed) = self
+                .task_results
+                .get(&task_id)
+                .map(|files| {
+                    let done = files.iter().filter(|f| matches!(f.status, RowStatus::Done { .. })).count();
+                    let failed = files.iter().filter(|f| matches!(f.status, RowStatus::Failed { .. })).count();
+                    (done, failed)
+                })
+                .unwrap_or((0, 0));
+            self.tasks.mark_completed(task_id, done, failed);
+        }
+    }
+
+    /// Add finished file outcomes to a task's stored results, keeping the
+    /// task's own input order so summaries and the first reported failure are
+    /// stable when a resumed task has finished files from both portions.
+    fn store_task_results(&mut self, task_id: u64, files: Vec<FileItem>) {
+        if files.is_empty() {
+            return;
+        }
+        let entry = self.task_results.entry(task_id).or_default();
+        for file in files {
+            if let Some(existing) = entry.iter_mut().find(|f| f.id == file.id) {
+                *existing = file;
+            } else {
+                entry.push(file);
+            }
+        }
+        if let Some(task) = self.tasks.get(task_id) {
+            let order: HashMap<ItemId, usize> = task.inputs.iter().enumerate().map(|(i, input)| (input.id, i)).collect();
+            entry.sort_by_key(|f| order.get(&f.id).copied().unwrap_or(usize::MAX));
+        }
+    }
+
+    fn finish_run(&mut self, ctx: &egui::Context, stopped: bool) {
+        self.lifecycle = Lifecycle::Stopped;
+        let info = self.run_info.take();
+        let (done, failed, elapsed) = info
+            .map(|i| {
+                let elapsed = i.elapsed
+                    + i.active_since.map(|t| t.elapsed().as_secs_f64()).unwrap_or(0.0);
+                (i.done_files, i.failed_files, elapsed)
+            })
+            .unwrap_or((0, 0, 0.0));
+        let total = done + failed;
+        self.completion = Some(Completion { stopped, done, failed, total, elapsed });
+        self.set_status(self.t(if stopped { "stopped_by_user" } else { "done" }).into());
+        self.batch = None;
+        self.worker_rx = None;
+        self.active_items.clear();
+        self.save_now();
+        ctx.request_repaint();
+        if self.exit_after_stop {
+            self.exit_after_stop = false;
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
     }
 
     /// Sources that still belong to unfinished work: pending rows, running
@@ -1043,11 +1898,15 @@ impl ConverterApp {
         }
     }
 
-    /// Look up a task by its stable id across both lists. Finished rows are
-    /// moved to `completed` straight away, yet the footer still needs their
-    /// final status (a failure must not count as completed work).
+    /// Look up a file by its stable id across the draft, the live batch and
+    /// stored task outcomes. The footer needs finished rows' final status (a
+    /// failure must not count as completed work).
     fn find_item(&self, id: ItemId) -> Option<&FileItem> {
-        self.queue.iter().chain(self.completed.iter()).find(|f| f.id == id)
+        self.queue
+            .iter()
+            .chain(self.active_items.iter())
+            .chain(self.task_results.values().flat_map(|files| files.iter()))
+            .find(|f| f.id == id)
     }
 
     fn set_notice(&mut self, kind: NoticeKind, title: String, body: String) {
@@ -1059,10 +1918,6 @@ impl ConverterApp {
     }
 
     fn add_files_dialog(&mut self) {
-        if self.is_busy() {
-            self.set_notice(NoticeKind::Info, self.t("status_cannot_add").into(), String::new());
-            return;
-        }
         let picked = rfd::FileDialog::new()
             .set_title(self.t("fd_select_videos"))
             .add_filter(self.t("fd_video_files"), &["mp4", "mov", "mkv", "avi", "wmv", "flv", "webm", "m4v", "mts", "m2ts"])
@@ -1080,10 +1935,6 @@ impl ConverterApp {
     }
 
     fn add_folder_dialog(&mut self) {
-        if self.is_busy() {
-            self.set_notice(NoticeKind::Info, self.t("status_cannot_add").into(), String::new());
-            return;
-        }
         let Some(folder) = rfd::FileDialog::new().set_title(self.t("fd_select_folder")).pick_folder() else { return };
         let folder = folder.to_string_lossy().into_owned();
         let videos = videos_in_folder(&folder);
@@ -1096,10 +1947,6 @@ impl ConverterApp {
     }
 
     fn load_list_dialog(&mut self) {
-        if self.is_busy() {
-            self.set_notice(NoticeKind::Info, self.t("status_cannot_add").into(), String::new());
-            return;
-        }
         let Some(path) = rfd::FileDialog::new()
             .set_title(self.t("fd_select_list"))
             .add_filter(self.t("fd_text_files"), &["txt"])
@@ -1147,11 +1994,6 @@ impl ConverterApp {
     }
 
     fn handle_drop(&mut self, paths: Vec<String>) {
-        if self.is_busy() {
-            self.set_status(self.t("status_cannot_add").into());
-            self.set_notice(NoticeKind::Info, self.t("status_cannot_add").into(), String::new());
-            return;
-        }
         let mut total_added = 0usize;
         for raw in paths {
             let path = raw.trim().trim_matches('"').to_string();
@@ -1209,10 +2051,6 @@ impl ConverterApp {
         if self.queue.is_empty() {
             return;
         }
-        if self.is_busy() {
-            self.set_status(self.t("status_cannot_add").into());
-            return;
-        }
         if self.selected.is_empty() {
             self.set_status(self.t("status_nothing_selected").into());
             return;
@@ -1241,10 +2079,6 @@ impl ConverterApp {
     /// "Clear queue" empties only the pending queue. Anything already finished
     /// stays in the completed list as history.
     fn clear_queue(&mut self) {
-        if self.is_busy() {
-            self.set_status(self.t("status_cannot_add").into());
-            return;
-        }
         let ids: Vec<ItemId> = self.queue.iter().map(|f| f.id).collect();
         self.queue.clear();
         self.extras_forget_ids(ids.iter());
@@ -1256,53 +2090,10 @@ impl ConverterApp {
         self.set_status(self.t("status_queue_cleared").into());
     }
 
-    /// "Clear completed" forgets the finished history. Pending rows and the
-    /// files written to disk are left exactly as they are.
-    fn clear_completed(&mut self) {
-        let ids: Vec<ItemId> = self.completed.iter().map(|f| f.id).collect();
-        self.extras_forget_ids(ids.iter());
-        self.completed.clear();
-        self.completion = None;
-        self.set_status(self.t("status_completed_cleared").into());
-    }
-
-    fn remove_completed(&mut self, id: ItemId) {
-        let Some(pos) = self.completed.iter().position(|f| f.id == id) else { return };
-        self.completed.remove(pos);
-        self.extras.remove(&id);
-        self.completion = None;
-        self.set_status(self.t("status_completed_removed").into());
-    }
-
-    /// Retry a failed attempt: it becomes a waiting task again. Successes are
-    /// never requeued automatically or by accident, only failed rows offer it.
-    fn requeue_completed(&mut self, id: ItemId) {
-        if self.is_busy() {
-            self.set_status(self.t("status_cannot_add").into());
-            return;
-        }
-        let Some(pos) = self.completed.iter().position(|f| f.id == id) else { return };
-        if !matches!(self.completed[pos].status, RowStatus::Failed { .. }) {
-            return;
-        }
-        let key = self.completed[pos].path.to_lowercase();
-        if self.queue.iter().any(|q| q.path.to_lowercase() == key) {
-            self.set_status(self.t("status_already_pending").into());
-            return;
-        }
-        let mut item = self.completed.remove(pos);
-        item.status = RowStatus::Pending;
-        item.expanded = false;
-        item.planned = None;
-        self.queue.push(item);
-        self.preview_dirty = true;
-        self.completion = None;
-        let status = tf(self.lang, "status_requeued", &[("n", &self.queue.len().to_string())]);
-        self.set_status(status);
-    }
-
     // ---------------------------------------------------------------- batching
 
+    /// Start the checked tasks in queue order. Only sealed tasks run; an
+    /// un-enqueued draft is called out instead of silently running.
     fn begin_batch(&mut self, ctx: &egui::Context) {
         if self.is_busy() {
             self.set_notice(NoticeKind::Info, self.t("mb_busy_title").into(), self.t("mb_busy_msg").into());
@@ -1312,216 +2103,43 @@ impl ConverterApp {
             self.set_notice(NoticeKind::Info, self.t("finish_dialog_title").into(), self.t("finish_dialog_body").into());
             return;
         }
+        if self.editing.is_some() {
+            self.set_notice(NoticeKind::Info, self.t("editing_banner").into(), self.t("finish_edit_before_start").into());
+            return;
+        }
         if self.is_updating() {
             self.set_notice(NoticeKind::Info, self.t("update_running_title").into(), self.t("update_running_msg").into());
             return;
         }
-        if self.queue.is_empty() {
-            self.set_notice(NoticeKind::Warn, self.t("mb_no_files_title").into(), self.t("mb_no_files_msg").into());
+        if !self.queue.is_empty() {
+            self.set_notice(NoticeKind::Warn, self.t("draft_pending_title").into(), self.t("draft_pending_body").into());
             return;
         }
-        let video = self.template.video;
-        let output_content = self.output_content;
-        let audio_format = self.audio_format;
-        // Audio-only extraction and remux-only never start a video encoder,
-        // so they neither wait for a codec probe nor require a usable GPU/CPU
-        // encoder. The chosen template still supplies the remux container or
-        // (for video modes) the codec.
-        let needs_video_encoder = !self.remux_only && output_content != OutputContent::AudioOnly;
-        let backend_key: &'static str = if needs_video_encoder {
-            if !self.codec_probe_done(video) {
-                // Normally the probe was launched when the template was chosen.
-                // Starting here is a defensive fallback; the notice matches the
-                // existing "Checking encoders…" state.
-                self.start_probing_codec(video, false);
-                self.set_notice(NoticeKind::Info, self.t("probing").into(), String::new());
-                return;
-            }
-            let Some(backend) = self.backend() else {
-                let body = tf(self.lang, "mb_no_encoder_msg", &[("codec", video.display())]);
-                self.set_notice(NoticeKind::Error, self.t("mb_no_encoder_title").into(), body);
-                return;
-            };
-            backend.key
-        } else {
-            // A valid placeholder only; this backend is not launched and is
-            // not shown as the active encoder for these content modes.
-            first_backend_for(video).key
-        };
-        let template = self.template;
-
-        let output_dir = settings::resolve_output_dir(&self.output_text);
-        let output_dir = clean_path(&output_dir);
-        if self.output_text.trim().is_empty() {
-            self.output_text = output_dir.clone();
-            self.preview_dirty = true;
-        }
-        let created = std::fs::create_dir_all(&output_dir).is_ok() && Path::new(&output_dir).is_dir();
-        if !created {
-            let body = tf(self.lang, "mb_output_failed_msg", &[("path", &output_dir)]);
-            self.set_notice(NoticeKind::Error, self.t("mb_output_failed_title").into(), body);
+        if !self.tasks.has_checked_runnable() {
+            self.set_notice(NoticeKind::Warn, self.t("no_tasks_queued_title").into(), self.t("no_tasks_queued_body").into());
             return;
         }
-
-        // Files deleted since they were added would otherwise fail one by one.
-        let missing: Vec<String> = self.queue.iter().filter(|f| !Path::new(&f.path).is_file()).map(|f| f.path.clone()).collect();
-        if !missing.is_empty() {
-            for path in &missing {
-                let line = tf(self.lang, "log_missing_source", &[("path", path)]);
-                self.log(line, LogTone::Dim);
-            }
-            self.queue.retain(|f| Path::new(&f.path).is_file());
-            self.selected.clear();
-            self.focus_idx = None;
-            self.anchor_idx = None;
-            self.preview_dirty = true;
-            let body = tf(self.lang, "mb_missing_source_msg", &[("n", &missing.len().to_string())]);
-            self.set_notice(NoticeKind::Warn, self.t("mb_missing_source_title").into(), body);
-            if self.queue.is_empty() {
-                return;
-            }
-        } else {
-            self.notice = None;
-        }
-
-        self.reset_rows();
-        // Only the pending queue is submitted. Completed and failed rows stay
-        // in the completed list and are never picked up again here.
-        let sources: Vec<String> = self.queue.iter().map(|f| f.path.clone()).collect();
-        let item_ids: Vec<ItemId> = self.queue.iter().map(|f| f.id).collect();
-        // Defensive re-check right before planning: the batch must never use
-        // original names when any of its unfinished sources shares the output
-        // folder. `plan_outputs` enforces the same gate independently.
-        self.enforce_file_name_policy();
-        let file_name_mode = self.effective_file_name_mode();
-        let plan = crate::batch_plan::plan_batch(&sources, &output_dir, file_name_mode, template, output_content, audio_format);
-        let finals: Vec<String> = plan.finals;
-
-        // Per-file choices are snapshotted with the rest of the batch job.
-        let extras: Vec<TaskExtras> = self.queue.iter().map(|f| self.extras.get(&f.id).cloned().unwrap_or_default()).collect();
-        if self.remux_only {
-            let trimmed = self.queue.iter().zip(extras.iter()).find(|(_, e)| e.trim.is_some());
-            if let Some((file, _)) = trimmed {
-                self.set_notice(NoticeKind::Warn, self.t("remux_blocked_title").into(), tf(self.lang, "remux_blocked_trim_batch", &[("name", &file.name)]));
-                return;
-            }
-        }
-        if output_content != OutputContent::AudioOnly {
-            for (file, e) in self.queue.iter().zip(extras.iter()) {
-                if let Some(bad) = e.subtitles.iter().find(|s| !p0::subtitle_supported(s, template.container)) {
-                    let body = tf(self.lang, "mb_subtitle_incompatible_msg", &[("file", &file.name), ("sub", &Path::new(bad).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()), ("target", &template.label())]);
-                    self.set_notice(NoticeKind::Error, self.t("mb_subtitle_incompatible_title").into(), body);
-                    return;
-                }
-            }
-        }
-        for (item, dst) in self.queue.iter_mut().zip(finals.iter()) {
-            item.planned = Some(dst.clone());
-        }
-        self.preview_dirty = false;
-        self.selected.clear();
-        self.focus_idx = None;
-        self.anchor_idx = None;
-
-        let quality = self.quality;
-        let prores_profile = self.prores_profile;
-        let resolution = self.resolution;
-        let remux_only = self.remux_only;
-        let loudness = self.loudness && !remux_only;
-        let concurrency = self.concurrency.clamp(1, 16) as usize;
-        let batch_id = self.next_batch_id;
-        self.next_batch_id += 1;
-        let total = sources.len();
-        let job = BatchJob {
-            batch_id,
-            ffmpeg: self.ffmpeg_cmd.clone(),
-            backend_key: backend_key.to_string(),
-            template,
-            quality,
-            prores_profile,
-            resolution,
-            file_name_mode,
-            concurrency,
-            output_dir: output_dir.clone(),
-            sources: sources.clone(),
-            finals: finals.clone(),
-            output_content,
-            audio_format,
-            remux_only,
-            loudness,
-            extras,
-        };
-        let (control, rx) = worker::spawn_batch(job);
-        self.worker_rx = Some(rx);
-        self.batch = Some(BatchRun {
-            id: batch_id,
-            control: Some(control),
-            active_elapsed: 0.0,
+        self.lifecycle = Lifecycle::Running;
+        self.run_info = Some(RunInfo {
+            finished_tasks: 0,
+            done_files: 0,
+            failed_files: 0,
+            elapsed: 0.0,
             active_since: Some(Instant::now()),
-            phase: BatchPhase::Running,
-            backend_key,
-            template,
-            quality,
-            prores_profile,
-            resolution,
-            file_name_mode,
-            output_content,
-            audio_format,
-            remux_only,
-            item_ids,
-            total,
-            finished: 0,
-            succeeded: 0,
-            failed: 0,
-            fractions: vec![0.0; total],
-            displayed: vec![0.0; total],
-            stopping: false,
         });
         self.completion = None;
         self.has_errors = false;
         self.copied_at = None;
-
-        // Log the run exactly the way 1.0.2 did.
-        let lang = self.lang;
-        let audio_only_now = output_content == OutputContent::AudioOnly;
-        let grade = if remux_only {
-            tr(lang, "remux_log_detail").to_string()
-        } else if audio_only_now && matches!(audio_format, AudioFormat::Flac | AudioFormat::Wav) {
-            tr(lang, "lossless_grade").to_string()
-        } else if template.video == VideoCodec::ProRes && !audio_only_now {
-            prores_profile.display().to_string()
-        } else {
-            tr(lang, quality.label_key()).to_string()
-        };
-        let rlabel = if remux_only || audio_only_now { "—".to_string() } else { tr(lang, resolution.label_key()).to_string() };
-        let label_now = if remux_only {
-            tr(lang, "remux_log_label").to_string()
-        } else if audio_only_now {
-            tr(lang, "audio_log_label").to_string()
-        } else {
-            backend_by_key(backend_key).map(|b| b.label.to_string()).unwrap_or_else(|| "?".into())
-        };
-        let audio_target = format!("{} {}", audio_format.display(), tr(lang, "content_audio_only"));
-        let target = if audio_only_now { audio_target.clone() } else { template.label().to_string() };
-        let start_line = tf(
-            lang,
-            "log_start",
-            &[
-                ("total", &total.to_string()),
-                ("n", &concurrency.to_string()),
-                ("label", &label_now),
-                ("target", &target),
-                ("quality", &grade),
-                ("resolution", &rlabel),
-            ],
-        );
-        self.log(start_line, LogTone::Accent);
-        self.log_output_plan(&sources, &finals, &output_dir);
-        if needs_video_encoder && backend_by_key(backend_key).map(|b| b.codec) == Some("libsvtav1") {
-            let line = tf(lang, "log_cpu_slow", &[]);
-            self.log(line, LogTone::Dim);
+        self.notice = None;
+        self.selected.clear();
+        self.focus_idx = None;
+        self.anchor_idx = None;
+        self.template_menu_open = false;
+        self.task_menu_open = false;
+        self.set_status(self.t("processing_status").into());
+        if !self.dispatch_next_task(ctx) {
+            self.finish_run(ctx, false);
         }
-        self.scroll_to_idx = Some(0);
         ctx.request_repaint();
     }
 
@@ -1543,6 +2161,9 @@ impl ConverterApp {
     /// Whole-batch pause: freeze the live FFmpeg children in place. No
     /// graceful exit, checkpoint flush or restarted encoder is involved.
     fn pause_batch(&mut self, ctx: &egui::Context) {
+        if self.lifecycle != Lifecycle::Running {
+            return;
+        }
         let Some(batch) = &mut self.batch else { return };
         if batch.phase != BatchPhase::Running || batch.stopping {
             return;
@@ -1555,12 +2176,15 @@ impl ConverterApp {
             Ok(()) => {
                 batch.pause_timer();
                 batch.phase = BatchPhase::Paused;
-                // Freeze at what the user currently sees. Any progress lines
-                // already in the pipe are ignored while paused; new ones after
-                // resume update the target again and smoothing catches up.
                 for i in 0..batch.displayed.len() {
                     batch.fractions[i] = batch.displayed[i];
                 }
+                if let Some(info) = &mut self.run_info {
+                    if let Some(t) = info.active_since.take() {
+                        info.elapsed += t.elapsed().as_secs_f64();
+                    }
+                }
+                self.lifecycle = Lifecycle::Paused;
                 let frozen = batch.control.as_ref().map(|c| c.active_pids().len()).unwrap_or(0).to_string();
                 let line = tf(self.lang, "log_pause_complete", &[("n", &frozen)]);
                 self.log(line, LogTone::Normal);
@@ -1577,51 +2201,77 @@ impl ConverterApp {
         ctx.request_repaint();
     }
 
-    /// Stop from the transport. It is always immediate: running or paused
-    /// work is discarded at once, with no confirmation dialog.
+    /// Stop from the transport. It is always immediate and returns the queue to
+    /// the stopped-editable state once the worker acknowledges.
     fn request_stop(&mut self, ctx: &egui::Context) {
         self.stop_batch(ctx);
     }
 
     fn stop_batch(&mut self, ctx: &egui::Context) {
-        let Some(batch) = &mut self.batch else { return };
-        let was_paused = batch.phase == BatchPhase::Paused;
-        if let Some(control) = &batch.control {
-            control.stop();
+        if let Some(batch) = &mut self.batch {
+            let was_paused = batch.phase == BatchPhase::Paused;
+            if let Some(control) = &batch.control {
+                control.stop();
+            }
+            batch.stopping = true;
+            let line = tf(self.lang, if was_paused { "log_paused_discarded" } else { "log_stop_requested" }, &[]);
+            self.set_status(self.t("stopping").into());
+            self.log(line, LogTone::Dim);
+        } else if self.lifecycle != Lifecycle::Stopped {
+            self.finish_run(ctx, true);
         }
-        batch.stopping = true;
-        let line = tf(self.lang, if was_paused { "log_paused_discarded" } else { "log_stop_requested" }, &[]);
-        self.set_status(self.t("stopping").into());
-        self.log(line, LogTone::Dim);
         ctx.request_repaint();
     }
 
     /// Unfreeze the exact encoder processes that pause suspended. No disk
     /// manifest, no respawn and no progress reset.
     fn resume_batch(&mut self, ctx: &egui::Context) {
-        let Some(run) = &mut self.batch else { return };
-        if run.phase != BatchPhase::Paused || run.stopping {
+        if self.lifecycle != Lifecycle::Paused {
             return;
         }
-        let result = match &run.control {
-            Some(control) => control.resume(),
-            None => Err("no live encoder control".to_string()),
-        };
-        match result {
-            Ok(()) => {
-                run.phase = BatchPhase::Running;
-                run.stopping = false;
-                run.resume_timer();
-                self.notice = None;
-                self.completion = None;
-                self.set_status(self.t("processing_status").into());
-                let line = tf(self.lang, "log_resume_requested", &[]);
-                self.log(line, LogTone::Accent);
+        if let Some(run) = &mut self.batch {
+            if run.phase != BatchPhase::Paused || run.stopping {
+                return;
             }
-            Err(err) => {
-                let line = tf(self.lang, "log_resume_failed", &[("err", &err)]);
-                self.log(line.clone(), LogTone::Bad);
-                self.set_notice(NoticeKind::Error, self.t("resume_failed_title").into(), line);
+            let result = match &run.control {
+                Some(control) => control.resume(),
+                None => Err("no live encoder control".to_string()),
+            };
+            match result {
+                Ok(()) => {
+                    run.phase = BatchPhase::Running;
+                    run.stopping = false;
+                    run.resume_timer();
+                    self.lifecycle = Lifecycle::Running;
+                    if let Some(info) = &mut self.run_info {
+                        if info.active_since.is_none() {
+                            info.active_since = Some(Instant::now());
+                        }
+                    }
+                    self.notice = None;
+                    self.completion = None;
+                    self.set_status(self.t("processing_status").into());
+                    let line = tf(self.lang, "log_resume_requested", &[]);
+                    self.log(line, LogTone::Accent);
+                }
+                Err(err) => {
+                    let line = tf(self.lang, "log_resume_failed", &[("err", &err)]);
+                    self.log(line.clone(), LogTone::Bad);
+                    self.set_notice(NoticeKind::Error, self.t("resume_failed_title").into(), line);
+                }
+            }
+        } else {
+            self.lifecycle = Lifecycle::Running;
+            if let Some(info) = &mut self.run_info {
+                if info.active_since.is_none() {
+                    info.active_since = Some(Instant::now());
+                }
+            }
+            self.set_status(self.t("processing_status").into());
+            if !self.dispatch_next_task(ctx) {
+                // No remaining work.
+                let stopped = false;
+                self.finish_run(ctx, stopped);
             }
         }
         ctx.request_repaint();
@@ -1643,8 +2293,12 @@ impl ConverterApp {
                 WorkerEvent::FileStarted { batch_id, idx } => {
                     let Some(batch) = self.batch.as_ref().filter(|b| b.id == batch_id) else { continue };
                     let Some(id) = batch.item_ids.get(idx).copied() else { continue };
-                    let saved_pct = if batch.fractions[idx] > 0.0 { Some(batch.fractions[idx] * 100.0) } else { Some(0.0) };
-                    let Some(file) = self.queue.iter_mut().find(|f| f.id == id) else { continue };
+                    let saved_pct = if batch.fractions.get(idx).copied().unwrap_or(0.0) > 0.0 {
+                        Some(batch.fractions[idx] * 100.0)
+                    } else {
+                        Some(0.0)
+                    };
+                    let Some(file) = self.active_items.iter_mut().find(|f| f.id == id) else { continue };
                     file.status = RowStatus::Running { pct: saved_pct, eta: None, finalizing: false };
                     file.expanded = false;
                     let path = file.path.clone();
@@ -1656,9 +2310,6 @@ impl ConverterApp {
                     if batch.id != batch_id || idx >= batch.fractions.len() {
                         continue;
                     }
-                    // A frozen child can leave a few already-written progress
-                    // lines in the pipe. Discard them while paused so the
-                    // displayed position stays exactly where the user paused.
                     if batch.phase == BatchPhase::Paused {
                         continue;
                     }
@@ -1666,7 +2317,7 @@ impl ConverterApp {
                     if let Some(p) = pct {
                         batch.fractions[idx] = (p / 100.0).clamp(0.0, 1.0);
                     }
-                    let Some(file) = self.queue.iter_mut().find(|f| f.id == id) else { continue };
+                    let Some(file) = self.active_items.iter_mut().find(|f| f.id == id) else { continue };
                     if matches!(file.status, RowStatus::Running { finalizing: true, .. }) {
                         continue;
                     }
@@ -1681,15 +2332,12 @@ impl ConverterApp {
                     if batch.id != batch_id || idx >= batch.fractions.len() {
                         continue;
                     }
-                    // If video finished just as pause was pressed, the worker
-                    // waits at the assembly gate. Show that transition only
-                    // after resume, not as live work behind a paused badge.
                     if batch.phase == BatchPhase::Paused {
                         continue;
                     }
                     let Some(&id) = batch.item_ids.get(idx) else { continue };
                     batch.fractions[idx] = 1.0;
-                    let Some(file) = self.queue.iter_mut().find(|f| f.id == id) else { continue };
+                    let Some(file) = self.active_items.iter_mut().find(|f| f.id == id) else { continue };
                     file.status = RowStatus::Running { pct: Some(100.0), eta: None, finalizing: true };
                     let path = file.path.clone();
                     let container = batch.template.container.display();
@@ -1702,33 +2350,26 @@ impl ConverterApp {
                         continue;
                     }
                     let Some(&id) = batch.item_ids.get(idx) else { continue };
-                    // Finished rows leave the pending queue at once; `id` keeps
-                    // this event attached to the right task regardless of how
-                    // many neighbours have already moved.
-                    let Some(pos) = self.queue.iter().position(|f| f.id == id) else { continue };
-                    let source = self.queue[pos].path.clone();
+                    let Some(pos) = self.active_items.iter().position(|f| f.id == id) else { continue };
+                    let source = self.active_items[pos].path.clone();
                     match outcome {
                         FileOutcome::Done { final_path } => {
                             batch.finished += 1;
                             batch.succeeded += 1;
                             batch.fractions[idx] = 1.0;
                             batch.displayed[idx] = 1.0;
-                            let mut item = self.queue.remove(pos);
-                            item.status = RowStatus::Done { final_path: final_path.clone() };
-                            item.expanded = false;
-                            self.completed.insert(0, item);
-                            self.selected.clear();
-                            self.focus_idx = None;
-                            self.anchor_idx = None;
+                            let file = &mut self.active_items[pos];
+                            file.status = RowStatus::Done { final_path: final_path.clone() };
+                            file.expanded = false;
+                            if let Some(info) = &mut self.run_info {
+                                info.done_files += 1;
+                            }
                             let line = tf(lang, "log_done", &[("path", &final_path)]);
                             self.log(line, LogTone::Good);
                         }
                         FileOutcome::Failed { kind, detail } => {
                             batch.finished += 1;
                             batch.failed += 1;
-                            // A failure is finished, not done: keep it out of the
-                            // progress numerator so the ruler and ETA only measure
-                            // work that can still produce an output.
                             batch.fractions[idx] = 0.0;
                             batch.displayed[idx] = 0.0;
                             let (log_text, row_detail) = match &kind {
@@ -1755,54 +2396,53 @@ impl ConverterApp {
                                 }
                             };
                             let row_detail = if row_detail.trim().is_empty() { source.clone() } else { row_detail };
-                            let mut item = self.queue.remove(pos);
-                            item.status = RowStatus::Failed { detail: row_detail };
-                            item.expanded = false;
-                            self.completed.insert(0, item);
-                            self.selected.clear();
-                            self.focus_idx = None;
-                            self.anchor_idx = None;
+                            let reason = Some(classify_worker_failure(&kind, &row_detail));
+                            let file = &mut self.active_items[pos];
+                            file.status = RowStatus::Failed { detail: row_detail, reason };
+                            file.expanded = false;
+                            if let Some(info) = &mut self.run_info {
+                                info.failed_files += 1;
+                            }
                             self.log(log_text, LogTone::Bad);
                         }
                         FileOutcome::Canceled => {
                             batch.fractions[idx] = 0.0;
                             batch.displayed[idx] = 0.0;
-                            let file = &mut self.queue[pos];
+                            let file = &mut self.active_items[pos];
                             file.status = RowStatus::Pending;
                             file.expanded = false;
                             let line = tf(lang, "log_canceled", &[("path", &source)]);
                             self.log(line, LogTone::Dim);
                         }
-                        }
+                    }
                 }
                 WorkerEvent::AllFinished { batch_id, stopped } => {
                     if self.batch.as_ref().map(|b| b.id) != Some(batch_id) {
                         continue;
                     }
-                    if let Some(mut run) = self.batch.take() {
-                        run.pause_timer();
-                        let elapsed = run.active_elapsed();
-                        let stopped = stopped || run.stopping;
-                        self.completion = Some(Completion {
-                            stopped,
-                            done: run.succeeded,
-                            failed: run.failed,
-                            total: run.total,
-                            elapsed,
-                        });
-                        self.set_status(self.t(if stopped { "stopped_by_user" } else { "done" }).into());
-                        // A failure leaves the error dot on the main header's log
-                        // button. Never pop the log window over the main UI; the
-                        // user opens it when they want to inspect what happened.
-                        run.control.take();
-                    }
+                    let Some(mut run) = self.batch.take() else { continue };
+                    run.pause_timer();
+                    let task_id = run.task_id;
+                    let was_stopped = stopped || run.stopping;
+                    run.control.take();
                     self.worker_rx = None;
-                    self.save_now();
-                    ctx.request_repaint();
-                    if self.exit_after_stop {
-                        self.exit_after_stop = false;
-                        ctx.send_viewport_cmd(ViewportCommand::Close);
+                    if was_stopped {
+                        self.archive_active_task(task_id, true);
+                        self.finish_run(ctx, true);
+                    } else {
+                        self.archive_active_task(task_id, false);
+                        if let Some(info) = &mut self.run_info {
+                            info.finished_tasks += 1;
+                        }
+                        if self.lifecycle == Lifecycle::Running {
+                            if !self.dispatch_next_task(ctx) {
+                                self.finish_run(ctx, false);
+                            }
+                        }
+                        // If the user paused exactly as the task ended, stay
+                        // paused with no active batch; Resume dispatches next.
                     }
+                    ctx.request_repaint();
                 }
             }
         }
@@ -1823,9 +2463,6 @@ impl ConverterApp {
                 self.focus_idx = None;
                 self.anchor_idx = None;
             }
-            Action::ClearCompleted => self.clear_completed(),
-            Action::RemoveCompleted(id) => self.remove_completed(id),
-            Action::RequeueCompleted(id) => self.requeue_completed(id),
             Action::Start => self.begin_batch(ctx),
             Action::Stop => self.request_stop(ctx),
             Action::Pause => self.pause_batch(ctx),
@@ -1880,9 +2517,6 @@ impl ConverterApp {
                 explorer::open_folder(&dir);
             }
             Action::ChooseOutput => {
-                if self.is_busy() {
-                    return;
-                }
                 let current = self.output_text.trim().to_string();
                 let start = if current.is_empty() {
                     self.queue.first().map(|f| f.folder.clone()).unwrap_or_else(settings::default_output_dir)
@@ -1906,9 +2540,6 @@ impl ConverterApp {
                 }
             }
             Action::ResetOutput => {
-                if self.is_busy() {
-                    return;
-                }
                 self.output_text = settings::default_output_dir();
                 self.preview_dirty = true;
                 self.enforce_file_name_policy();
@@ -1941,9 +2572,6 @@ impl ConverterApp {
                 }
                 let previous_codec = self.template.video;
                 self.template = next;
-                // A template chosen now is this session's choice, no longer
-                // merely the one carried over from the last session.
-                self.template_from_last_session = false;
                 self.template_menu_open = false;
                 // Encoder keys are codec-specific. Staying on the same codec
                 // (AV1 MP4 -> AV1 MKV) keeps the chosen backend; switching
@@ -2019,6 +2647,9 @@ impl ConverterApp {
                 ctx.request_repaint();
             }
             Action::StepConcurrency(delta) => {
+                if self.is_busy() {
+                    return;
+                }
                 let next = (self.concurrency + delta).clamp(1, 16);
                 if next != self.concurrency {
                     self.concurrency = next;
@@ -2028,23 +2659,6 @@ impl ConverterApp {
             Action::RevealSource(id) => {
                 if let Some(file) = self.queue.iter().find(|f| f.id == id) {
                     explorer::open_in_explorer(&file.path);
-                }
-            }
-            Action::RevealCompletedSource(id) => {
-                if let Some(file) = self.completed.iter().find(|f| f.id == id) {
-                    explorer::open_in_explorer(&file.path);
-                }
-            }
-            Action::RevealCompletedOutput(id) => {
-                if let Some(FileItem { status: RowStatus::Done { final_path }, .. }) = self.completed.iter().find(|f| f.id == id) {
-                    explorer::open_in_explorer(final_path);
-                }
-            }
-            Action::ToggleCompletedError(id) => {
-                if let Some(file) = self.completed.iter_mut().find(|f| f.id == id) {
-                    if matches!(file.status, RowStatus::Failed { .. }) {
-                        file.expanded = !file.expanded;
-                    }
                 }
             }
             Action::CopyPath(path) => {
@@ -2068,6 +2682,120 @@ impl ConverterApp {
                     self.stop_batch(ctx);
                 } else {
                     ctx.send_viewport_cmd(ViewportCommand::Close);
+                }
+            }
+            Action::SelectTaskKind(kind) => self.select_task_kind(kind),
+            Action::EnqueueTask => self.enqueue_draft_task(),
+            Action::BeginEditTask(id) => self.enter_task_edit(id),
+            Action::UpdateTaskSnapshot => self.update_task_snapshot(),
+            Action::CancelEdit => self.cancel_task_edit(),
+            Action::DiscardEditConfirm => {
+                self.discard_edit_dialog = false;
+                self.finish_cancel_task_edit();
+            }
+            Action::DiscardEditKeep => self.discard_edit_dialog = false,
+            Action::ToggleTaskChecked(id) => {
+                if self.is_busy() {
+                    return;
+                }
+                if let Some(task) = self.tasks.get(id) {
+                    let next = !task.checked;
+                    self.tasks.set_checked(id, next);
+                }
+            }
+            Action::SetAllTasksChecked(checked) => {
+                if self.is_busy() {
+                    return;
+                }
+                let ids: Vec<u64> = self.tasks.tasks().iter().map(|t| t.id).collect();
+                for id in ids {
+                    self.tasks.set_checked(id, checked);
+                }
+            }
+            Action::RemoveTask(id) => {
+                if self.is_busy() {
+                    self.set_status(self.t("task_locked_tip").into());
+                    return;
+                }
+                if self.editing.as_ref().map(|e| e.task_id) == Some(id) {
+                    self.set_status(self.t("task_locked_tip").into());
+                    return;
+                }
+                self.tasks.remove(id);
+                self.task_results.remove(&id);
+                if self.task_error_open == Some(id) {
+                    self.task_error_open = None;
+                }
+            }
+            Action::ClearTasks => {
+                if self.is_busy() {
+                    self.set_status(self.t("task_locked_tip").into());
+                    return;
+                }
+                self.tasks.clear();
+                self.task_results.clear();
+                self.task_error_open = None;
+                if self.editing.is_some() {
+                    self.finish_cancel_task_edit();
+                }
+            }
+            Action::MoveTask(id, to) => {
+                if self.is_busy() {
+                    return;
+                }
+                if self.tasks.move_task(id, to) {
+                    self.task_focus = Some(id);
+                }
+            }
+            Action::MoveTaskBy(id, delta) => {
+                if self.is_busy() {
+                    return;
+                }
+                if let Some(from) = self.tasks.index_of(id) {
+                    let to = (from as i32 + delta).clamp(0, self.tasks.len().saturating_sub(1) as i32) as usize;
+                    if to != from && self.tasks.move_task(id, to) {
+                        self.task_focus = Some(id);
+                        self.scroll_task_to = Some(id);
+                    }
+                }
+            }
+            Action::ToggleDraftCollapsed => {
+                self.draft_collapsed = !self.draft_collapsed;
+            }
+            Action::ToggleTasksCollapsed => {
+                self.tasks_collapsed = !self.tasks_collapsed;
+            }
+            Action::ToggleTaskError(id) => {
+                if self.task_error_open == Some(id) {
+                    self.task_error_open = None;
+                } else if self.task_failed_file(id).is_some() {
+                    self.task_error_open = Some(id);
+                }
+            }
+            Action::RevealTaskSource(id) => {
+                if let Some(task) = self.tasks.get(id) {
+                    if let Some(first) = task.inputs.first() {
+                        explorer::open_in_explorer(&first.path);
+                    }
+                }
+            }
+            Action::RevealTaskOutput(id) => {
+                if let Some(final_path) = self.task_results.get(&id).and_then(|files| {
+                    files.iter().find_map(|f| match &f.status {
+                        RowStatus::Done { final_path } if !final_path.is_empty() => Some(final_path.clone()),
+                        _ => None,
+                    })
+                }) {
+                    explorer::open_in_explorer(&final_path);
+                }
+            }
+            Action::TaskCardDoubleClicked(id) => self.enter_task_edit(id),
+            Action::ToggleTaskMenu => {
+                self.task_menu_open = !self.task_menu_open;
+                if self.task_menu_open {
+                    let kind = self.now_params().kind();
+                    self.task_menu_highlight = TaskKind::AVAILABLE.iter().position(|k| *k == kind).unwrap_or(0);
+                    self.template_menu_open = false;
                 }
             }
         }
@@ -2287,6 +3015,28 @@ impl ConverterApp {
         self.poll_update(ctx);
         self.poll_extraction(ctx);
 
+        // ---- animation clocks (all ease-out, snap when within a pixel).
+        let cs = self.now_params().control_state();
+        self.control_anim.approach(&cs, dt);
+        let thumb_idx = Quality::ALL.iter().position(|q| *q == self.quality).unwrap_or(1) as f32;
+        self.quality_thumb += (thumb_idx - self.quality_thumb) * (1.0 - (-dt * 16.0).exp());
+        let transport_target = if self.lifecycle == Lifecycle::Stopped { 0.0 } else { 1.0 };
+        self.transport_anim += (transport_target - self.transport_anim) * (1.0 - (-dt * 11.0).exp());
+        if (transport_target - self.transport_anim).abs() < 0.002 {
+            self.transport_anim = transport_target;
+        }
+        let now_instant = Instant::now();
+        if let Some((_, at)) = self.task_enter {
+            if at.elapsed() > Duration::from_millis(320) {
+                self.task_enter = None;
+            }
+        }
+        if let Some((_, at)) = self.task_flash {
+            if at.elapsed() > Duration::from_millis(700) {
+                self.task_flash = None;
+            }
+        }
+
         // Smooth the per-file progress so bars glide between ffmpeg reports.
         if let Some(batch) = &mut self.batch {
             // Frozen rows stay exactly where they were; smoothing resumes
@@ -2311,7 +3061,11 @@ impl ConverterApp {
             }
         }
 
-        let had_overlay = self.trim_dialog.is_some() || self.subtitle_dialog.is_some() || self.close_dialog || self.update_needs_poll();
+        let had_overlay = self.trim_dialog.is_some()
+            || self.subtitle_dialog.is_some()
+            || self.close_dialog
+            || self.discard_edit_dialog
+            || self.update_needs_poll();
 
         // Files dropped onto the window. OS drop events bypass widget hit-testing,
         // so ignore them explicitly while a dialog owns the window: a modal must
@@ -2376,6 +3130,9 @@ impl ConverterApp {
         if self.close_dialog {
             self.draw_close_dialog(ctx);
         }
+        if self.discard_edit_dialog {
+            self.draw_discard_edit_dialog(ctx);
+        }
         self.draw_update_dialogs(ctx);
         self.draw_p0_dialogs(ui, ctx, gl);
 
@@ -2423,9 +3180,26 @@ impl ConverterApp {
         // poll still picks up a file that finished naturally just before the
         // freeze so its Completed transition cannot wait for mouse movement.
         let batch_phase = self.batch.as_ref().map(|b| (b.phase, b.stopping));
-        let animating = matches!(batch_phase, Some((BatchPhase::Running, _)) | Some((BatchPhase::Paused, true)));
+        let animating = matches!(batch_phase, Some((BatchPhase::Running, _)) | Some((BatchPhase::Paused, true)))
+            || self.lifecycle == Lifecycle::Running;
         let poll_paused = matches!(batch_phase, Some((BatchPhase::Paused, false)));
-        let needs_clock = animating || self.current_codec_probing() || self.queue.is_empty() || self.close_dialog || self.update_needs_poll() || self.trim_dialog.is_some() || self.extraction_rx.is_some();
+        let anims_running = !self.control_anim.settled(&cs)
+            || (transport_target - self.transport_anim).abs() > 0.002
+            || self.task_enter.is_some()
+            || self.task_flash.is_some()
+            || (thumb_idx - self.quality_thumb).abs() > 0.01;
+        // Idle surfaces stay static: the Add Files button no longer pulses, so
+        // nothing here schedules repaints just because the draft is empty.
+        let needs_clock = animating
+            || anims_running
+            || self.current_codec_probing()
+            || self.close_dialog
+            || self.discard_edit_dialog
+            || self.update_needs_poll()
+            || self.trim_dialog.is_some()
+            || self.extraction_rx.is_some()
+            || self.lifecycle == Lifecycle::Running;
+        let _ = now_instant;
         if needs_clock {
             ctx.request_repaint_after(Duration::from_millis(50));
         } else if poll_paused {
@@ -2577,8 +3351,11 @@ impl ConverterApp {
         let painter = ui.painter().clone();
         painter.rect_filled(rect, CornerRadius::ZERO, p.footer);
         painter.hline(rect.x_range(), rect.top() + 0.5, Stroke::new(1.0, p.line));
-        let top = rect.top();
-        let cy = rect.center().y;
+        let status_h = STATUS_BAR_H;
+        let controls = Rect::from_min_max(rect.min, pos2(rect.max.x, rect.bottom() - status_h));
+        let status_rect = Rect::from_min_max(pos2(rect.left(), controls.bottom()), rect.max);
+        let top = controls.top();
+        let cy = controls.center().y;
         let x0 = rect.left() + PAD_X;
         let right = rect.right() - PAD_X;
 
@@ -2593,63 +3370,65 @@ impl ConverterApp {
         }
         let right_limit = out_rect.left() - 16.0;
 
-        // Transport cluster. Bottom-left always carries the one bright amber
-        // action for this state: Start -> Pause -> Resume. Stop is an adjacent
-        // coral danger control while running or paused.
-        let btn_w = 204.0f32;
+        // Transport cluster: one bright amber button that morphs between Start
+        // (204 px), Pause/Resume (half width) and a coral Stop that slides out.
+        let t = self.transport_anim.clamp(0.0, 1.0);
+        let btn_w = 204.0 + (102.0 - 204.0) * t;
         let btn_h = 48.0f32;
         let btn_rect = Rect::from_center_size(pos2(x0 + btn_w / 2.0, cy), vec2(btn_w, btn_h));
         let btn_font = theme::font(15.0);
         let mut cluster_right = btn_rect.right();
-        let mut show_secondary_stop = false;
-        if let Some(batch) = &self.batch {
-            let stopping = batch.stopping;
-            let phase = batch.phase;
-            if stopping {
-                let (_, clicked) = self.button(ui, btn_rect, Id::new("btn_transport"), tr(lang, "stopping"), Some(Icon::Stop), BtnKind::Danger, false, btn_font, 12);
-                let _ = clicked;
-            } else {
-                match phase {
-                    BatchPhase::Running => {
-                        let (_, clicked) = self.button(ui, btn_rect, Id::new("btn_transport"), tr(lang, "pause_conversion"), Some(Icon::Pause), BtnKind::Primary, true, btn_font.clone(), 12);
-                        if clicked {
-                            actions.push(Action::Pause);
-                        }
-                        show_secondary_stop = true;
-                    }
-                    BatchPhase::Paused => {
-                        let (_, clicked) = self.button(ui, btn_rect, Id::new("btn_transport"), tr(lang, "resume_conversion"), Some(Icon::Play), BtnKind::Primary, true, btn_font.clone(), 12);
-                        if clicked {
-                            actions.push(Action::Resume);
-                        }
-                        show_secondary_stop = true;
+        let stopping = self.batch.as_ref().map(|b| b.stopping).unwrap_or(false);
+        match self.lifecycle {
+            Lifecycle::Stopped => {
+                let can_start = self.editing.is_none()
+                    && self.queue.is_empty()
+                    && self.trim_dialog.is_none()
+                    && self.subtitle_dialog.is_none()
+                    && !self.is_updating()
+                    && self.tasks.has_checked_runnable();
+                let (_, clicked) = self.button(ui, btn_rect, Id::new("btn_transport"), tr(lang, "btn_start"), Some(Icon::Play), BtnKind::Primary, can_start, btn_font, 12);
+                if clicked {
+                    actions.push(Action::Start);
+                }
+            }
+            Lifecycle::Running => {
+                if stopping {
+                    let (_, _) = self.button(ui, btn_rect, Id::new("btn_transport"), tr(lang, "stopping"), Some(Icon::Stop), BtnKind::Primary, false, btn_font, 12);
+                } else {
+                    let (_, clicked) = self.button(ui, btn_rect, Id::new("btn_transport"), tr(lang, "btn_pause"), Some(Icon::Pause), BtnKind::Primary, true, btn_font, 12);
+                    if clicked {
+                        actions.push(Action::Pause);
                     }
                 }
             }
-        } else {
-            let has_files = !self.queue.is_empty() && self.trim_dialog.is_none() && self.subtitle_dialog.is_none();
-            let (_, clicked) = self.button(ui, btn_rect, Id::new("btn_transport"), tr(lang, "start_conversion"), Some(Icon::Play), BtnKind::Primary, has_files, btn_font, 12);
-            if clicked {
-                actions.push(Action::Start);
+            Lifecycle::Paused => {
+                let (_, clicked) = self.button(ui, btn_rect, Id::new("btn_transport"), tr(lang, "btn_resume"), Some(Icon::Play), BtnKind::Primary, true, btn_font, 12);
+                if clicked {
+                    actions.push(Action::Resume);
+                }
             }
         }
-        if show_secondary_stop {
-            let stop_w = 124.0f32;
-            let stop_rect = Rect::from_center_size(pos2(btn_rect.right() + 8.0 + stop_w / 2.0, cy), vec2(stop_w, btn_h));
-            let (_, clicked) = self.button(ui, stop_rect, Id::new("btn_stop_secondary"), tr(lang, "stop_conversion"), Some(Icon::Stop), BtnKind::Danger, true, theme::font(15.0), 12);
-            if clicked {
-                actions.push(Action::Stop);
+        if self.lifecycle != Lifecycle::Stopped && t > 0.02 {
+            let stop_w = 124.0 * t.clamp(0.0, 1.0);
+            let stop_rect = Rect::from_center_size(pos2(btn_rect.right() + 8.0 * t + stop_w / 2.0, cy), vec2(stop_w.max(1.0), btn_h));
+            if stop_w > 30.0 {
+                let label = if stopping { tr(lang, "stopping") } else { tr(lang, "stop_conversion") };
+                let (_, clicked) = self.button(ui, stop_rect, Id::new("btn_stop_secondary"), label, Some(Icon::Stop), BtnKind::Danger, !stopping, theme::font(14.5), 12);
+                if clicked {
+                    actions.push(Action::Stop);
+                }
             }
             cluster_right = stop_rect.right();
         }
 
-        let mid_left = cluster_right + 24.0;
+        let mid_left = cluster_right + 22.0;
         let show_readout = self.batch.is_some() || self.completion.is_some();
-        let readout_w = 178.0f32;
+        let readout_w = 156.0f32;
         let (mid_right, readout_rect) = if show_readout {
-            let rr = Rect::from_min_max(pos2(right_limit - readout_w, top + 12.0), pos2(right_limit, rect.bottom() - 8.0));
-            let mr = rr.left() - 16.0;
-            painter.vline(rr.left() - 8.0, egui::Rangef::new(top + 18.0, rect.bottom() - 18.0), Stroke::new(1.0, p.line));
+            let rr = Rect::from_min_max(pos2(right_limit - readout_w, top + 8.0), pos2(right_limit, controls.bottom() - 6.0));
+            let mr = rr.left() - 14.0;
+            painter.vline(rr.left() - 7.0, egui::Rangef::new(top + 14.0, controls.bottom() - 14.0), Stroke::new(1.0, p.line));
             (mr, Some(rr))
         } else {
             (right_limit, None)
@@ -2657,18 +3436,38 @@ impl ConverterApp {
         let mid_w = (mid_right - mid_left).max(10.0);
 
         if let Some(batch) = &self.batch {
-            let finished = batch.finished;
+            let finished_here = batch.finished;
             let phase = batch.phase;
             let paused = phase == BatchPhase::Paused && !batch.stopping;
+            let task_no = self.run_info.as_ref().map(|i| i.finished_tasks + 1).unwrap_or(1);
+            let remaining = self
+                .tasks
+                .tasks()
+                .iter()
+                .filter(|t| t.checked && !matches!(t.state, TaskState::Running | TaskState::Completed { .. }))
+                .count();
+            let total_tasks = task_no + (remaining + 1).saturating_sub(1);
+            let task = self.tasks.get(batch.task_id);
+            let task_name = task.map(|task| Self::task_display_name(task, lang)).unwrap_or_default();
             let title = if batch.stopping {
                 tr(lang, "stopping").to_string()
             } else if paused {
                 tr(lang, "paused").to_string()
             } else {
-                tf(lang, "processing", &[("done", &finished.to_string()), ("total", &batch.total.to_string())])
+                tf(
+                    lang,
+                    "task_progress_title",
+                    &[
+                        ("task", &task_no.to_string()),
+                        ("tasks", &total_tasks.to_string()),
+                        ("name", &task_name),
+                        ("done", &finished_here.to_string()),
+                        ("total", &batch.total.to_string()),
+                    ],
+                )
             };
             let title_font = theme::font_semibold(13.5);
-            painter.text(pos2(mid_left, top + 23.0), Align2::LEFT_CENTER, &title, title_font.clone(), p.text);
+            painter.text(pos2(mid_left, top + 25.0), Align2::LEFT_CENTER, &title, title_font.clone(), p.text);
             let detail = if batch.remux_only {
                 format!("{} · {}", tr(lang, "remux_log_label"), batch.template.label())
             } else if batch.output_content == OutputContent::AudioOnly {
@@ -2700,11 +3499,8 @@ impl ConverterApp {
             let title_w = painter.layout_no_wrap(title, title_font, Color32::WHITE).size().x;
             let detail_font = theme::font(11.5);
             let detail = self.elide(&painter, &detail, &detail_font, mid_w - title_w - 18.0);
-            painter.text(pos2(mid_right, top + 23.0), Align2::RIGHT_CENTER, detail, detail_font, p.faint);
+            painter.text(pos2(mid_right, top + 25.0), Align2::RIGHT_CENTER, detail, detail_font, p.faint);
 
-            // Failed files are excluded from both sides of the ratio. While
-            // running the displayed fractions glide; when paused they freeze
-            // at the live encoder position shown at the moment of the click.
             let work_total = batch.total.saturating_sub(batch.failed).max(1) as f64;
             let work_done: f64 = batch
                 .displayed
@@ -2723,19 +3519,19 @@ impl ConverterApp {
                 .sum();
             let frac = (work_done / work_total).clamp(0.0, 1.0) as f32;
             let fill_col = if paused { p.muted } else { p.accent };
-            self.draw_ruler(&painter, Rect::from_min_size(pos2(mid_left, top + 41.0), vec2(mid_w, 9.0)), frac, fill_col, false, paused, &p);
+            self.draw_ruler(&painter, Rect::from_min_size(pos2(mid_left, top + 44.0), vec2(mid_w, 9.0)), frac, fill_col, false, paused, &p);
 
             if let Some(rr) = readout_rect {
                 let elapsed = batch.active_elapsed();
                 if paused {
-                    painter.text(pos2(rr.right(), rr.top() + 11.0), Align2::RIGHT_CENTER, tr(lang, "saved_progress"), theme::font(11.5), p.muted);
+                    painter.text(pos2(rr.right(), rr.top() + 10.0), Align2::RIGHT_CENTER, tr(lang, "saved_progress"), theme::font(11.5), p.muted);
                     let shown = format!("{}%", (frac * 100.0).floor() as i64);
-                    painter.text(pos2(rr.right(), rr.top() + 38.0), Align2::RIGHT_CENTER, shown, theme::font_display(28.0), p.text);
+                    painter.text(pos2(rr.right(), rr.top() + 36.0), Align2::RIGHT_CENTER, shown, theme::font_display(26.0), p.text);
                 } else {
                     let eta = if frac > 0.01 { Some((elapsed / frac as f64 - elapsed).max(0.0)) } else { None };
-                    painter.text(pos2(rr.right(), rr.top() + 11.0), Align2::RIGHT_CENTER, tr(lang, "time_left"), theme::font(11.5), p.muted);
+                    painter.text(pos2(rr.right(), rr.top() + 10.0), Align2::RIGHT_CENTER, tr(lang, "time_left"), theme::font(11.5), p.muted);
                     let value = if batch.stopping || frac >= 0.999 { "--".to_string() } else { progress::format_seconds_opt(eta) };
-                    painter.text(pos2(rr.right(), rr.top() + 38.0), Align2::RIGHT_CENTER, value, theme::font_display(28.0), p.accent_text);
+                    painter.text(pos2(rr.right(), rr.top() + 36.0), Align2::RIGHT_CENTER, value, theme::font_display(26.0), p.accent_text);
                 }
             }
         } else if let Some(comp) = &self.completion {
@@ -2759,7 +3555,7 @@ impl ConverterApp {
             };
             let title = tr(lang, title_key);
             let title_font = theme::font_semibold(13.5);
-            let tr_title = painter.text(pos2(mid_left, top + 23.0), Align2::LEFT_CENTER, title, title_font.clone(), title_col);
+            let tr_title = painter.text(pos2(mid_left, top + 25.0), Align2::LEFT_CENTER, title, title_font.clone(), title_col);
             let detail = if comp.stopped {
                 tf(
                     lang,
@@ -2775,11 +3571,8 @@ impl ConverterApp {
             let detail_font = theme::font(12.0);
             let max_w = mid_right - (tr_title.right() + 16.0);
             let detail = self.elide(&painter, &detail, &detail_font, max_w);
-            painter.text(pos2(tr_title.right() + 14.0, top + 23.0), Align2::LEFT_CENTER, detail, detail_font, detail_col);
-            // The finished ruler only counts outputs that were actually kept.
+            painter.text(pos2(tr_title.right() + 14.0, top + 25.0), Align2::LEFT_CENTER, detail, detail_font, detail_col);
             let frac = if comp.total == 0 { 0.0 } else { comp.done as f32 / comp.total as f32 };
-            // Full success stays green; an interrupted or partly failed batch
-            // drops back to amber so a green full bar always means all clear.
             let fill_col = if comp.stopped {
                 p.accent_border
             } else if comp.failed > 0 {
@@ -2787,32 +3580,95 @@ impl ConverterApp {
             } else {
                 p.success
             };
-            self.draw_ruler(&painter, Rect::from_min_size(pos2(mid_left, top + 41.0), vec2(mid_w, 9.0)), frac.clamp(0.0, 1.0), fill_col, true, false, &p);
+            self.draw_ruler(&painter, Rect::from_min_size(pos2(mid_left, top + 44.0), vec2(mid_w, 9.0)), frac.clamp(0.0, 1.0), fill_col, true, false, &p);
             if let Some(rr) = readout_rect {
-                painter.text(pos2(rr.right(), rr.top() + 11.0), Align2::RIGHT_CENTER, tr(lang, "elapsed"), theme::font(11.5), p.muted);
-                painter.text(pos2(rr.right(), rr.top() + 38.0), Align2::RIGHT_CENTER, progress::format_seconds(comp.elapsed), theme::font_display(28.0), p.accent_text);
+                painter.text(pos2(rr.right(), rr.top() + 10.0), Align2::RIGHT_CENTER, tr(lang, "elapsed"), theme::font(11.5), p.muted);
+                painter.text(pos2(rr.right(), rr.top() + 36.0), Align2::RIGHT_CENTER, progress::format_seconds(comp.elapsed), theme::font_display(26.0), p.accent_text);
             }
         } else {
-            // Quiet idle state: what just happened, and where things are going.
             let title = self.status_text.clone();
             let title_font = theme::font_semibold(13.5);
-            let dot_col = if self.queue.is_empty() { p.faint } else { p.accent };
+            let dot_col = if self.tasks.active_len() == 0 && self.queue.is_empty() { p.faint } else { p.accent };
             painter.circle_filled(pos2(mid_left + 4.0, cy - 8.0), 3.5, dot_col);
             painter.text(pos2(mid_left + 16.0, cy - 8.0), Align2::LEFT_CENTER, title, title_font, p.text);
             let sub_font = theme::font(11.5);
-            if self.queue.is_empty() {
-                painter.text(pos2(mid_left + 16.0, cy + 11.0), Align2::LEFT_CENTER, tr(lang, "idle_detail"), sub_font, p.faint);
+            let sub_text = if self.editing.is_some() {
+                tr(lang, "finish_edit_before_start").to_string()
+            } else if !self.queue.is_empty() {
+                tr(lang, "draft_pending_short").to_string()
+            } else if self.tasks.active_len() > 0 {
+                tf(
+                    lang,
+                    "footer_tasks_summary",
+                    &[
+                        ("checked", &self.tasks.checked_count().to_string()),
+                        ("total", &self.tasks.active_len().to_string()),
+                    ],
+                )
             } else {
-                let dir = clean_path(&settings::resolve_output_dir(&self.output_text));
-                let arrow = Rect::from_center_size(pos2(mid_left + 21.0, cy + 11.0), Vec2::splat(11.0));
-                icons::arrow_right(&painter, arrow, p.faint, 1.5);
-                let max_w = right_limit - (mid_left + 34.0);
-                let shown = self.elide_middle(&painter, &dir, &sub_font, max_w);
-                painter.text(pos2(mid_left + 32.0, cy + 11.0), Align2::LEFT_CENTER, shown, sub_font, p.faint);
+                tr(lang, "idle_detail").to_string()
+            };
+            painter.text(pos2(mid_left + 16.0, cy + 11.0), Align2::LEFT_CENTER, sub_text, sub_font, p.faint);
+        }
+
+        // ---- lifecycle status strip (bottom, full width).
+        painter.rect_filled(status_rect, CornerRadius::ZERO, p.well);
+        painter.hline(status_rect.x_range(), status_rect.top() + 0.5, Stroke::new(1.0, p.line));
+        let clip = painter.with_clip_rect(status_rect);
+        let scy = status_rect.center().y;
+        let sx = status_rect.left() + PAD_X;
+        match self.lifecycle {
+            Lifecycle::Running => {
+                // A soft amber light band loops left-to-right inside the strip.
+                let time = ctx.input(|i| i.time) as f32;
+                let cycle = 1.85f32;
+                let phase = (time % cycle) / cycle;
+                let travel = status_rect.width() + 220.0;
+                let head = status_rect.left() - 110.0 + travel * phase;
+                for i in 0..9 {
+                    let band_x = head - i as f32 * 14.0;
+                    let alpha = (1.0 - i as f32 / 9.0) * 0.16;
+                    let band = Rect::from_min_max(
+                        pos2(band_x, status_rect.top() + 1.0),
+                        pos2(band_x + 18.0, status_rect.bottom()),
+                    );
+                    let band = band.intersect(status_rect);
+                    if band.width() > 0.0 {
+                        clip.rect_filled(band, CornerRadius::ZERO, with_alpha(p.accent, alpha));
+                    }
+                }
+                clip.circle_filled(pos2(sx + 4.0, scy), 3.6, p.accent);
+                clip.text(
+                    pos2(sx + 16.0, scy),
+                    Align2::LEFT_CENTER,
+                    tr(lang, "lifecycle_running"),
+                    theme::font_semibold(11.5),
+                    p.accent_text,
+                );
+            }
+            Lifecycle::Paused => {
+                icons::pause(&clip, Rect::from_center_size(pos2(sx + 5.0, scy), Vec2::splat(10.0)), p.muted, 1.2);
+                clip.text(
+                    pos2(sx + 16.0, scy),
+                    Align2::LEFT_CENTER,
+                    tr(lang, "lifecycle_paused"),
+                    theme::font_semibold(11.5),
+                    p.muted,
+                );
+            }
+            Lifecycle::Stopped => {
+                clip.circle_stroke(pos2(sx + 4.0, scy), 3.4, Stroke::new(1.2, p.faint));
+                clip.text(
+                    pos2(sx + 16.0, scy),
+                    Align2::LEFT_CENTER,
+                    tr(lang, "lifecycle_stopped"),
+                    theme::font_semibold(11.5),
+                    p.muted,
+                );
             }
         }
-        let _ = ctx;
     }
+
 
     /// The signature instrument: a darkroom timer scale. Amber fill for live
     /// work, graduated ticks below, and a paper-white cursor riding the edge.
@@ -2860,6 +3716,43 @@ impl ConverterApp {
         let mcol = if complete { p.text } else { p.text };
         painter.line_segment([pos2(mx, track.top() - 4.0), pos2(mx, track.bottom() + 8.0)], Stroke::new(1.6, mcol));
         painter.circle_filled(pos2(mx, track.top() - 4.0), 2.2, mcol);
+    }
+
+    fn draw_discard_edit_dialog(&mut self, ctx: &egui::Context) {
+        let p = self.pal.clone();
+        let title = self.t("discard_edit_title").to_string();
+        let msg = self.t("discard_edit_msg").to_string();
+        let discard = self.t("discard_edit_confirm").to_string();
+        let keep = self.t("discard_edit_keep").to_string();
+        let mut result: Option<bool> = None;
+        egui::Window::new(RichText::new(title).font(theme::font_semibold(16.0)).color(p.text))
+            .collapsible(false)
+            .resizable(false)
+            .movable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .fixed_size([430.0, 170.0])
+            .show(ctx, |ui| {
+                ui.add_space(6.0);
+                ui.label(RichText::new(msg).font(theme::font(13.0)).color(p.muted));
+                ui.add_space(16.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(egui::Button::new(RichText::new(discard).font(theme::font_semibold(13.0)).color(p.danger)).fill(p.danger_tint).stroke(Stroke::new(1.0, p.danger_border))).clicked() {
+                        result = Some(true);
+                    }
+                    ui.add_space(6.0);
+                    if ui.add(egui::Button::new(RichText::new(keep).font(theme::font_semibold(13.0)).color(p.text)).fill(p.raised).stroke(Stroke::new(1.0, p.line_strong))).clicked() {
+                        result = Some(false);
+                    }
+                });
+            });
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            result = Some(false);
+        }
+        match result {
+            Some(true) => self.apply_action(Action::DiscardEditConfirm, ctx),
+            Some(false) => self.apply_action(Action::DiscardEditKeep, ctx),
+            None => {}
+        }
     }
 
     fn draw_close_dialog(&mut self, ctx: &egui::Context) {
@@ -3088,6 +3981,546 @@ mod log_format_tests {
         assert_eq!(clock_stamp(23, 59, 58), "23:59:58");
         let entry = LogLine { stamp: clock_stamp(9, 7, 3), text: "失败: C:\\视频\\a.mp4\nsecond line".into(), tone: LogTone::Bad };
         assert_eq!(entry.plain(), "[09:07:03] 失败: C:\\视频\\a.mp4\nsecond line");
+    }
+}
+
+#[cfg(test)]
+mod task_ui_state_tests {
+    use super::*;
+    use crate::formats::{template_by_id, ProResProfile};
+    use crate::p0::FrameRange;
+    use serde_json::Map;
+
+    fn test_app() -> ConverterApp {
+        let mut app = ConverterApp::from_saved(
+            settings::SavedState::from_map(&Map::new()),
+            String::new(),
+            FfmpegSource::Missing,
+            None,
+            Lang::En,
+            ThemeKind::Dark,
+        );
+        // Pretend every codec has already been probed so snapshot editing
+        // never spawns a background ffmpeg probe from a unit test.
+        app.probe_done = VideoCodec::ALL.to_vec();
+        app.availability = ALL_BACKENDS.iter().map(|b| (b.key, ProbeState::Available)).collect();
+        app.template = template_by_id("h264-mp4").unwrap();
+        app.selected_backend = Some("h264_cpu");
+        app.output_text = "H:/anque-task-tests/out".to_string();
+        app
+    }
+
+    fn push_draft(app: &mut ConverterApp, path: &str) -> ItemId {
+        let id = app.next_item_id;
+        app.next_item_id += 1;
+        app.queue.push(FileItem::from_path(id, path.to_string()));
+        id
+    }
+
+    #[test]
+    fn fresh_launch_keeps_only_preferences_and_ignores_legacy_recipe_settings() {
+        let dir = std::env::temp_dir().join(format!("anque-fresh-launch-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let legacy = serde_json::json!({
+            "output_dir": dir.to_string_lossy(),
+            "concurrency": 4,
+            "language": "ja",
+            "theme": "light",
+            "encoder": "hevc_nvenc",
+            "output_template": "av1-webm",
+            "quality": "high",
+            "resolution": "1080p",
+            "file_name_mode": "random_suffix",
+            "prores_profile": "4444_xq",
+            "output_content": "audio_only",
+            "audio_format": "flac",
+            "remux_only": true,
+            "loudness": true
+        })
+        .as_object()
+        .unwrap()
+        .clone();
+        let saved = settings::SavedState::from_map(&legacy);
+        assert_eq!(saved.concurrency, 4);
+        let app = ConverterApp::from_saved(saved, String::new(), FfmpegSource::Missing, None, Lang::Ja, ThemeKind::Light);
+        // Long-lived preferences survive.
+        assert_eq!(app.output_text, dir.to_string_lossy());
+        assert_eq!(app.concurrency, 4);
+        assert_eq!(app.lang, Lang::Ja);
+        assert_eq!(app.theme, ThemeKind::Light);
+        // Every recipe field of the new-task draft starts at product defaults.
+        assert_eq!(app.template.id, "h264-mp4");
+        assert_eq!(app.quality, Quality::DEFAULT);
+        assert_eq!(app.resolution, Resolution::DEFAULT);
+        assert_eq!(app.file_name_mode, FileNameMode::DEFAULT);
+        assert_eq!(app.prores_profile, ProResProfile::DEFAULT);
+        assert_eq!(app.output_content, OutputContent::DEFAULT);
+        assert_eq!(app.audio_format, AudioFormat::DEFAULT);
+        assert!(!app.remux_only);
+        assert!(!app.loudness);
+        assert_eq!(app.selected_backend, None);
+        assert!(app.queue.is_empty() && app.extras.is_empty());
+        assert!(app.tasks.is_empty() && app.task_results.is_empty() && app.editing.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn enqueue_freezes_a_snapshot_and_clears_the_draft_for_each_task() {
+        let mut app = test_app();
+        let a = push_draft(&mut app, "H:/src/a.mp4");
+        let trim = FrameRange::from_times(0, 9, 0.0, 0.4).unwrap();
+        app.extras.insert(a, TaskExtras { trim: Some(trim), ..Default::default() });
+        app.quality = Quality::High;
+        app.enqueue_draft_task();
+
+        assert!(app.queue.is_empty());
+        assert!(app.extras.is_empty());
+        assert_eq!(app.tasks.len(), 1);
+        let first = app.tasks.tasks()[0].clone();
+        assert_eq!(first.params.quality, Quality::High);
+        assert_eq!(first.params.template.id, "h264-mp4");
+        assert_eq!(first.params.output_dir, clean_path("H:/anque-task-tests/out"));
+        assert_eq!(first.inputs[0].extras.trim, Some(trim));
+        assert!(first.checked);
+        assert_eq!(app.task_enter.map(|(id, _)| id), Some(first.id));
+        // The sidebar stays a draft. Changing it does not mutate task 1.
+        app.queue.push(FileItem::from_path(99, "H:/src/b.mp4".to_string()));
+        app.quality = Quality::Low;
+        app.template = template_by_id("h264-mkv").unwrap();
+        app.enqueue_draft_task();
+
+        assert!(app.queue.is_empty());
+        assert_eq!(app.tasks.len(), 2);
+        let tasks = app.tasks.tasks();
+        assert_eq!(tasks[0].params.quality, Quality::High);
+        assert_eq!(tasks[0].params.template.id, "h264-mp4");
+        assert_eq!(tasks[0].inputs[0].path, "H:/src/a.mp4");
+        assert_eq!(tasks[1].params.quality, Quality::Low);
+        assert_eq!(tasks[1].params.template.id, "h264-mkv");
+        assert_ne!(tasks[0].id, tasks[1].id);
+        assert!(tasks[0].inputs[0].id != tasks[1].inputs[0].id, "input ids are globally unique");
+    }
+
+    #[test]
+    fn snapshot_edit_uses_a_stashed_working_copy_and_restores_the_draft_on_update_and_cancel() {
+        let mut app = test_app();
+        push_draft(&mut app, "H:/src/a.mp4");
+        app.quality = Quality::High;
+        app.enqueue_draft_task();
+        push_draft(&mut app, "H:/src/b.mp4");
+        app.quality = Quality::Low;
+        app.enqueue_draft_task();
+        let first_id = app.tasks.tasks()[0].id;
+        let second_id = app.tasks.tasks()[1].id;
+
+        // Un-enqueued dirty draft that must survive the snapshot edit intact.
+        let c = push_draft(&mut app, "H:/src/c.mp4");
+        let draft_trim = FrameRange::from_times(0, 4, 0.0, 0.2).unwrap();
+        app.extras.insert(c, TaskExtras { trim: Some(draft_trim), ..Default::default() });
+        app.quality = Quality::Medium;
+        app.template = template_by_id("h264-mp4").unwrap();
+
+        app.enter_task_edit(first_id);
+        assert_eq!(app.editing.as_ref().map(|e| e.task_id), Some(first_id));
+        assert!(!app.edit_is_dirty());
+        assert_eq!(app.queue.len(), 1);
+        assert_eq!(app.queue[0].path, "H:/src/a.mp4");
+        assert_eq!(app.quality, Quality::High);
+        assert!(app.extras.get(&app.queue[0].id).and_then(|e| e.trim).is_none());
+
+        // Edit the working copy: params, extras and inputs.
+        app.quality = Quality::Low;
+        app.selected_backend = Some("h264_cpu");
+        let a = app.queue[0].id;
+        app.extras.entry(a).or_default().trim = Some(FrameRange::from_times(0, 9, 0.0, 0.4).unwrap());
+        push_draft(&mut app, "H:/src/d.mp4");
+        assert!(app.edit_is_dirty());
+        // Sealed tasks are untouched while the working copy changes.
+        assert_eq!(app.tasks.get(first_id).unwrap().params.quality, Quality::High);
+        assert_eq!(app.tasks.get(first_id).unwrap().inputs.len(), 1);
+
+        app.update_task_snapshot();
+        assert!(app.editing.is_none());
+        let updated = app.tasks.get(first_id).unwrap();
+        assert_eq!(updated.params.quality, Quality::Low);
+        assert_eq!(updated.inputs.len(), 2);
+        assert_eq!(updated.inputs[1].path, "H:/src/d.mp4");
+        assert!(updated.inputs[0].extras.trim.is_some());
+        assert_eq!(app.tasks.get(second_id).unwrap().params.quality, Quality::Low);
+        // Draft is restored exactly: queue, extras and sidebar values.
+        assert_eq!(app.queue.len(), 1);
+        assert_eq!(app.queue[0].path, "H:/src/c.mp4");
+        assert_eq!(app.extras.get(&c).and_then(|e| e.trim), Some(draft_trim));
+        assert_eq!(app.quality, Quality::Medium);
+        assert_eq!(app.template.id, "h264-mp4");
+        assert_eq!(app.output_text, "H:/anque-task-tests/out");
+
+        // Dirty cancel asks first and leaves both the task and the working
+        // copy alone until confirmed; confirming restores the draft.
+        app.enter_task_edit(second_id);
+        app.quality = Quality::High;
+        push_draft(&mut app, "H:/src/e.mp4");
+        app.cancel_task_edit();
+        assert!(app.discard_edit_dialog);
+        assert!(app.editing.is_some());
+        app.finish_cancel_task_edit();
+        assert!(app.editing.is_none());
+        assert!(!app.discard_edit_dialog);
+        assert_eq!(app.tasks.get(second_id).unwrap().params.quality, Quality::Low);
+        assert_eq!(app.queue.len(), 1);
+        assert_eq!(app.queue[0].path, "H:/src/c.mp4");
+        assert_eq!(app.quality, Quality::Medium);
+    }
+
+    #[test]
+    fn editing_an_interrupted_snapshot_resets_the_whole_task_and_clears_partial_progress() {
+        let mut app = test_app();
+        push_draft(&mut app, "H:/src/a.mp4");
+        push_draft(&mut app, "H:/src/b.mp4");
+        app.enqueue_draft_task();
+        let id = app.tasks.tasks()[0].id;
+        let first_input = app.tasks.tasks()[0].inputs[0].id;
+        // Simulate a stopped run where the first of two files was published.
+        app.tasks.set_state(id, TaskState::Running);
+        app.tasks.mark_interrupted(id, vec![first_input]);
+        assert_eq!(app.tasks.pending_inputs(id).len(), 1);
+        assert!(app.tasks.get(id).unwrap().state.is_interrupted());
+
+        app.enter_task_edit(id);
+        let untouched = app.queue.len();
+        // The editor shows every input of the interrupted task, not just the remainder.
+        assert_eq!(untouched, 2);
+        app.cancel_task_edit();
+        assert!(app.editing.is_none());
+        assert!(app.tasks.get(id).unwrap().state.is_interrupted(), "cancel keeps partial progress");
+
+        app.enter_task_edit(id);
+        app.quality = Quality::High;
+        app.update_task_snapshot();
+        let refreshed = app.tasks.get(id).unwrap();
+        assert_eq!(refreshed.state, TaskState::Queued);
+        assert!(refreshed.state.completed_inputs().is_empty());
+        assert_eq!(app.tasks.pending_inputs(id).len(), 2);
+        assert_eq!(refreshed.params.quality, Quality::High);
+        assert!(app.queue.is_empty(), "draft after update is the restored empty draft");
+    }
+
+    #[test]
+    fn fresh_workspace_expands_only_the_draft_and_enqueue_expands_the_queue() {
+        let mut app = test_app();
+        assert!(!app.draft_collapsed, "a fresh launch opens the draft");
+        assert!(app.tasks_collapsed, "a fresh launch keeps the empty task queue folded");
+        let ctx = egui::Context::default();
+
+        app.apply_action(Action::ToggleDraftCollapsed, &ctx);
+        assert!(app.draft_collapsed, "the draft header can fold the draft list");
+        app.apply_action(Action::ToggleDraftCollapsed, &ctx);
+        assert!(!app.draft_collapsed);
+
+        push_draft(&mut app, "H:/src/a.mp4");
+        app.enqueue_draft_task();
+        assert!(!app.tasks_collapsed, "adding a task unfolds the task queue");
+        assert_eq!(app.tasks.len(), 1);
+
+        app.apply_action(Action::ToggleTasksCollapsed, &ctx);
+        assert!(app.tasks_collapsed, "the task queue header can fold the queue");
+        app.apply_action(Action::ToggleTasksCollapsed, &ctx);
+        assert!(!app.tasks_collapsed);
+    }
+
+    #[test]
+    fn untouched_snapshot_edits_follow_the_next_task_while_modified_ones_stay_put() {
+        let mut app = test_app();
+        push_draft(&mut app, "H:/src/a.mp4");
+        app.quality = Quality::High;
+        app.enqueue_draft_task();
+        push_draft(&mut app, "H:/src/b.mp4");
+        app.quality = Quality::Low;
+        app.enqueue_draft_task();
+        let first = app.tasks.tasks()[0].id;
+        let second = app.tasks.tasks()[1].id;
+
+        // A real, unfinished draft must be preserved by reference while the
+        // clean snapshot is inspected and when the inspection moves on.
+        let c = push_draft(&mut app, "H:/src/c.mp4");
+        let draft_trim = FrameRange::from_times(0, 4, 0.0, 0.2).unwrap();
+        app.extras.entry(c).or_default().trim = Some(draft_trim);
+        app.quality = Quality::Medium;
+
+        app.enter_task_edit(first);
+        assert_eq!(app.editing.as_ref().map(|e| e.task_id), Some(first));
+        assert!(!app.edit_is_dirty());
+        // Unchanged inspection: a second double-click moves to task 2 with no
+        // cancel step, no discard prompt, and no notice stacked on the editor.
+        app.enter_task_edit(second);
+        assert_eq!(app.editing.as_ref().map(|e| e.task_id), Some(second));
+        assert!(!app.edit_is_dirty());
+        assert!(!app.discard_edit_dialog);
+        assert!(app.notice.is_none());
+        assert_eq!(app.quality, Quality::Low);
+        assert_eq!(app.queue.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), vec!["H:/src/b.mp4"]);
+        assert!(app.extras.get(&app.queue[0].id).and_then(|e| e.trim).is_none());
+        assert_eq!(app.editing.as_ref().unwrap().original.inputs[0].path, "H:/src/b.mp4");
+        // Re-selecting the already active snapshot is still a no-op.
+        app.enter_task_edit(second);
+        assert_eq!(app.editing.as_ref().map(|e| e.task_id), Some(second));
+
+        // Cancelling the still-clean session restores the original draft, not
+        // task 1's inputs. Marking clean cancellation must not ask to discard.
+        app.cancel_task_edit();
+        assert!(app.editing.is_none());
+        assert!(!app.discard_edit_dialog);
+        assert_eq!(app.quality, Quality::Medium);
+        assert_eq!(app.queue.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), vec!["H:/src/c.mp4"]);
+        assert_eq!(app.extras.get(&c).and_then(|e| e.trim), Some(draft_trim));
+
+        // Entering across tasks, then editing, makes the session dirty.
+        app.enter_task_edit(first);
+        app.enter_task_edit(second);
+        app.quality = Quality::High;
+        let d = push_draft(&mut app, "H:/src/d.mp4");
+        assert!(app.edit_is_dirty());
+        app.enter_task_edit(first);
+        assert_eq!(app.editing.as_ref().map(|e| e.task_id), Some(second), "a dirty edit keeps its editor");
+        assert!(app.notice.is_none(), "blocked switching adds no banner");
+        assert_eq!(app.quality, Quality::High);
+        assert_eq!(app.queue.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), vec!["H:/src/b.mp4", "H:/src/d.mp4"]);
+        assert_eq!(app.tasks.get(first).unwrap().params.quality, Quality::High, "the other snapshot is untouched");
+        assert_eq!(app.tasks.get(second).unwrap().params.quality, Quality::Low, "dirty work is not saved implicitly");
+        assert_eq!(app.tasks.get(second).unwrap().inputs.len(), 1);
+
+        // Confirmed discard returns to the untouched draft queued before any
+        // snapshot inspection; task 2 never absorbed task 1's inputs.
+        app.cancel_task_edit();
+        assert!(app.discard_edit_dialog);
+        app.finish_cancel_task_edit();
+        assert!(app.editing.is_none());
+        assert_eq!(app.quality, Quality::Medium);
+        assert_eq!(app.queue.iter().map(|f| f.path.as_str()).collect::<Vec<_>>(), vec!["H:/src/c.mp4"]);
+        assert_eq!(app.extras.get(&c).and_then(|e| e.trim), Some(draft_trim));
+        assert!(app.extras.get(&d).is_none());
+        assert_eq!(app.tasks.get(second).unwrap().params.quality, Quality::Low);
+        assert_eq!(app.tasks.get(second).unwrap().inputs.len(), 1);
+    }
+
+    #[test]
+    fn long_first_filename_elides_before_the_intact_extra_file_count() {
+        let app = test_app();
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx, Lang::Zh);
+        theme::install_style(&ctx, ThemeKind::Light);
+        let mut exercised = false;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("task-name-fit-test")));
+            let name_font = theme::font_semibold(13.0);
+            let extra_font = theme::font(12.5);
+            let gap = 7.0f32;
+            let long_first = "001-第1话 工作日①-4K 超清 HEVC-这是一个特别特别长而且包含中英文与数字 mixed Latin characters 的文件名.mp4";
+            let extra = "与额外 153 个文件";
+            let full_w = painter.layout_no_wrap(long_first.to_string(), name_font.clone(), Color32::WHITE).size().x;
+            // Include the narrowest supported layouts down to 280 px of name
+            // column; the count is never the part that gives way.
+            for name_w in [520.0f32, 420.0, 360.0, 320.0, 280.0] {
+                assert!(name_w < full_w, "fixture must be longer than the column");
+                let fit = app.fit_task_name(&painter, long_first, extra, &name_font, &extra_font, gap, name_w);
+                assert!(fit.first.ends_with('…'), "a long first filename shortens with an ellipsis: {:?}", fit.first);
+                assert!(fit.first.chars().count() > 1);
+                assert!(fit.first_w > 0.0);
+                let measured = painter.layout_no_wrap(fit.first.clone(), name_font.clone(), Color32::WHITE).size().x;
+                assert!((measured - fit.first_w).abs() < 0.01, "reserved first-name width matches the drawn ellipsized text");
+                let extra_drawn = painter.layout_no_wrap(extra.to_string(), extra_font.clone(), Color32::WHITE).size().x;
+                assert!((extra_drawn - fit.extra_w).abs() < 0.01, "the full extra-file phrase is reserved verbatim");
+                let used = fit.first_w + gap + extra_drawn;
+                assert!(used <= name_w + 0.01, "name column {name_w}: first {} + gap + count {} = {used} overflows", fit.first_w, extra_drawn);
+            }
+            // Short names are untouched and still sit beside the same count.
+            let fit = app.fit_task_name(&painter, "a.mp4", extra, &name_font, &extra_font, gap, 520.0);
+            assert_eq!(fit.first, "a.mp4");
+            assert_eq!(fit.extra_w, painter.layout_no_wrap(extra.to_string(), extra_font.clone(), Color32::WHITE).size().x);
+            // With no room even for a filename ellipsis, the complete count
+            // stays at the left edge instead of overlapping a cut-off name.
+            let just_room_for_count = fit.extra_w + gap + 1.0;
+            let fit = app.fit_task_name(&painter, long_first, extra, &name_font, &extra_font, gap, just_room_for_count);
+            assert!(fit.first.is_empty());
+            assert_eq!(fit.first_w, 0.0);
+            assert_eq!(fit.extra_w, painter.layout_no_wrap(extra.to_string(), extra_font.clone(), Color32::WHITE).size().x);
+            exercised = true;
+        });
+        // Headless pass: no painter backend consumes the font-atlas upload.
+        output.textures_delta.clear();
+        assert!(exercised, "egui pass ran");
+    }
+
+    #[test]
+    fn multi_file_tasks_name_the_first_file_and_count_only_the_extra_files() {
+        let mut app = test_app();
+        push_draft(&mut app, "H:/src/only.mp4");
+        app.enqueue_draft_task();
+        let single = &app.tasks.tasks()[0];
+        assert_eq!(ConverterApp::task_display_parts(single, Lang::Zh), ("only.mp4".to_string(), None));
+        assert_eq!(ConverterApp::task_display_name(single, Lang::Zh), "only.mp4");
+
+        // 154 inputs = 1 first file + 153 extra files.
+        let first = "001-第1话 工作日①-4K 超清 HEVC.mp4";
+        push_draft(&mut app, &format!("H:/src/{first}"));
+        for i in 1..154 {
+            push_draft(&mut app, &format!("H:/src/episode-{i:03}.mp4"));
+        }
+        app.enqueue_draft_task();
+        let many = &app.tasks.tasks()[1];
+        assert_eq!(many.inputs.len(), 154);
+        assert_eq!(ConverterApp::task_display_parts(many, Lang::Zh), (first.to_string(), Some("与额外 153 个文件".to_string())));
+        assert_eq!(ConverterApp::task_display_name(many, Lang::Zh), format!("{first} 与额外 153 个文件"));
+        assert_eq!(ConverterApp::task_display_parts(many, Lang::En).1.as_deref(), Some("and 153 more file(s)"));
+        assert_eq!(ConverterApp::task_display_parts(many, Lang::Ja).1.as_deref(), Some("と追加 153 ファイル"));
+
+        // Two inputs means exactly one extra file, not two.
+        push_draft(&mut app, "H:/src/first.mkv");
+        push_draft(&mut app, "H:/src/second.mkv");
+        app.enqueue_draft_task();
+        let pair = &app.tasks.tasks()[2];
+        assert_eq!(ConverterApp::task_display_parts(pair, Lang::Zh), ("first.mkv".to_string(), Some("与额外 1 个文件".to_string())));
+    }
+
+    #[test]
+    fn error_details_only_open_for_a_real_failed_file() {
+        let mut app = test_app();
+        push_draft(&mut app, "H:/src/a.mp4");
+        app.enqueue_draft_task();
+        let id = app.tasks.tasks()[0].id;
+        let ctx = egui::Context::default();
+
+        app.apply_action(Action::ToggleTaskError(id), &ctx);
+        assert_eq!(app.task_error_open, None, "a healthy queued task has nothing to open");
+        assert!(app.task_failed_file(id).is_none());
+
+        app.tasks.set_state(id, TaskState::Running);
+        let mut bad = FileItem::from_path(777, "H:/src/bad.mp4".to_string());
+        bad.status = RowStatus::Failed { detail: "encoder failed".into(), reason: Some(FailureReason::Unknown) };
+        app.active_items = vec![bad];
+        assert!(app.task_failed_file(id).is_some());
+        app.apply_action(Action::ToggleTaskError(id), &ctx);
+        assert_eq!(app.task_error_open, Some(id));
+        app.apply_action(Action::ToggleTaskError(id), &ctx);
+        assert_eq!(app.task_error_open, None);
+    }
+
+    #[test]
+    fn finished_task_is_marked_completed_in_its_own_queue_slot() {
+        let mut app = test_app();
+        push_draft(&mut app, "H:/src/a.mp4");
+        push_draft(&mut app, "H:/src/b.mp4");
+        app.enqueue_draft_task();
+        let id = app.tasks.tasks()[0].id;
+        let input_ids: Vec<u64> = app.tasks.tasks()[0].inputs.iter().map(|i| i.id).collect();
+        app.tasks.set_state(id, TaskState::Running);
+        let mut ok = FileItem::from_path(input_ids[0], "H:/src/a.mp4".to_string());
+        ok.status = RowStatus::Done { final_path: "H:/out/a.mp4".to_string() };
+        let mut bad = FileItem::from_path(input_ids[1], "H:/src/b.mp4".to_string());
+        bad.status = RowStatus::Failed { detail: "encoder failed".into(), reason: Some(FailureReason::EncoderFailed) };
+        app.active_items = vec![ok, bad];
+
+        app.archive_active_task(id, false);
+        assert_eq!(app.tasks.len(), 1, "the finished task keeps its slot in the queue");
+        assert_eq!(app.tasks.tasks()[0].id, id);
+        assert_eq!(app.tasks.get(id).unwrap().state, TaskState::Completed { done: 1, failed: 1 });
+        assert!(app.active_items.is_empty());
+        assert_eq!(app.task_results.get(&id).map(Vec::len), Some(2));
+        assert_eq!(app.task_failed_count(id, false), 1);
+        assert!(matches!(app.task_failed_file(id).unwrap().status, RowStatus::Failed { .. }));
+        assert_eq!(app.tasks.checked_count(), 0, "completed work is no longer selectable for another Start");
+        assert!(!app.tasks.has_checked_runnable());
+        assert!(app.tasks.next_runnable().is_none(), "a later Start must not run the finished task again");
+
+        // Its stored failure remains expandable in place, with no ledger involved.
+        let ctx = egui::Context::default();
+        app.apply_action(Action::ToggleTaskError(id), &ctx);
+        assert_eq!(app.task_error_open, Some(id));
+        app.apply_action(Action::ToggleTaskError(id), &ctx);
+        assert_eq!(app.task_error_open, None);
+
+        // A new task runs alone; the completed card stays where it was.
+        let c = push_draft(&mut app, "H:/src/c.mp4");
+        app.enqueue_draft_task();
+        let second = app.tasks.tasks()[1].id;
+        assert_eq!(app.tasks.tasks().iter().map(|t| t.id).collect::<Vec<_>>(), vec![id, second]);
+        assert_eq!(app.tasks.next_runnable().unwrap().id, second);
+        assert_eq!(app.tasks.checked_count(), 1);
+        let _ = c;
+
+        // Editing the finished snapshot explicitly requeues the whole task for a rerun.
+        app.enter_task_edit(id);
+        assert_eq!(app.editing.as_ref().map(|e| e.task_id), Some(id));
+        app.quality = Quality::High;
+        app.update_task_snapshot();
+        assert_eq!(app.tasks.get(id).unwrap().state, TaskState::Queued);
+        assert!(app.task_results.get(&id).is_none(), "old outcomes never leak into the rerun");
+        assert_eq!(app.tasks.next_runnable().unwrap().id, id);
+    }
+
+    #[test]
+    fn stopped_partial_results_are_kept_and_merged_when_the_task_finishes_later() {
+        let mut app = test_app();
+        push_draft(&mut app, "H:/src/a.mp4");
+        push_draft(&mut app, "H:/src/b.mp4");
+        app.enqueue_draft_task();
+        let id = app.tasks.tasks()[0].id;
+        let input_ids: Vec<u64> = app.tasks.tasks()[0].inputs.iter().map(|i| i.id).collect();
+
+        // First portion: B (second in input order) finishes before Stop; A is unfinished.
+        app.tasks.set_state(id, TaskState::Running);
+        let mut b = FileItem::from_path(input_ids[1], "H:/src/b.mp4".to_string());
+        b.status = RowStatus::Done { final_path: "H:/out/b.mp4".to_string() };
+        let a_pending = FileItem::from_path(input_ids[0], "H:/src/a.mp4".to_string());
+        app.active_items = vec![a_pending, b];
+        app.archive_active_task(id, true);
+        assert_eq!(app.tasks.tasks()[0].id, id, "an interrupted task stays in place");
+        assert_eq!(app.tasks.get(id).unwrap().state, TaskState::Interrupted { completed_inputs: vec![input_ids[1]] });
+        assert_eq!(app.task_results.get(&id).map(|v| v.len()), Some(1), "only the finished portion is recorded");
+        assert_eq!(app.tasks.pending_inputs(id).iter().map(|i| i.id).collect::<Vec<_>>(), vec![input_ids[0]]);
+        assert_eq!(app.tasks.checked_count(), 1, "the interrupted task still belongs to the next Start");
+
+        // Resume runs only A; finishing merges both portions and marks the card completed.
+        app.tasks.set_state(id, TaskState::Running);
+        let mut a = FileItem::from_path(input_ids[0], "H:/src/a.mp4".to_string());
+        a.status = RowStatus::Done { final_path: "H:/out/a.mp4".to_string() };
+        app.active_items = vec![a];
+        app.archive_active_task(id, false);
+        assert_eq!(app.tasks.tasks()[0].id, id);
+        assert_eq!(app.tasks.get(id).unwrap().state, TaskState::Completed { done: 2, failed: 0 });
+        let stored = app.task_results.get(&id).unwrap();
+        let paths: Vec<&str> = stored.iter().map(|f| f.path.as_str()).collect();
+        assert_eq!(paths, vec!["H:/src/a.mp4", "H:/src/b.mp4"], "merged outcomes follow the task input order");
+        assert!(app.tasks.next_runnable().is_none());
+        assert_eq!(app.task_failed_count(id, false), 0);
+    }
+
+    #[test]
+    fn control_state_animation_transitions_smoothly_instead_of_jumping() {
+        let p = TaskParams {
+            template: template_by_id("h264-mp4").unwrap(),
+            backend_key: "h264_cpu".to_string(),
+            quality: Quality::High,
+            prores_profile: ProResProfile::DEFAULT,
+            resolution: Resolution::Source,
+            file_name_mode: FileNameMode::Original,
+            output_dir: "H:/out".to_string(),
+            output_content: OutputContent::AudioOnly,
+            audio_format: AudioFormat::M4a,
+            remux_only: false,
+            loudness: false,
+        }
+        .normalized();
+        let cs = p.control_state();
+        let mut anim = ControlAnim::new(true);
+        anim.approach(&cs, 1.0 / 60.0);
+        assert!(!anim.settled(&cs), "one frame must not snap to the target");
+        assert!(anim.video_encoder < 1.0 && anim.video_encoder > 0.38);
+        for _ in 0..40 {
+            anim.approach(&cs, 1.0 / 60.0);
+        }
+        assert!(anim.settled(&cs), "the ~200 ms transition converges quickly");
     }
 }
 

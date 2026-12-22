@@ -15,7 +15,7 @@ use serde_json::{json, Map, Value};
 
 use crate::ffmpeg;
 use crate::formats::{
-    backend_by_key, backends_for, first_backend_for, template_by_id, FileNameMode, OutputTemplate, ProResProfile, Quality,
+    backend_by_key, backends_for, default_template, first_backend_for, template_by_id, FileNameMode, OutputTemplate, ProResProfile, Quality,
     Resolution, VideoCodec,
 };
 use crate::i18n::{tf, tr, Lang};
@@ -23,6 +23,11 @@ use crate::naming;
 use crate::p0::{self, AudioFormat, FrameRange, OutputContent, TaskExtras};
 use crate::settings::{self, SavedState, SettingsRecord};
 use crate::subtitles;
+use crate::task_exec::{prepare_batch, PrepareError};
+use crate::task_model::{
+    classify_worker_failure, classify_failure, FailureReason, FailureReport, Lifecycle, Task, TaskInput, TaskKind,
+    TaskParams, TaskQueue, TaskState,
+};
 use crate::theme::ThemeKind;
 use crate::worker::{BatchControl, FailKind, FileOutcome, WorkerEvent};
 
@@ -118,11 +123,36 @@ struct QueueItem {
 #[derive(Clone, Debug)]
 struct CompletedItem {
     id: u64,
+    task_id: Option<u64>,
     path: String,
     failed: bool,
     final_path: Option<String>,
     sidecar_path: Option<String>,
     detail: Option<String>,
+    error: Option<Value>,
+}
+
+/// Draft values stashed while a sealed task snapshot is being edited.
+struct SessionStash {
+    queue: Vec<QueueItem>,
+    extras: HashMap<u64, TaskExtras>,
+    output_dir: String,
+    template: &'static OutputTemplate,
+    quality: Quality,
+    prores_profile: ProResProfile,
+    resolution: Resolution,
+    file_name_mode: FileNameMode,
+    output_content: OutputContent,
+    audio_format: AudioFormat,
+    remux_only: bool,
+    loudness: bool,
+    selected_backend: Option<&'static str>,
+}
+
+struct SessionEdit {
+    task_id: u64,
+    original: Task,
+    stash: SessionStash,
 }
 
 #[derive(Clone, Debug)]
@@ -134,11 +164,24 @@ struct BatchItemView {
     final_path: Option<String>,
     sidecar_path: Option<String>,
     detail: Option<String>,
+    error: Option<Value>,
+}
+
+fn failure_json(lang: Lang, reason: FailureReason, raw: &str) -> Value {
+    json!({
+        "reason_key": reason.human_key(),
+        "reason": format!("{reason:?}"),
+        "human": tr(lang, reason.human_key()),
+        "suggestion": tr(lang, reason.suggestion_key()),
+        "raw": raw,
+    })
 }
 
 #[allow(dead_code)]
 struct ActiveBatch {
     batch_id: u64,
+    /// Sealed task this batch belongs to; None for legacy flat-queue batches.
+    task_id: Option<u64>,
     control: Option<BatchControl>,
     rx: Option<Receiver<WorkerEvent>>,
     item_ids: Vec<u64>,
@@ -160,6 +203,8 @@ struct ActiveBatch {
     finals: Vec<String>,
     sidecars: Vec<Option<String>>,
     preexisting_files: HashSet<String>,
+    /// Source path per input id, used when files live inside sealed tasks.
+    source_paths: HashMap<u64, String>,
 }
 
 impl ActiveBatch {
@@ -176,11 +221,13 @@ impl ActiveBatch {
                     "final_path": item.final_path,
                     "sidecar_path": item.sidecar_path,
                     "detail": item.detail,
+                    "error": item.error,
                 })
             })
             .collect();
         json!({
             "batch_id": self.batch_id,
+            "task_id": self.task_id,
             "state": self.state,
             "total": self.total,
             "finished": self.finished,
@@ -466,6 +513,14 @@ pub struct HeadlessSession {
     events: EventRing,
     active: Option<ActiveBatch>,
     last_batch: Option<LastBatch>,
+    tasks: TaskQueue,
+    edit: Option<SessionEdit>,
+    lifecycle: Lifecycle,
+    next_task_input_id: u64,
+    run_id: u64,
+    run_tasks_finished: u64,
+    /// Once any task-queue action is used, `start` only runs checked tasks.
+    task_mode: bool,
 }
 
 impl HeadlessSession {
@@ -484,18 +539,20 @@ impl HeadlessSession {
             ffmpeg,
             ffmpeg_ok: None,
             output_dir,
-            template: saved.output_template,
-            quality: saved.quality,
-            prores_profile: saved.prores_profile,
-            resolution: saved.resolution,
-            file_name_mode: saved.file_name_mode,
+            template: default_template(),
+            // A fresh process starts a fresh default task draft; only
+            // long-lived preferences come from the saved settings file.
+            quality: Quality::DEFAULT,
+            prores_profile: ProResProfile::DEFAULT,
+            resolution: Resolution::DEFAULT,
+            file_name_mode: FileNameMode::DEFAULT,
             concurrency: saved.concurrency,
             language,
             theme,
-            output_content: saved.output_content,
-            audio_format: saved.audio_format,
-            remux_only: saved.remux_only,
-            loudness: saved.loudness,
+            output_content: OutputContent::DEFAULT,
+            audio_format: AudioFormat::DEFAULT,
+            remux_only: false,
+            loudness: false,
             selected_backend: None,
             availability: BTreeMap::new(),
             next_item_id: 1,
@@ -506,27 +563,27 @@ impl HeadlessSession {
             events: EventRing::new(),
             active: None,
             last_batch: None,
+            tasks: TaskQueue::new(1, 100_000),
+            edit: None,
+            lifecycle: Lifecycle::Stopped,
+            next_task_input_id: 100_000,
+            run_id: 0,
+            run_tasks_finished: 0,
+            task_mode: false,
         };
         session.log_event(format!("Test mode ready (API v{API_VERSION})"), "normal");
         Ok(session)
     }
 
     fn persist(&self) {
+        if self.edit.is_some() {
+            return;
+        }
         let rec = SettingsRecord {
             output_dir: &self.output_dir,
             concurrency: self.concurrency,
-            encoder: "",
-            quality: self.quality,
-            resolution: self.resolution,
-            file_name_mode: self.file_name_mode,
-            output_template: self.template.id,
-            prores_profile: self.prores_profile,
             language: self.language.key(),
             theme: self.theme.key(),
-            output_content: self.output_content,
-            audio_format: self.audio_format,
-            remux_only: self.remux_only,
-            loudness: self.loudness,
         };
         let map = rec.to_map();
         let _ = settings::save_settings(&map, &self.config_path);
@@ -555,6 +612,22 @@ impl HeadlessSession {
 
     fn busy(&self) -> bool {
         self.active.is_some()
+    }
+
+    fn task_locked(&self) -> bool {
+        self.active.is_some() || self.lifecycle != Lifecycle::Stopped
+    }
+
+    /// Legacy flat batches keep the old "batch busy" lock for draft edits.
+    /// Task-model runs only lock sealed tasks; the draft stays editable so
+    /// new tasks can be prepared and appended while a run is active.
+    fn draft_locked(&self) -> bool {
+        self.active.as_ref().map(|a| a.task_id.is_none()).unwrap_or(false)
+    }
+
+    fn begin_run(&mut self) {
+        self.run_id += 1;
+        self.run_tasks_finished = 0;
     }
 
     fn filename_blocked(&self) -> bool {
@@ -626,6 +699,181 @@ impl HeadlessSession {
         self.queue.iter().find(|q| q.id == id).map(|q| q.path.clone())
     }
 
+    fn current_task_params(&self) -> TaskParams {
+        let template = self.template;
+        let backend_key = if self.remux_only || self.output_content == OutputContent::AudioOnly {
+            first_backend_for(template.video).key.to_string()
+        } else {
+            self.selected_backend
+                .and_then(backend_by_key)
+                .filter(|b| b.video == template.video)
+                .map(|b| b.key.to_string())
+                .unwrap_or_else(|| first_backend_for(template.video).key.to_string())
+        };
+        TaskParams {
+            template,
+            backend_key,
+            quality: self.quality,
+            prores_profile: self.prores_profile,
+            resolution: self.resolution,
+            file_name_mode: self.file_name_mode,
+            output_dir: self.output_dir.clone(),
+            output_content: self.output_content,
+            audio_format: self.audio_format,
+            remux_only: self.remux_only,
+            loudness: self.loudness && !self.remux_only,
+        }
+        .normalized()
+    }
+
+    fn apply_task_params(&mut self, p: &TaskParams) {
+        self.template = p.template;
+        self.quality = p.quality;
+        self.prores_profile = p.prores_profile;
+        self.resolution = p.resolution;
+        self.file_name_mode = p.file_name_mode;
+        self.output_dir = p.output_dir.clone();
+        self.output_content = p.output_content;
+        self.audio_format = p.audio_format;
+        self.remux_only = p.remux_only;
+        self.loudness = p.loudness;
+        self.selected_backend = backend_by_key(&p.backend_key)
+            .filter(|b| b.video == p.template.video)
+            .map(|b| b.key);
+    }
+
+    fn params_json(p: &TaskParams) -> Value {
+        json!({
+            "template": p.template.id,
+            "video_codec": p.template.video.key(),
+            "backend": p.backend_key,
+            "quality": p.quality.key(),
+            "prores_profile": p.prores_profile.key(),
+            "resolution": p.resolution.key(),
+            "file_name_mode": p.file_name_mode.key(),
+            "output_dir": p.output_dir,
+            "output_content": p.output_content.key(),
+            "audio_format": p.audio_format.key(),
+            "remux_only": p.remux_only,
+            "loudness": p.loudness,
+        })
+    }
+
+    fn task_json(&self, task: &Task) -> Value {
+        let state = match &task.state {
+            TaskState::Queued => "queued",
+            TaskState::Running => "running",
+            TaskState::Interrupted { .. } => "interrupted",
+            // The headless queue still moves a finished task into `completed`
+            // and out of `tasks` for API compatibility; the GUI keeps it in
+            // place. Both read the same shared TaskQueue model.
+            TaskState::Completed { .. } => "completed",
+        };
+        let inputs: Vec<Value> = task
+            .inputs
+            .iter()
+            .map(|i| {
+                json!({
+                    "id": i.id,
+                    "path": i.path,
+                    "extras": extras_json(&i.extras),
+                })
+            })
+            .collect();
+        json!({
+            "id": task.id,
+            "kind": task.kind().key(),
+            "kind_label_key": task.kind().label_key(),
+            "checked": task.checked,
+            "state": state,
+            "completed_inputs": task.state.completed_inputs(),
+            "params": Self::params_json(&task.params),
+            "inputs": inputs,
+        })
+    }
+
+    pub fn catalog(&self) -> Value {
+        let templates: Vec<Value> = crate::formats::OUTPUT_TEMPLATES
+            .iter()
+            .map(|t| {
+                json!({
+                    "id": t.id,
+                    "label": t.label(),
+                    "video_codec": t.video.key(),
+                    "container": t.container.key(),
+                    "recommended": t.recommended,
+                })
+            })
+            .collect();
+        let backends: Vec<Value> = crate::formats::ALL_BACKENDS
+            .iter()
+            .map(|b| {
+                json!({
+                    "key": b.key,
+                    "label": b.label,
+                    "video_codec": b.video.key(),
+                    "codec": b.codec,
+                })
+            })
+            .collect();
+        let task_kinds: Vec<Value> = TaskKind::ALL
+            .iter()
+            .map(|k| {
+                json!({
+                    "key": k.key(),
+                    "label_key": k.label_key(),
+                    "available": k.is_available_now(),
+                })
+            })
+            .collect();
+        let mut value = json!({
+            "api_version": API_VERSION,
+            "templates": templates,
+            "backends": backends,
+            "task_kinds": task_kinds,
+            "quality": Quality::ALL.iter().map(|q| q.key()).collect::<Vec<_>>(),
+            "resolution": Resolution::ALL.iter().map(|r| r.key()).collect::<Vec<_>>(),
+            "file_name_mode": FileNameMode::ALL.iter().map(|m| m.key()).collect::<Vec<_>>(),
+            "output_content": OutputContent::ALL.iter().map(|c| c.key()).collect::<Vec<_>>(),
+            "audio_format": AudioFormat::ALL.iter().map(|f| f.key()).collect::<Vec<_>>(),
+            "prores_profile": ProResProfile::ALL.iter().map(|p| p.key()).collect::<Vec<_>>(),
+        });
+        redact_json(&mut value, &self.token);
+        value
+    }
+
+    fn canonical_output_dir(&self, raw: &str) -> Result<String, ApiError> {
+        let raw = raw.trim().to_string();
+        if raw.is_empty() {
+            return Err(ApiError::invalid_argument("path is required"));
+        }
+        let candidate = PathBuf::from(&raw);
+        if !candidate.is_absolute() {
+            return Err(ApiError::invalid_argument("output_dir must be an absolute path"));
+        }
+        if candidate.components().any(|c| matches!(c, Component::ParentDir)) {
+            return Err(ApiError::invalid_argument("output_dir must not contain '..'"));
+        }
+        let mut ancestor = candidate.clone();
+        while !ancestor.exists() {
+            match ancestor.parent() {
+                Some(parent) if parent != ancestor => ancestor = parent.to_path_buf(),
+                _ => break,
+            }
+        }
+        let ancestor_canon = fs::canonicalize(&ancestor)
+            .map_err(|_| ApiError::invalid_argument("output_dir cannot be resolved"))?;
+        if !ancestor_canon.starts_with(&self.output_root) {
+            return Err(ApiError::invalid_argument("output_dir must be inside the test output root"));
+        }
+        fs::create_dir_all(&candidate).map_err(|_| ApiError::invalid_argument("output_dir cannot be created"))?;
+        let canon = fs::canonicalize(&candidate).map_err(|_| ApiError::invalid_argument("output_dir cannot be resolved"))?;
+        if !canon.is_dir() || !canon.starts_with(&self.output_root) {
+            return Err(ApiError::invalid_argument("output_dir must be inside the test output root"));
+        }
+        Ok(display_path(&canon))
+    }
+
     pub fn snapshot(&self) -> Value {
         let settings = json!({
             "template": self.template.id,
@@ -665,22 +913,73 @@ impl HeadlessSession {
             .map(|c| {
                 json!({
                     "id": c.id,
+                    "task_id": c.task_id,
                     "path": c.path,
                     "status": if c.failed { "failed" } else { "done" },
                     "final_path": c.final_path,
                     "sidecar_path": c.sidecar_path,
                     "detail": c.detail,
+                    "error": c.error,
+                })
+            })
+            .collect();
+        let tasks: Vec<Value> = self.tasks.tasks().iter().map(|t| self.task_json(t)).collect();
+        let remaining_checked = self
+            .tasks
+            .tasks()
+            .iter()
+            .filter(|t| t.checked && !self.tasks.pending_inputs(t.id).is_empty())
+            .count() as u64;
+        let active_task_id = self.active.as_ref().and_then(|a| a.task_id);
+        let task_ordinal = active_task_id.map(|_| self.run_tasks_finished + 1);
+        let tasks_total = if self.lifecycle == Lifecycle::Stopped && self.active.is_none() {
+            0
+        } else {
+            self.run_tasks_finished + remaining_checked
+        };
+        let files: Vec<Value> = self
+            .active
+            .as_ref()
+            .and_then(|a| a.to_json().get("items").and_then(|v| v.as_array().cloned()))
+            .unwrap_or_default();
+        let errors: Vec<Value> = self
+            .completed
+            .iter()
+            .filter(|c| c.failed)
+            .map(|c| {
+                json!({
+                    "task_id": c.task_id,
+                    "file_id": c.id,
+                    "path": c.path,
+                    "error": c.error,
                 })
             })
             .collect();
         let mut value = json!({
             "api_version": API_VERSION,
             "settings": settings,
+            "draft": {
+                "settings": settings,
+                "queue": queue,
+            },
             "availability": Value::Object(availability),
             "queue": queue,
             "completed": completed,
+            "errors": errors,
             "batch": self.active.as_ref().map(|a| a.to_json()).unwrap_or(Value::Null),
             "last_batch": self.last_batch.as_ref().map(|b| b.to_json()).unwrap_or(Value::Null),
+            "tasks": tasks,
+            "run": {
+                "run_id": if self.run_id == 0 { Value::Null } else { json!(self.run_id) },
+                "lifecycle": self.lifecycle.key(),
+                "active_task_id": active_task_id,
+                "task_ordinal": task_ordinal,
+                "tasks_total": tasks_total,
+                "tasks_finished": self.run_tasks_finished,
+                "files": files,
+                "edit_task_id": self.edit.as_ref().map(|e| e.task_id),
+            },
+            "edit_task_id": self.edit.as_ref().map(|e| e.task_id),
         });
         redact_json(&mut value, &self.token);
         value
@@ -892,10 +1191,12 @@ impl HeadlessSession {
                 final_path: None,
                 sidecar_path: None,
                 detail: None,
+                error: None,
             })
             .collect();
         self.active = Some(ActiveBatch {
             batch_id,
+            task_id: None,
             control: Some(control),
             rx: Some(rx),
             item_ids: item_ids.clone(),
@@ -917,7 +1218,10 @@ impl HeadlessSession {
             finals: plan.finals.clone(),
             sidecars: plan.sidecars.clone(),
             preexisting_files,
+            source_paths: HashMap::new(),
         });
+        self.begin_run();
+        self.lifecycle = Lifecycle::Running;
         // Log the run and announce the batch.
         let audio_only_now = output_content == OutputContent::AudioOnly;
         let grade = if remux_only {
@@ -976,6 +1280,7 @@ impl HeadlessSession {
         }));
         Ok(json!({
             "batch_id": batch_id,
+            "run_id": self.run_id,
             "backend": backend_key,
             "template": template.id,
             "output_content": output_content.key(),
@@ -1008,6 +1313,7 @@ impl HeadlessSession {
                 if let Some(active) = self.active.as_mut() {
                     active.state = "paused";
                 }
+                self.lifecycle = Lifecycle::Paused;
                 let line = tf(self.language, "log_pause_complete", &[("n", &frozen.to_string())]);
                 self.log_event(line, "normal");
                 Ok(json!({"state": "paused"}))
@@ -1039,6 +1345,7 @@ impl HeadlessSession {
                 if let Some(active) = self.active.as_mut() {
                     active.state = "running";
                 }
+                self.lifecycle = Lifecycle::Running;
                 let line = tf(self.language, "log_resume_requested", &[]);
                 self.log_event(line, "accent");
                 Ok(json!({"state": "running"}))
@@ -1061,9 +1368,713 @@ impl HeadlessSession {
         }
         active.stopping = true;
         active.state = "stopping";
+        self.lifecycle = Lifecycle::Running;
         let line = tr(self.language, "log_stop_requested").to_string();
         self.log_event(line, "dim");
         Ok(json!({"stopping": true}))
+    }
+
+    // ------------------------------------------------------------ task queue API
+
+    fn make_stash(&self) -> SessionStash {
+        SessionStash {
+            queue: self.queue.clone(),
+            extras: self.extras.clone(),
+            output_dir: self.output_dir.clone(),
+            template: self.template,
+            quality: self.quality,
+            prores_profile: self.prores_profile,
+            resolution: self.resolution,
+            file_name_mode: self.file_name_mode,
+            output_content: self.output_content,
+            audio_format: self.audio_format,
+            remux_only: self.remux_only,
+            loudness: self.loudness,
+            selected_backend: self.selected_backend,
+        }
+    }
+
+    fn restore_stash(&mut self, stash: SessionStash) {
+        self.queue = stash.queue;
+        self.extras = stash.extras;
+        self.output_dir = stash.output_dir;
+        self.template = stash.template;
+        self.quality = stash.quality;
+        self.prores_profile = stash.prores_profile;
+        self.resolution = stash.resolution;
+        self.file_name_mode = stash.file_name_mode;
+        self.output_content = stash.output_content;
+        self.audio_format = stash.audio_format;
+        self.remux_only = stash.remux_only;
+        self.loudness = stash.loudness;
+        self.selected_backend = stash.selected_backend;
+    }
+
+    fn parse_task_params(&self, base: TaskParams, value: &Value) -> Result<TaskParams, ApiError> {
+        let obj = value
+            .as_object()
+            .ok_or_else(|| ApiError::invalid_argument("params must be an object"))?;
+        check_keys(
+            obj,
+            &[
+                "template",
+                "backend",
+                "quality",
+                "prores_profile",
+                "resolution",
+                "file_name_mode",
+                "output_dir",
+                "output_content",
+                "audio_format",
+                "remux_only",
+                "loudness",
+            ],
+        )?;
+        let mut p = base;
+        let template_changed = obj.contains_key("template");
+        if let Some(v) = obj.get("template") {
+            let id = v.as_str().ok_or_else(|| ApiError::invalid_argument("template must be a string"))?;
+            p.template = template_by_id(id).ok_or_else(|| ApiError::invalid_argument("unknown template"))?;
+        }
+        if let Some(v) = obj.get("backend") {
+            let key = v.as_str().ok_or_else(|| ApiError::invalid_argument("backend must be a string"))?;
+            let backend = backend_by_key(key).ok_or_else(|| ApiError::invalid_argument("unknown backend"))?;
+            if backend.video != p.template.video {
+                return Err(ApiError::invalid_argument("backend does not belong to the template codec"));
+            }
+            p.backend_key = key.to_string();
+        } else if template_changed {
+            p.backend_key = first_backend_for(p.template.video).key.to_string();
+        }
+        if let Some(v) = obj.get("quality") {
+            let key = v.as_str().ok_or_else(|| ApiError::invalid_argument("quality must be a string"))?;
+            p.quality = Quality::from_key(key).ok_or_else(|| ApiError::invalid_argument("unknown quality"))?;
+        }
+        if let Some(v) = obj.get("prores_profile") {
+            let key = v.as_str().ok_or_else(|| ApiError::invalid_argument("prores_profile must be a string"))?;
+            p.prores_profile = ProResProfile::from_key(key).ok_or_else(|| ApiError::invalid_argument("unknown prores_profile"))?;
+        }
+        if let Some(v) = obj.get("resolution") {
+            let key = v.as_str().ok_or_else(|| ApiError::invalid_argument("resolution must be a string"))?;
+            p.resolution = Resolution::from_key(key).ok_or_else(|| ApiError::invalid_argument("unknown resolution"))?;
+        }
+        if let Some(v) = obj.get("file_name_mode") {
+            let key = v.as_str().ok_or_else(|| ApiError::invalid_argument("file_name_mode must be a string"))?;
+            p.file_name_mode = FileNameMode::from_key(key).ok_or_else(|| ApiError::invalid_argument("unknown file_name_mode"))?;
+        }
+        if let Some(v) = obj.get("output_dir") {
+            let raw = v.as_str().ok_or_else(|| ApiError::invalid_argument("output_dir must be a string"))?;
+            p.output_dir = self.canonical_output_dir(raw)?;
+        }
+        if let Some(v) = obj.get("output_content") {
+            let key = v.as_str().ok_or_else(|| ApiError::invalid_argument("output_content must be a string"))?;
+            p.output_content = OutputContent::from_key(key).ok_or_else(|| ApiError::invalid_argument("unknown output_content"))?;
+        }
+        if let Some(v) = obj.get("audio_format") {
+            let key = v.as_str().ok_or_else(|| ApiError::invalid_argument("audio_format must be a string"))?;
+            p.audio_format = AudioFormat::from_key(key).ok_or_else(|| ApiError::invalid_argument("unknown audio_format"))?;
+        }
+        if let Some(v) = obj.get("remux_only") {
+            p.remux_only = v.as_bool().ok_or_else(|| ApiError::invalid_argument("remux_only must be a boolean"))?;
+        }
+        if let Some(v) = obj.get("loudness") {
+            p.loudness = v.as_bool().ok_or_else(|| ApiError::invalid_argument("loudness must be a boolean"))?;
+        }
+        Ok(p.normalized())
+    }
+
+    fn apply_extras_json(&self, path: &str, extras: &mut TaskExtras, value: &Value) -> Result<(), ApiError> {
+        let obj = value
+            .as_object()
+            .ok_or_else(|| ApiError::invalid_argument("extras entry must be an object"))?;
+        check_keys(obj, &["trim", "subtitles", "removed_subtitles"])?;
+        if let Some(v) = obj.get("trim") {
+            if v.is_null() {
+                extras.trim = None;
+            } else {
+                let trim = v
+                    .as_object()
+                    .ok_or_else(|| ApiError::invalid_argument("trim must be an object or null"))?;
+                check_keys(trim, &["start_frame", "end_frame", "fps"])?;
+                let start_frame = trim
+                    .get("start_frame")
+                    .and_then(|x| x.as_u64())
+                    .ok_or_else(|| ApiError::invalid_argument("trim.start_frame is required"))?;
+                let end_frame = trim
+                    .get("end_frame")
+                    .and_then(|x| x.as_u64())
+                    .ok_or_else(|| ApiError::invalid_argument("trim.end_frame is required"))?;
+                let fps = match trim.get("fps") {
+                    None => 25.0,
+                    Some(x) => x.as_f64().ok_or_else(|| ApiError::invalid_argument("trim.fps must be a number"))?,
+                };
+                if !fps.is_finite() || !(1.0..=240.0).contains(&fps) {
+                    return Err(ApiError::invalid_argument("trim.fps must be in 1.0..=240.0"));
+                }
+                if start_frame > end_frame {
+                    return Err(ApiError::invalid_argument("start_frame must not be after end_frame"));
+                }
+                let frames = end_frame - start_frame + 1;
+                if frames > 1_000_000 || end_frame == u64::MAX {
+                    return Err(ApiError::invalid_argument("trim range is too large"));
+                }
+                let range = FrameRange::from_times(
+                    start_frame,
+                    end_frame,
+                    start_frame as f64 / fps,
+                    (end_frame + 1) as f64 / fps,
+                )
+                .ok_or_else(|| ApiError::invalid_argument("invalid trim range"))?;
+                extras.trim = Some(range);
+            }
+        }
+        if let Some(v) = obj.get("subtitles") {
+            let raw = v
+                .as_array()
+                .ok_or_else(|| ApiError::invalid_argument("subtitles must be an array"))?;
+            if raw.len() > 32 {
+                return Err(ApiError::invalid_argument("too many subtitle paths"));
+            }
+            let paths: Vec<String> = raw
+                .iter()
+                .map(|x| {
+                    x.as_str()
+                        .map(|s| s.to_string())
+                        .ok_or_else(|| ApiError::invalid_argument("subtitle paths must be strings"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut clean: Vec<String> = Vec::new();
+            for raw in paths {
+                let sp = clean_path(&raw);
+                let p = Path::new(&sp);
+                if !p.is_file() {
+                    return Err(ApiError::invalid_argument("subtitle path must be an existing file"));
+                }
+                let ext = p.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+                if !matches!(ext.as_str(), "srt" | "vtt" | "ass" | "ssa") {
+                    return Err(ApiError::invalid_argument("subtitle extension must be srt, vtt, ass or ssa"));
+                }
+                if !clean.iter().any(|c| c.eq_ignore_ascii_case(&sp)) {
+                    clean.push(sp);
+                }
+            }
+            extras.subtitles = clean;
+        }
+        if let Some(v) = obj.get("removed_subtitles") {
+            let raw = v
+                .as_array()
+                .ok_or_else(|| ApiError::invalid_argument("removed_subtitles must be an array"))?;
+            if raw.len() > 64 {
+                return Err(ApiError::invalid_argument("too many subtitle ordinals"));
+            }
+            let mut ordinals: Vec<usize> = Vec::new();
+            for item in raw {
+                let n = item
+                    .as_u64()
+                    .ok_or_else(|| ApiError::invalid_argument("ordinals must be non-negative integers"))?;
+                if n > 255 {
+                    return Err(ApiError::invalid_argument("subtitle ordinal must be in 0..=255"));
+                }
+                ordinals.push(n as usize);
+            }
+            ordinals.sort_unstable();
+            ordinals.dedup();
+            extras.removed_subtitles = ordinals;
+        }
+        let _ = path;
+        Ok(())
+    }
+
+    fn action_tasks_enqueue(&mut self, obj: &Map<String, Value>) -> Result<Value, ApiError> {
+        check_keys(obj, &["paths", "params", "extras"])?;
+        if self.edit.is_some() {
+            return Err(ApiError::conflict("task_editing", "finish or cancel the snapshot edit before enqueuing"));
+        }
+        let mut params = self.current_task_params();
+        if let Some(v) = obj.get("params") {
+            params = self.parse_task_params(params, v)?;
+        }
+        let mut inputs: Vec<TaskInput> = Vec::new();
+        let has_paths = obj.contains_key("paths");
+        if has_paths {
+            let paths = req_str_array(obj, "paths", 512)?;
+            for raw in paths {
+                let path = clean_path(&raw);
+                if !Path::new(&path).is_file() {
+                    return Err(ApiError::invalid_argument("path must be an existing file"));
+                }
+                if !naming::is_video_path(Path::new(&path)) {
+                    return Err(ApiError::invalid_argument("unsupported video extension"));
+                }
+                if inputs.iter().any(|i| i.path.eq_ignore_ascii_case(&path)) {
+                    continue;
+                }
+                let id = self.tasks.alloc_input_id();
+                let mut extras = TaskExtras::default();
+                let found = subtitles::discover_external(&path);
+                if !found.is_empty() {
+                    extras.subtitles = found;
+                }
+                if let Some(v) = obj.get("extras") {
+                    let per = match v {
+                        Value::Array(arr) => arr.get(inputs.len()).cloned(),
+                        Value::Object(map) => map
+                            .get(&path)
+                            .or_else(|| map.get(&inputs.len().to_string()))
+                            .cloned(),
+                        _ => return Err(ApiError::invalid_argument("extras must be an array or object")),
+                    };
+                    if let Some(per) = per {
+                        self.apply_extras_json(&path, &mut extras, &per)?;
+                    }
+                }
+                inputs.push(TaskInput { id, path, extras });
+            }
+        } else {
+            if obj.contains_key("extras") {
+                return Err(ApiError::invalid_argument("extras requires explicit paths"));
+            }
+            for item in &self.queue {
+                let extras = self.extras.get(&item.id).cloned().unwrap_or_default();
+                inputs.push(TaskInput { id: item.id, path: item.path.clone(), extras });
+            }
+        }
+        if inputs.is_empty() {
+            return Err(ApiError::invalid_argument("no files to enqueue"));
+        }
+        let Some(task_id) = self.tasks.enqueue(params, inputs) else {
+            return Err(ApiError::invalid_argument("no files to enqueue"));
+        };
+        if !has_paths {
+            self.queue.clear();
+            self.extras.clear();
+        }
+        let task = self.tasks.get(task_id).cloned().expect("just enqueued");
+        let json_task = self.task_json(&task);
+        self.push_event(json!({
+            "type": "task_enqueued",
+            "task_id": task_id,
+            "kind": task.kind().key(),
+            "files": task.inputs.len(),
+        }));
+        self.log_event(tf(self.language, "log_task_enqueued", &[("name", &task.inputs[0].path), ("n", &task.inputs.len().to_string())]), "accent");
+        Ok(json!({"task": json_task}))
+    }
+
+    fn action_tasks_set_checked(&mut self, obj: &Map<String, Value>) -> Result<Value, ApiError> {
+        check_keys(obj, &["ids", "checked"])?;
+        if self.task_locked() {
+            return Err(ApiError::conflict("task_locked", "tasks are locked while a run is active"));
+        }
+        let ids = req_u64_array(obj, "ids")?;
+        let checked = req_bool(obj, "checked")?;
+        for id in &ids {
+            if self.tasks.get(*id).is_none() {
+                return Err(ApiError::invalid_argument("unknown task id"));
+            }
+        }
+        for id in &ids {
+            self.tasks.set_checked(*id, checked);
+        }
+        self.push_event(json!({"type": "tasks_selection_changed", "ids": ids, "checked": checked}));
+        Ok(json!({"checked": ids, "checked_count": self.tasks.checked_count()}))
+    }
+
+    fn action_tasks_select_all(&mut self, obj: &Map<String, Value>) -> Result<Value, ApiError> {
+        check_keys(obj, &["checked"])?;
+        if self.task_locked() {
+            return Err(ApiError::conflict("task_locked", "tasks are locked while a run is active"));
+        }
+        let checked = req_bool(obj, "checked")?;
+        let ids: Vec<u64> = self.tasks.tasks().iter().map(|t| t.id).collect();
+        for id in &ids {
+            self.tasks.set_checked(*id, checked);
+        }
+        self.push_event(json!({"type": "tasks_selection_changed", "ids": ids, "checked": checked}));
+        Ok(json!({"checked": checked, "checked_count": self.tasks.checked_count()}))
+    }
+
+    fn action_tasks_move(&mut self, obj: &Map<String, Value>) -> Result<Value, ApiError> {
+        check_keys(obj, &["id", "to"])?;
+        if self.task_locked() {
+            return Err(ApiError::conflict("task_locked", "tasks are locked while a run is active"));
+        }
+        let id = req_u64(obj, "id")?;
+        let to = req_u64(obj, "to")? as usize;
+        if !self.tasks.move_task(id, to) {
+            return Err(ApiError::invalid_argument("unknown task or no-op position"));
+        }
+        self.push_event(json!({"type": "task_reordered", "id": id, "to": to}));
+        Ok(json!({"order": self.tasks.tasks().iter().map(|t| t.id).collect::<Vec<_>>()}))
+    }
+
+    fn action_tasks_reorder(&mut self, obj: &Map<String, Value>) -> Result<Value, ApiError> {
+        check_keys(obj, &["ids"])?;
+        if self.task_locked() {
+            return Err(ApiError::conflict("task_locked", "tasks are locked while a run is active"));
+        }
+        let ids = req_u64_array(obj, "ids")?;
+        let mut current: Vec<u64> = self.tasks.tasks().iter().map(|t| t.id).collect();
+        let mut sorted = ids.clone();
+        sorted.sort_unstable();
+        current.sort_unstable();
+        if sorted != current {
+            return Err(ApiError::invalid_argument("ids must be a permutation of all task ids"));
+        }
+        for (target, id) in ids.iter().enumerate() {
+            if let Some(from) = self.tasks.index_of(*id) {
+                if from != target {
+                    self.tasks.move_task(*id, target);
+                }
+            }
+        }
+        self.push_event(json!({"type": "task_reordered", "order": ids}));
+        Ok(json!({"order": self.tasks.tasks().iter().map(|t| t.id).collect::<Vec<_>>()}))
+    }
+
+    fn action_tasks_remove(&mut self, obj: &Map<String, Value>) -> Result<Value, ApiError> {
+        check_keys(obj, &["ids"])?;
+        if self.task_locked() {
+            return Err(ApiError::conflict("task_locked", "tasks are locked while a run is active"));
+        }
+        let ids = req_u64_array(obj, "ids")?;
+        let mut removed = Vec::new();
+        for id in ids {
+            if self.edit.as_ref().map(|e| e.task_id) == Some(id) {
+                return Err(ApiError::conflict("task_locked", "finish or cancel the snapshot edit first"));
+            }
+            if self.tasks.remove(id).is_some() {
+                removed.push(id);
+            }
+        }
+        self.push_event(json!({"type": "tasks_removed", "ids": removed}));
+        Ok(json!({"removed": removed, "remaining": self.tasks.len()}))
+    }
+
+    fn action_tasks_clear(&mut self, obj: &Map<String, Value>) -> Result<Value, ApiError> {
+        check_keys(obj, &[])?;
+        if self.task_locked() || self.edit.is_some() {
+            return Err(ApiError::conflict("task_locked", "tasks are locked while a run is active"));
+        }
+        let removed = self.tasks.clear();
+        let ids: Vec<u64> = removed.iter().map(|t| t.id).collect();
+        self.push_event(json!({"type": "tasks_removed", "ids": ids}));
+        Ok(json!({"removed": ids}))
+    }
+
+    fn action_tasks_begin_edit(&mut self, obj: &Map<String, Value>) -> Result<Value, ApiError> {
+        check_keys(obj, &["id"])?;
+        if self.task_locked() {
+            return Err(ApiError::conflict("task_locked", "tasks are locked while a run is active"));
+        }
+        if self.edit.is_some() {
+            return Err(ApiError::conflict("edit_active", "finish or cancel the current snapshot edit first"));
+        }
+        let id = req_u64(obj, "id")?;
+        let task = self
+            .tasks
+            .get(id)
+            .cloned()
+            .ok_or_else(|| ApiError::invalid_argument("unknown task id"))?;
+        let stash = self.make_stash();
+        self.queue = task
+            .inputs
+            .iter()
+            .map(|i| QueueItem { id: i.id, path: i.path.clone(), planned: None, planned_sidecar: None })
+            .collect();
+        self.extras = task.inputs.iter().map(|i| (i.id, i.extras.clone())).collect();
+        self.apply_task_params(&task.params);
+        self.edit = Some(SessionEdit { task_id: id, original: task.clone(), stash });
+        self.refresh_planned();
+        self.push_event(json!({"type": "task_edit_started", "task_id": id}));
+        Ok(json!({"task": self.task_json(&task), "editing": true}))
+    }
+
+    fn action_tasks_update_snapshot(&mut self, obj: &Map<String, Value>) -> Result<Value, ApiError> {
+        check_keys(obj, &["id"])?;
+        let requested = match obj.get("id") {
+            Some(v) => Some(v.as_u64().ok_or_else(|| ApiError::invalid_argument("id must be a non-negative integer"))?),
+            None => None,
+        };
+        let Some(edit) = &self.edit else {
+            return Err(ApiError::conflict("not_editing", "no task snapshot is being edited"));
+        };
+        let id = edit.task_id;
+        if let Some(req) = requested {
+            if req != id {
+                return Err(ApiError::conflict("not_editing", "a different task snapshot is being edited"));
+            }
+        }
+        if self.queue.is_empty() {
+            return Err(ApiError::invalid_argument("task must keep at least one input file"));
+        }
+        let params = self.current_task_params();
+        let inputs: Vec<TaskInput> = self
+            .queue
+            .iter()
+            .map(|item| TaskInput {
+                id: item.id,
+                path: item.path.clone(),
+                extras: self.extras.get(&item.id).cloned().unwrap_or_default(),
+            })
+            .collect();
+        let was_partial = self.tasks.get(id).map(|t| t.state.is_interrupted()).unwrap_or(false);
+        if !self.tasks.update_snapshot(id, params, inputs) {
+            return Err(ApiError::invalid_argument("unknown task id"));
+        }
+        let stash = self.edit.take().expect("editing checked").stash;
+        let _ = &self.edit;
+        self.restore_stash(stash);
+        self.refresh_planned();
+        let task = self.tasks.get(id).cloned();
+        self.push_event(json!({"type": "task_snapshot_updated", "task_id": id, "restarted": was_partial}));
+        Ok(json!({"task": task.as_ref().map(|t| self.task_json(t)), "restarted": was_partial}))
+    }
+
+    fn action_tasks_cancel_edit(&mut self, obj: &Map<String, Value>) -> Result<Value, ApiError> {
+        check_keys(obj, &[])?;
+        let Some(edit) = self.edit.take() else {
+            return Err(ApiError::conflict("not_editing", "no task snapshot is being edited"));
+        };
+        self.restore_stash(edit.stash);
+        self.refresh_planned();
+        self.push_event(json!({"type": "task_edit_cancelled", "task_id": edit.task_id}));
+        Ok(json!({"cancelled": edit.task_id}))
+    }
+
+    fn action_tasks_get(&self, obj: &Map<String, Value>) -> Result<Value, ApiError> {
+        check_keys(obj, &["id"])?;
+        let id = req_u64(obj, "id")?;
+        let task = self.tasks.get(id).ok_or_else(|| ApiError::invalid_argument("unknown task id"))?;
+        Ok(json!({"task": self.task_json(task)}))
+    }
+
+    fn prepare_error_report(&self, err: &PrepareError) -> (FailureReason, String) {
+        match err {
+            PrepareError::Empty => (FailureReason::InvalidCombination, "task has no input files".to_string()),
+            PrepareError::MissingSources(paths) => (
+                FailureReason::SourceMissing,
+                format!("source file is missing or was moved:\n{}", paths.join("\n")),
+            ),
+            PrepareError::OutputDir(dir) => (
+                FailureReason::OutputUnwritable,
+                format!("cannot create or open output directory: {dir}"),
+            ),
+            PrepareError::EncoderUnavailable { codec, key } => (
+                FailureReason::EncoderUnavailable,
+                format!("no usable encoder for {codec} (selected backend: {key})"),
+            ),
+            PrepareError::TrimInRemux(file) => (
+                FailureReason::InvalidCombination,
+                format!("remux only works on whole files; cannot trim: {file}"),
+            ),
+            PrepareError::SubtitleUnsupported { file, subtitle, target } => (
+                FailureReason::SubtitleUnsupported,
+                format!("subtitle is not supported by the target container: {file} / {subtitle} -> {target}"),
+            ),
+        }
+    }
+
+    /// Prepare and spawn the next checked runnable task. Returns its batch id
+    /// when a worker batch was actually launched.
+    fn dispatch_next_task(&mut self) -> Option<u64> {
+        if self.lifecycle != Lifecycle::Running || self.active.is_some() {
+            return None;
+        }
+        loop {
+            let Some(task_id) = self.tasks.next_runnable().map(|t| t.id) else {
+                return None;
+            };
+            let Some(task) = self.tasks.get(task_id).cloned() else { return None };
+            let pending: Vec<TaskInput> = self.tasks.pending_inputs(task_id).into_iter().cloned().collect();
+            if pending.is_empty() {
+                self.tasks.remove(task_id);
+                continue;
+            }
+            let run_task = Task {
+                id: task.id,
+                params: task.params.clone(),
+                inputs: pending.clone(),
+                checked: task.checked,
+                state: TaskState::Queued,
+            };
+            let batch_id = self.next_batch_id;
+            self.next_batch_id += 1;
+            let ff = self.ffmpeg.clone().unwrap_or_default();
+            match prepare_batch(batch_id, &ff, &run_task, self.concurrency.clamp(1, 16) as usize) {
+                Ok(prepared) => {
+                    let total = prepared.total();
+                    let item_ids = prepared.item_ids.clone();
+                    let job = prepared.job;
+                    let template = job.template;
+                    let backend_key = backend_by_key(job.backend_key.as_str())
+                        .map(|b| b.key)
+                        .unwrap_or_else(|| first_backend_for(template.video).key);
+                    let output_dir = job.output_dir.clone();
+                    let output_content = job.output_content;
+                    let audio_format = job.audio_format;
+                    let remux_only = job.remux_only;
+                    let loudness = job.loudness;
+                    let finals = job.finals.clone();
+                    let sources = job.sources.clone();
+                    let (control, rx) = crate::worker::spawn_batch(job);
+                    let items: Vec<BatchItemView> = item_ids
+                        .iter()
+                        .map(|id| BatchItemView {
+                            id: *id,
+                            state: "pending",
+                            pct: None,
+                            eta: None,
+                            final_path: None,
+                            sidecar_path: None,
+                            detail: None,
+                            error: None,
+                        })
+                        .collect();
+                    let preexisting_files: HashSet<String> = fs::read_dir(&output_dir)
+                        .map(|entries| {
+                            entries
+                                .flatten()
+                                .filter(|entry| entry.path().is_file())
+                                .map(|entry| entry.file_name().to_string_lossy().to_lowercase())
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let source_paths: HashMap<u64, String> = pending.iter().map(|i| (i.id, i.path.clone())).collect();
+                    let tasks_total = self.run_tasks_finished
+                        + self.tasks.tasks().iter().filter(|t| t.checked).count() as u64;
+                    self.tasks.set_state(task_id, TaskState::Running);
+                    self.active = Some(ActiveBatch {
+                        batch_id,
+                        task_id: Some(task_id),
+                        control: Some(control),
+                        rx: Some(rx),
+                        item_ids: item_ids.clone(),
+                        items,
+                        state: "running",
+                        stopping: false,
+                        total,
+                        finished: 0,
+                        succeeded: 0,
+                        failed: 0,
+                        template,
+                        backend_key,
+                        output_dir,
+                        output_content,
+                        audio_format,
+                        remux_only,
+                        loudness,
+                        extras_by_id: HashMap::new(),
+                        finals: finals.clone(),
+                        sidecars: vec![None; total],
+                        preexisting_files,
+                        source_paths,
+                    });
+                    self.push_event(json!({
+                        "type": "task_started",
+                        "run_id": self.run_id,
+                        "task_id": task_id,
+                        "task_ordinal": self.run_tasks_finished + 1,
+                        "tasks_total": tasks_total,
+                        "batch_id": batch_id,
+                        "kind": task.kind().key(),
+                        "total": total,
+                        "finals": finals,
+                    }));
+                    let target_label = template.label();
+                    let line = tf(self.language, "log_start", &[
+                        ("total", &total.to_string()),
+                        ("n", &self.concurrency.clamp(1, 16).to_string()),
+                        ("label", &backend_by_key(backend_key).map(|b| b.label).unwrap_or("?")),
+                        ("target", &target_label),
+                        ("quality", tr(self.language, task.params.quality.label_key())),
+                        ("resolution", tr(self.language, task.params.resolution.label_key())),
+                    ]);
+                    self.log_event(line, "accent");
+                    for (src, dst) in sources.iter().zip(finals.iter()) {
+                        let line = tf(self.language, "log_output_planned", &[("src", src), ("dst", dst)]);
+                        self.log_event(line, "normal");
+                    }
+                    return Some(batch_id);
+                }
+                Err(err) => {
+                    let (reason, raw) = self.prepare_error_report(&err);
+                    let error = failure_json(self.language, reason, &raw);
+                    self.run_tasks_finished += 1;
+                    for input in &task.inputs {
+                        self.completed.insert(
+                            0,
+                            CompletedItem {
+                                id: input.id,
+                                task_id: Some(task_id),
+                                path: input.path.clone(),
+                                failed: true,
+                                final_path: None,
+                                sidecar_path: None,
+                                detail: Some(raw.clone()),
+                                error: Some(error.clone()),
+                            },
+                        );
+                    }
+                    self.tasks.remove(task_id);
+                    self.push_event(json!({
+                        "type": "task_failed",
+                        "task_id": task_id,
+                        "error": error,
+                    }));
+                    self.log_event(tf(self.language, "log_task_preflight_failed", &[("name", &task.inputs[0].path), ("err", &raw)]), "bad");
+                    if self.lifecycle == Lifecycle::Running {
+                        if let Some(next_batch) = self.dispatch_next_task() {
+                            return Some(next_batch);
+                        }
+                        self.lifecycle = Lifecycle::Stopped;
+                        self.push_event(json!({"type": "run_finished", "run_id": self.run_id, "started": true, "stopped": false}));
+                    }
+                    return None;
+                }
+            }
+        }
+    }
+
+    fn action_start_tasks(&mut self, obj: &Map<String, Value>) -> Result<Value, ApiError> {
+        check_keys(obj, &["task_ids"])?;
+        if self.busy() {
+            return Err(ApiError::conflict("batch_busy", "a batch is currently active"));
+        }
+        if self.edit.is_some() {
+            return Err(ApiError::conflict("task_editing", "finish or cancel the snapshot edit before starting"));
+        }
+        if let Some(v) = obj.get("task_ids") {
+            let ids = req_u64_array(obj, "task_ids")?;
+            let all: Vec<u64> = self.tasks.tasks().iter().map(|t| t.id).collect();
+            for id in &ids {
+                if !all.contains(id) {
+                    return Err(ApiError::invalid_argument("unknown task id"));
+                }
+            }
+            for id in all {
+                self.tasks.set_checked(id, ids.contains(&id));
+            }
+        }
+        if !self.tasks.tasks().iter().any(|t| t.checked) {
+            return Err(ApiError::conflict("no_tasks_checked", "no checked tasks to run"));
+        }
+        self.ensure_ffmpeg()?;
+        self.begin_run();
+        self.lifecycle = Lifecycle::Running;
+        self.push_event(json!({"type": "run_started", "run_id": self.run_id}));
+        let batch_id = self.dispatch_next_task();
+        if batch_id.is_none() {
+            self.lifecycle = Lifecycle::Stopped;
+            self.push_event(json!({"type": "run_finished", "run_id": self.run_id, "started": false, "stopped": false}));
+        }
+        Ok(json!({
+            "run_id": self.run_id,
+            "lifecycle": self.lifecycle.key(),
+            "batch_id": batch_id,
+            "active_task_id": self.active.as_ref().and_then(|a| a.task_id),
+            "tasks": self.tasks.tasks().iter().map(|t| self.task_json(t)).collect::<Vec<_>>(),
+        }))
     }
 
     pub fn apply_json(&mut self, value: Value) -> Result<(Value, ActionEffect), ApiError> {
@@ -1105,7 +2116,54 @@ impl HeadlessSession {
             }
             "select_backend" => self.action_select_backend(obj)?,
             "redetect_encoders" => self.action_redetect(obj)?,
-            "start" => self.action_start(obj)?,
+            "start" => {
+                if self.task_mode || !self.tasks.is_empty() {
+                    self.action_start_tasks(obj)?
+                } else {
+                    self.action_start(obj)?
+                }
+            }
+            "tasks.enqueue" => {
+                self.task_mode = true;
+                self.action_tasks_enqueue(obj)?
+            }
+            "tasks.set_checked" | "tasks.select" => {
+                self.task_mode = true;
+                self.action_tasks_set_checked(obj)?
+            }
+            "tasks.select_all" => {
+                self.task_mode = true;
+                self.action_tasks_select_all(obj)?
+            }
+            "tasks.move" => {
+                self.task_mode = true;
+                self.action_tasks_move(obj)?
+            }
+            "tasks.reorder" => {
+                self.task_mode = true;
+                self.action_tasks_reorder(obj)?
+            }
+            "tasks.remove" => {
+                self.task_mode = true;
+                self.action_tasks_remove(obj)?
+            }
+            "tasks.clear" => {
+                self.task_mode = true;
+                self.action_tasks_clear(obj)?
+            }
+            "tasks.begin_edit" => {
+                self.task_mode = true;
+                self.action_tasks_begin_edit(obj)?
+            }
+            "tasks.update_snapshot" => {
+                self.task_mode = true;
+                self.action_tasks_update_snapshot(obj)?
+            }
+            "tasks.cancel_edit" => {
+                self.task_mode = true;
+                self.action_tasks_cancel_edit(obj)?
+            }
+            "tasks.get" => self.action_tasks_get(obj)?,
             "pause" => self.action_pause(obj)?,
             "resume" => self.action_resume(obj)?,
             "stop" => self.action_stop(obj)?,
@@ -1282,7 +2340,7 @@ impl HeadlessSession {
                 json!({"loudness": self.loudness})
             }
             "add_files" => {
-                if self.busy() {
+                if self.draft_locked() {
                     return Err(ApiError::conflict("batch_busy", "a batch is currently active"));
                 }
                 check_keys(obj, &["paths"])?;
@@ -1323,7 +2381,7 @@ impl HeadlessSession {
                 json!({"added": added, "skipped": skipped})
             }
             "remove_pending" => {
-                if self.busy() {
+                if self.draft_locked() {
                     return Err(ApiError::conflict("batch_busy", "a batch is currently active"));
                 }
                 check_keys(obj, &["ids"])?;
@@ -1344,7 +2402,7 @@ impl HeadlessSession {
                 json!({"removed": removed})
             }
             "clear_queue" => {
-                if self.busy() {
+                if self.draft_locked() {
                     return Err(ApiError::conflict("batch_busy", "a batch is currently active"));
                 }
                 check_keys(obj, &[])?;
@@ -1370,7 +2428,7 @@ impl HeadlessSession {
                 json!({"cleared": cleared})
             }
             "requeue_failed" => {
-                if self.busy() {
+                if self.draft_locked() {
                     return Err(ApiError::conflict("batch_busy", "a batch is currently active"));
                 }
                 check_keys(obj, &["id"])?;
@@ -1393,7 +2451,7 @@ impl HeadlessSession {
                 json!({"id": item_id, "from_id": item_id})
             }
             "set_trim" => {
-                if self.busy() {
+                if self.draft_locked() {
                     return Err(ApiError::conflict("batch_busy", "a batch is currently active"));
                 }
                 check_keys(obj, &["id", "start_frame", "end_frame", "fps"])?;
@@ -1439,7 +2497,7 @@ impl HeadlessSession {
                 })
             }
             "clear_trim" => {
-                if self.busy() {
+                if self.draft_locked() {
                     return Err(ApiError::conflict("batch_busy", "a batch is currently active"));
                 }
                 check_keys(obj, &["id"])?;
@@ -1451,7 +2509,7 @@ impl HeadlessSession {
                 json!({"id": id, "trim": false})
             }
             "set_subtitles" => {
-                if self.busy() {
+                if self.draft_locked() {
                     return Err(ApiError::conflict("batch_busy", "a batch is currently active"));
                 }
                 check_keys(obj, &["id", "paths"])?;
@@ -1479,7 +2537,7 @@ impl HeadlessSession {
                 json!({"id": id, "subtitles": clean})
             }
             "set_removed_subtitles" => {
-                if self.busy() {
+                if self.draft_locked() {
                     return Err(ApiError::conflict("batch_busy", "a batch is currently active"));
                 }
                 check_keys(obj, &["id", "ordinals"])?;
@@ -1505,7 +2563,7 @@ impl HeadlessSession {
                 json!({"id": id, "removed_subtitles": ordinals})
             }
             "probe_clip" => {
-                if self.busy() {
+                if self.draft_locked() {
                     return Err(ApiError::conflict("batch_busy", "a batch is currently active"));
                 }
                 check_keys(obj, &["id"])?;
@@ -1532,7 +2590,7 @@ impl HeadlessSession {
                 })
             }
             "list_embedded_subtitles" => {
-                if self.busy() {
+                if self.draft_locked() {
                     return Err(ApiError::conflict("batch_busy", "a batch is currently active"));
                 }
                 check_keys(obj, &["id"])?;
@@ -1558,7 +2616,7 @@ impl HeadlessSession {
                 json!({"id": id, "streams": list})
             }
             "extract_subtitle" => {
-                if self.busy() {
+                if self.draft_locked() {
                     return Err(ApiError::conflict("batch_busy", "a batch is currently active"));
                 }
                 check_keys(obj, &["id", "ordinal"])?;
@@ -1626,6 +2684,16 @@ impl HeadlessSession {
     pub fn take_leftover_control_after_pump(&mut self) -> Option<BatchControl> {
         let mut active = self.active.take()?;
         let control = active.control.take();
+        if let Some(tid) = active.task_id {
+            let finished_ids: Vec<u64> = active
+                .items
+                .iter()
+                .filter(|i| matches!(i.state, "done" | "failed"))
+                .map(|i| i.id)
+                .collect();
+            self.tasks.mark_interrupted(tid, finished_ids);
+            self.lifecycle = Lifecycle::Stopped;
+        }
         let last = LastBatch {
             batch_id: active.batch_id,
             stopped: true,
@@ -1660,6 +2728,16 @@ impl HeadlessSession {
     fn pump_disconnected(&mut self) {
         let Some(mut active) = self.active.take() else { return };
         let control = active.control.take();
+        if let Some(tid) = active.task_id {
+            let finished_ids: Vec<u64> = active
+                .items
+                .iter()
+                .filter(|i| matches!(i.state, "done" | "failed"))
+                .map(|i| i.id)
+                .collect();
+            self.tasks.mark_interrupted(tid, finished_ids);
+            self.lifecycle = Lifecycle::Stopped;
+        }
         let last = LastBatch {
             batch_id: active.batch_id,
             stopped: true,
@@ -1706,12 +2784,19 @@ impl HeadlessSession {
                     }
                     id
                 };
-                let path = self.queue.iter().find(|q| q.id == id).map(|q| q.path.clone()).unwrap_or_default();
+                let task_id = self.active.as_ref().and_then(|a| a.task_id);
+                let path = self
+                    .active
+                    .as_ref()
+                    .and_then(|a| a.source_paths.get(&id).cloned())
+                    .or_else(|| self.queue.iter().find(|q| q.id == id).map(|q| q.path.clone()))
+                    .unwrap_or_default();
                 let line = tf(self.language, "log_queued", &[("path", &path)]);
                 self.log_event(line, "normal");
                 self.push_event(json!({
                     "type": "file_started",
                     "batch_id": batch_id,
+                    "task_id": task_id,
                     "file_id": id,
                     "slot": idx,
                 }));
@@ -1734,9 +2819,11 @@ impl HeadlessSession {
                     }
                     item.eta = eta;
                 }
+                let task_id = self.active.as_ref().and_then(|a| a.task_id);
                 self.push_event(json!({
                     "type": "file_progress",
                     "batch_id": batch_id,
+                    "task_id": task_id,
                     "file_id": id,
                     "pct": fraction,
                     "eta": eta,
@@ -1755,9 +2842,11 @@ impl HeadlessSession {
                     item.pct = Some(1.0);
                     item.eta = None;
                 }
+                let task_id = self.active.as_ref().and_then(|a| a.task_id);
                 self.push_event(json!({
                     "type": "file_finalizing",
                     "batch_id": batch_id,
+                    "task_id": task_id,
                     "file_id": id,
                 }));
                 false
@@ -1765,9 +2854,10 @@ impl HeadlessSession {
             WorkerEvent::FileFinished { batch_id, idx, outcome } => {
                 enum Finished {
                     Done { id: u64, final_path: String, sidecar: Option<String> },
-                    Failed { id: u64, kind_key: &'static str, detail: String },
+                    Failed { id: u64, kind_key: &'static str, detail: String, reason: FailureReason },
                     Canceled { id: u64 },
                 }
+                let task_id = self.active.as_ref().and_then(|a| a.task_id);
                 let info = {
                     let Some(active) = self.active.as_mut().filter(|a| a.batch_id == batch_id) else { return false };
                     let Some(&id) = active.item_ids.get(idx) else { return false };
@@ -1801,6 +2891,7 @@ impl HeadlessSession {
                                 FailKind::Exit(_) => "exit",
                                 FailKind::Replace(_) => "replace",
                             };
+                            let reason = classify_worker_failure(&kind, &detail);
                             if let Some(item) = active.items.iter_mut().find(|i| i.id == id) {
                                 item.state = "failed";
                                 item.pct = None;
@@ -1808,8 +2899,15 @@ impl HeadlessSession {
                                 item.final_path = None;
                                 item.sidecar_path = None;
                                 item.detail = Some(detail.clone());
+                                item.error = Some(json!({
+                                    "reason_key": reason.human_key(),
+                                    "reason": format!("{reason:?}"),
+                                    "human": tr(self.language, reason.human_key()),
+                                    "suggestion": tr(self.language, reason.suggestion_key()),
+                                    "raw": detail,
+                                }));
                             }
-                            Finished::Failed { id, kind_key, detail }
+                            Finished::Failed { id, kind_key, detail, reason }
                         }
                         FileOutcome::Canceled => {
                             if let Some(item) = active.items.iter_mut().find(|i| i.id == id) {
@@ -1823,19 +2921,23 @@ impl HeadlessSession {
                 };
                 match info {
                     Finished::Done { id, final_path, sidecar } => {
-                        let path = match self.queue.iter().position(|q| q.id == id) {
-                            Some(pos) => self.queue.remove(pos).path,
-                            None => String::new(),
-                        };
+                        let path = self
+                            .active
+                            .as_mut()
+                            .and_then(|a| a.source_paths.remove(&id))
+                            .or_else(|| self.queue.iter().position(|q| q.id == id).map(|pos| self.queue.remove(pos).path))
+                            .unwrap_or_default();
                         self.completed.insert(
                             0,
                             CompletedItem {
                                 id,
+                                task_id,
                                 path,
                                 failed: false,
                                 final_path: Some(final_path.clone()),
                                 sidecar_path: sidecar.clone(),
                                 detail: None,
+                                error: None,
                             },
                         );
                         let line = tf(self.language, "log_done", &[("path", &final_path)]);
@@ -1843,26 +2945,38 @@ impl HeadlessSession {
                         self.push_event(json!({
                             "type": "file_finished",
                             "batch_id": batch_id,
+                            "task_id": task_id,
                             "file_id": id,
                             "outcome": "done",
                             "final_path": final_path,
                             "sidecar_path": sidecar,
                         }));
                     }
-                    Finished::Failed { id, kind_key, detail } => {
-                        let path = match self.queue.iter().position(|q| q.id == id) {
-                            Some(pos) => self.queue.remove(pos).path,
-                            None => String::new(),
-                        };
+                    Finished::Failed { id, kind_key, detail, reason } => {
+                        let path = self
+                            .active
+                            .as_mut()
+                            .and_then(|a| a.source_paths.remove(&id))
+                            .or_else(|| self.queue.iter().position(|q| q.id == id).map(|pos| self.queue.remove(pos).path))
+                            .unwrap_or_default();
+                        let error = json!({
+                            "reason_key": reason.human_key(),
+                            "reason": format!("{reason:?}"),
+                            "human": tr(self.language, reason.human_key()),
+                            "suggestion": tr(self.language, reason.suggestion_key()),
+                            "raw": detail,
+                        });
                         self.completed.insert(
                             0,
                             CompletedItem {
                                 id,
+                                task_id,
                                 path: path.clone(),
                                 failed: true,
                                 final_path: None,
                                 sidecar_path: None,
                                 detail: Some(detail.clone()),
+                                error: Some(error.clone()),
                             },
                         );
                         let mut line = tf(self.language, "log_failed", &[("path", &path)]);
@@ -1874,19 +2988,27 @@ impl HeadlessSession {
                         self.push_event(json!({
                             "type": "file_finished",
                             "batch_id": batch_id,
+                            "task_id": task_id,
                             "file_id": id,
                             "outcome": "failed",
                             "kind": kind_key,
                             "detail": detail,
+                            "error": error,
                         }));
                     }
                     Finished::Canceled { id } => {
-                        let path = self.queue.iter().find(|q| q.id == id).map(|q| q.path.clone()).unwrap_or_default();
+                        let path = self
+                            .active
+                            .as_ref()
+                            .and_then(|a| a.source_paths.get(&id).cloned())
+                            .or_else(|| self.queue.iter().find(|q| q.id == id).map(|q| q.path.clone()))
+                            .unwrap_or_default();
                         let line = tf(self.language, "log_canceled", &[("path", &path)]);
                         self.log_event(line, "dim");
                         self.push_event(json!({
                             "type": "file_finished",
                             "batch_id": batch_id,
+                            "task_id": task_id,
                             "file_id": id,
                             "outcome": "canceled",
                         }));
@@ -1899,6 +3021,13 @@ impl HeadlessSession {
                     return true;
                 };
                 let control = active.control.take();
+                let task_id = active.task_id;
+                let finished_ids: Vec<u64> = active
+                    .items
+                    .iter()
+                    .filter(|i| matches!(i.state, "done" | "failed"))
+                    .map(|i| i.id)
+                    .collect();
                 let last = LastBatch {
                     batch_id,
                     stopped: stopped || active.stopping,
@@ -1913,6 +3042,7 @@ impl HeadlessSession {
                 let event = json!({
                     "type": "batch_finished",
                     "batch_id": last.batch_id,
+                    "task_id": task_id,
                     "stopped": last.stopped,
                     "done": last.done,
                     "failed": last.failed,
@@ -1923,12 +3053,50 @@ impl HeadlessSession {
                     "loudness": last.loudness,
                 });
                 let stopped_flag = last.stopped;
+                let done_count = last.done;
+                let failed_count = last.failed;
                 let log_key = if stopped_flag { "stopped_by_user" } else { "done" };
                 let line = tr(self.language, log_key).to_string();
                 self.last_batch = Some(last);
                 self.push_event(event);
                 self.log_event(line, if stopped_flag { "dim" } else { "good" });
-                self.refresh_planned();
+                if let Some(tid) = task_id {
+                    self.run_tasks_finished += 1;
+                    if stopped_flag {
+                        self.tasks.mark_interrupted(tid, finished_ids.clone());
+                        self.lifecycle = Lifecycle::Stopped;
+                        let remaining = self.tasks.pending_inputs(tid).len();
+                        self.push_event(json!({
+                            "type": "task_interrupted",
+                            "task_id": tid,
+                            "completed_inputs": finished_ids,
+                            "remaining": remaining,
+                        }));
+                        self.push_event(json!({
+                            "type": "run_finished",
+                            "run_id": self.run_id,
+                            "started": true,
+                            "stopped": true,
+                        }));
+                    } else {
+                        self.tasks.remove(tid);
+                        self.push_event(json!({
+                            "type": "task_finished",
+                            "task_id": tid,
+                            "done": done_count,
+                            "failed": failed_count,
+                        }));
+                        if self.lifecycle == Lifecycle::Running {
+                            if self.dispatch_next_task().is_none() {
+                                self.lifecycle = Lifecycle::Stopped;
+                                self.push_event(json!({"type": "run_finished", "run_id": self.run_id, "started": true, "stopped": false}));
+                            }
+                        }
+                    }
+                } else {
+                    self.lifecycle = Lifecycle::Stopped;
+                    self.refresh_planned();
+                }
                 drop(active);
                 drop(control);
                 true
@@ -1939,14 +3107,22 @@ impl HeadlessSession {
 
 /// Pump thread: consumes worker events, updates the session and wakes long-poll waiters.
 pub fn spawn_pump(shared: Arc<super::ServerShared>, rx: Receiver<WorkerEvent>) -> std::thread::JoinHandle<()> {
-    std::thread::spawn(move || loop {
+    std::thread::spawn(move || {
+        let mut rx = rx;
+        loop {
         match rx.recv_timeout(Duration::from_millis(50)) {
             Ok(event) => {
-                let finished = {
+                let (finished, next_rx) = {
                     let mut session = shared.lock_session();
-                    session.handle_worker_event(event)
+                    let finished = session.handle_worker_event(event);
+                    let next_rx = if finished { session.take_pump_receiver() } else { None };
+                    (finished, next_rx)
                 };
                 shared.notify_events();
+                if let Some(next) = next_rx {
+                    rx = next;
+                    continue;
+                }
                 if finished {
                     break;
                 }
@@ -1960,6 +3136,7 @@ pub fn spawn_pump(shared: Arc<super::ServerShared>, rx: Receiver<WorkerEvent>) -
                 shared.notify_events();
                 break;
             }
+        }
         }
     })
 }

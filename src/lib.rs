@@ -21,6 +21,8 @@ pub mod preview;
 pub mod progress;
 pub mod settings;
 pub mod subtitles;
+pub mod task_exec;
+pub mod task_model;
 pub mod theme;
 pub mod update;
 pub mod worker;

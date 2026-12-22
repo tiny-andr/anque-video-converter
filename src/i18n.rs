@@ -178,8 +178,9 @@ strings! {
     "tip_output_dir" => { en: "Converted videos are written here. Change it if you like.", zh: "转换后的视频写到这里，可以改", ja: "変換後の動画はここに書き出されます。変更できます。" },
     "tip_output_clear" => { en: "Reset to the default output folder", zh: "恢复默认输出目录", ja: "既定の出力先に戻す" },
     "list_stats" => { en: "{n} files - {size}", zh: "{n} 个文件 · {size}", ja: "{n} ファイル · {size}" },
+    "list_count" => { en: "{n} file(s)", zh: "{n} 个文件", ja: "{n} ファイル" },
     "list_summary" => { en: "{done}/{total} finished", zh: "已完成 {done}/{total}", ja: "完了 {done}/{total}" },
-    "list_pending" => { en: "Pending", zh: "待转换", ja: "変換待ち" },
+    "list_pending" => { en: "Pending", zh: "待处理", ja: "処理待ち" },
     "list_completed" => { en: "Completed", zh: "已完成", ja: "完了済み" },
     "list_running" => { en: "{pct}  {eta} left", zh: "{pct} · 还要 {eta}", ja: "{pct} · 残り {eta}" },
     "list_done" => { en: "done - {path}", zh: "完成 · {path}", ja: "完了 · {path}" },
@@ -231,7 +232,7 @@ strings! {
     "quality_desc_high" => { en: "Keep more detail", zh: "保留更多细节", ja: "より多くのディテールを保持" },
     "quality_desc_medium" => { en: "Balanced · default", zh: "均衡 · 默认", ja: "バランス · 既定" },
     "quality_desc_low" => { en: "Smaller files", zh: "体积更小", ja: "より小さなファイル" },
-        "parallel" => { en: "Parallel", zh: "同时转换", ja: "同時変換数" },
+        "parallel" => { en: "Parallel", zh: "同时处理", ja: "同時処理" },
     "parallel_unit" => { en: "files", zh: "个文件", ja: "ファイル" },
     "parallel_desc" => { en: "How many videos encode at the same time", zh: "同时编码的视频数量", ja: "同時にエンコードする本数" },
     "output_section" => { en: "Save to", zh: "保存到", ja: "保存先" },
@@ -316,7 +317,6 @@ strings! {
 
     // ------------------------------------------------------------ output templates
     "output_template" => { en: "Output template", zh: "输出模板", ja: "出力テンプレート" },
-    "template_last_used" => { en: "Last used", zh: "上次选用", ja: "前回使用" },
     "tip_template" => { en: "Choose an output template: video codec and container", zh: "选择输出模板：视频编码与封装", ja: "出力テンプレートを選択: ビデオコーデックとコンテナ" },
     "log_template_switched" => { en: "Output template switched to {target}", zh: "输出模板切换为 {target}", ja: "出力テンプレートを {target} に切り替えました" },
     "log_no_encoder_codec" => { en: "No usable encoder found for {codec}; none of its listed encoders could start.", zh: "未找到可用的 {codec} 编码器 —— 该编码下列出的编码器都无法启动。", ja: "使用可能な {codec} エンコーダーが見つかりません - 一覧のエンコーダーはどれも起動できませんでした。" },
@@ -419,7 +419,7 @@ strings! {
     "subs_restore_all" => { en: "Restore all", zh: "全部恢复", ja: "すべて復元" },
     "subs_remove_tip" => { en: "Mark this embedded subtitle to be left out when remuxing. The source file is never changed.", zh: "标记移除此内嵌字幕轨（仅换封装时不带入）；源文件不会被修改。", ja: "この内蔵字幕を再封装時に含めないよう指定します。元ファイルは変更されません。" },
     "encoder_note_low_speed" => { en: "low speed", zh: "较慢", ja: "低速" },
-    "subs_none_found" => { en: "No same-name .srt/.ass/.vtt found beside this video. Use “Add subtitles…” to pick files; you can also extract embedded text subtitles below.", zh: "视频旁没有发现同名的 .srt / .ass / .vtt 字幕。可以点右上角「添加字幕…」选择文件，也可以在下方提取文件内嵌的文字字幕。", ja: "同じ名前の .srt/.ass/.vtt が見つかりません。「字幕を追加…」で選ぶか、下の内蔵テキスト字幕を抽出できます。" },
+    "subs_none_found" => { en: "No same-name .srt / .ass / .vtt subtitles found beside this video. Use \u{201c}Add subtitles\u{2026}\u{201d} at the top right to choose a file.", zh: "视频旁没有发现同名的 .srt / .ass / .vtt 字幕。可以点右上角「添加字幕…」选择文件。", ja: "この動画の近くに同名の .srt / .ass / .vtt 字幕が見つかりません。右上の「字幕を追加…」からファイルを選んでください。" },
     "subs_apply" => { en: "Apply subtitles", zh: "应用字幕", ja: "字幕を適用" },
     "subs_incompatible" => { en: "{file} is not supported by {target}; choose another template or deselect it.", zh: "{file} 的格式不被 {target} 支持；请换一个输出模板，或取消选择这个字幕。", ja: "{file} は {target} でサポートされていません。テンプレートを変えるか選択を外してください。" },
     "subs_audio_only_title" => { en: "Subtitles need a video output", zh: "仅音频输出不包含字幕", ja: "字幕には映像出力が必要です" },
@@ -440,6 +440,148 @@ strings! {
     "log_subtitle_extract_failed" => { en: "Subtitle extraction failed: {detail}", zh: "字幕提取失败：{detail}", ja: "字幕の抽出に失敗しました: {detail}" },
     "mb_subtitle_incompatible_title" => { en: "A subtitle does not fit this output", zh: "有字幕不兼容当前输出模板", ja: "この出力テンプレートに合わない字幕があります" },
     "mb_subtitle_incompatible_msg" => { en: "{file}: {sub} cannot be embedded in {target}. Open its Subtitles panel to choose another file, or pick a compatible template. Nothing was started.", zh: "{file}：{sub} 无法封装进 {target}。请打开该文件的字幕面板更换字幕，或换一个兼容模板。尚未开始转换。", ja: "{file}: {sub} は {target} に埋め込めません。字幕パネルで別のファイルを選ぶか、対応テンプレートに変更してください。変換は開始していません。" },
+    // ------------------------------------------------------------ task queue
+    // Task families returned by `TaskKind::label_key`.
+    "task_kind_convert" => { en: "Convert", zh: "格式转换", ja: "変換" },
+    "task_kind_remux" => { en: "Remux only", zh: "仅换封装", ja: "再封装のみ" },
+    "task_kind_audio_only" => { en: "Extract audio", zh: "提取音频", ja: "音声を抽出" },
+    "task_kind_video_only" => { en: "Video only", zh: "仅画面", ja: "映像のみ" },
+    "task_kind_separate" => { en: "Separate", zh: "分开保存", ja: "別々に保存" },
+    "task_kind_merge" => { en: "Merge", zh: "顺序合并", ja: "結合" },
+    "task_template_title" => { en: "Task template", zh: "任务模板", ja: "タスクテンプレート" },
+    "task_template_pick" => { en: "Choose a template", zh: "选择模板", ja: "テンプレートを選択" },
+    "step_1_pick_template" => { en: "Step 1 · Pick a template", zh: "第一步 · 选模板", ja: "ステップ1 · テンプレートを選択" },
+    "step_2_add_files" => { en: "Step 2 · Add files, adjust settings, then add to the queue.", zh: "第二步 · 添加文件并调节参数，然后加入队列。", ja: "ステップ2 · ファイルを追加して設定を調整し、キューに追加。" },
+    "step_3_tune_params" => { en: "Step 3 · Fine-tune settings", zh: "第三步 · 微调参数", ja: "ステップ3 · 設定を微調整" },
+    "step_4_enqueue" => { en: "Step 4 · Add to queue", zh: "第四步 · 加入队列", ja: "ステップ4 · キューに追加" },
+
+    // Queue lifecycle returned by `Lifecycle::key`.
+    "lifecycle_stopped" => { en: "Stopped", zh: "已停止", ja: "停止済み" },
+    "lifecycle_running" => { en: "Tasks running", zh: "任务执行中", ja: "タスクを実行中" },
+    "lifecycle_paused" => { en: "Paused", zh: "已暂停", ja: "一時停止中" },
+
+    // Queue actions. Pause and Stop reuse `pause_conversion` / `stop_conversion`.
+    "btn_start" => { en: "Start", zh: "开始", ja: "開始" },
+    "btn_resume" => { en: "Resume", zh: "继续", ja: "再開" },
+    "btn_add_to_queue" => { en: "Add to Queue", zh: "加入到任务队列", ja: "タスクキューに追加" },
+    "btn_update_snapshot" => { en: "Update Task Snapshot", zh: "更新任务快照", ja: "タスクスナップショットを更新" },
+    "btn_cancel_edit" => { en: "Cancel Edit", zh: "取消编辑", ja: "編集をキャンセル" },
+    "draft_section_title" => { en: "New Task Draft", zh: "新建任务草稿", ja: "新しいタスクの下書き" },
+    "tasks_section_title" => { en: "Task Queue", zh: "任务队列", ja: "タスクキュー" },
+    "collapse_section" => { en: "Collapse", zh: "收起", ja: "折りたたむ" },
+    "expand_section" => { en: "Expand", zh: "展开", ja: "展開" },
+    "tasks_empty" => { en: "No tasks yet. Add files, then add them to the task queue.", zh: "还没有任务。添加文件并加入到任务队列。", ja: "タスクはまだありません。ファイルを追加してタスクキューに入れてください。" },
+    "editing_banner" => { en: "Editing task snapshot", zh: "正在编辑任务快照", ja: "タスクスナップショットを編集中" },
+    "edit_restart_warning" => { en: "Part of this task has already run. After updating, all files will run again from the beginning next time.", zh: "该任务已执行过一部分，更新后下次将从头重跑全部文件", ja: "このタスクは一部実行済みです。更新すると、次回はすべてのファイルが最初からやり直しになります。" },
+    "task_locked_tip" => { en: "This task is running. Stop it to edit the task.", zh: "任务执行中，停止后可编辑任务", ja: "このタスクは実行中です。編集するには停止してください。" },
+
+    // Task badges. A completed task stays in the queue and shows this in place.
+    "task_status_done" => { en: "Completed", zh: "已完成", ja: "完了" },
+    // Follows the first input's filename on a multi-file task card; {n} counts
+    // only the additional inputs, not the first one.
+    "task_more_files" => { en: "and {n} more file(s)", zh: "与额外 {n} 个文件", ja: "と追加 {n} ファイル" },
+    "task_status_queued" => { en: "Pending", zh: "待处理", ja: "処理待ち" },
+    "task_status_future" => { en: "Upcoming", zh: "将执行", ja: "実行予定" },
+    "task_status_interrupted" => { en: "Interrupted · can resume", zh: "已中断，可继续", ja: "中断済み · 再開できます" },
+    "task_status_failed" => { en: "Failed", zh: "失败", ja: "失敗" },
+    "task_status_partial" => { en: "Partly failed", zh: "部分失败", ja: "一部失敗" },
+
+    // ------------------------------------------------------------ friendly failures
+    // `fail_human_*` explains what happened in plain words; `fail_fix_*` says what
+    // the user can do. The raw engine text is shown separately and untouched.
+    "fail_human_ffmpeg_missing" => { en: "The conversion engine is missing or could not be started.", zh: "转换引擎缺失或无法启动。", ja: "変換エンジンが見つからないか、起動できませんでした。" },
+    "fail_fix_ffmpeg_missing" => { en: "Reinstall the app, or put ffmpeg.exe back in the app's folder, then try again.", zh: "请重新安装软件，或把 ffmpeg.exe 放回软件所在文件夹后重试。", ja: "アプリを再インストールするか、ffmpeg.exe をアプリのフォルダに戻してから再試行してください。" },
+
+    "fail_human_source_missing" => { en: "The source video is missing or can't be opened.", zh: "找不到原视频，或者它已经打不开了。", ja: "元の動画が見つからないか、開けません。" },
+    "fail_fix_source_missing" => { en: "Check that the file is still in its original place and hasn't been renamed, then add it again.", zh: "请确认文件还在原处、没有改名，然后重新添加。", ja: "ファイルが元の場所にあり、名前が変わっていないか確認してから、もう一度追加してください。" },
+
+    "fail_human_encoder_unavailable" => { en: "The selected encoding method isn't available on this computer.", zh: "这台电脑无法使用所选的编码方式。", ja: "このパソコンでは、選択したエンコード方法を使えません。" },
+    "fail_fix_encoder_unavailable" => { en: "Choose another encoding option or template, or update the graphics driver and re-detect.", zh: "请换一种编码加速方式或模板，也可以更新显卡驱动后重新检测。", ja: "別のエンコード方法かテンプレートを選ぶか、GPU ドライバーを更新して再検出してください。" },
+
+    "fail_human_video_integrity" => { en: "The converted picture doesn't match the original, so the result wasn't kept.", zh: "转换后的画面和原视频对不上，结果没有保留。", ja: "変換後の映像が元の動画と一致しないため、結果は保存されませんでした。" },
+    "fail_fix_video_integrity" => { en: "Try again with a different template or encoding option. If it keeps happening, the source video may be damaged.", zh: "请换个模板或编码方式重试；如果反复出现，原视频可能已经损坏。", ja: "別のテンプレートかエンコード方法で再試行してください。何度も起きる場合は、元の動画が破損している可能性があります。" },
+
+    "fail_human_audio_failed" => { en: "The sound couldn't be exported correctly.", zh: "声音没能正确导出。", ja: "音声を正しく書き出せませんでした。" },
+    "fail_fix_audio_failed" => { en: "Try another audio format or template, or turn off loudness levelling and try again.", zh: "请换一种音频格式或模板，或者关闭响度均衡后重试。", ja: "別の音声形式かテンプレートを選ぶか、ラウドネス調整をオフにして再試行してください。" },
+
+    "fail_human_output_unwritable" => { en: "The output folder can't be written to.", zh: "无法写入输出文件夹。", ja: "出力先フォルダに書き込めません。" },
+    "fail_fix_output_unwritable" => { en: "Choose another output folder, and make sure the disk has enough free space and isn't read-only.", zh: "请换一个输出文件夹，并确认磁盘空间足够、不是只读的。", ja: "別の出力先フォルダを選び、ディスクの空き容量が十分で、書き込み禁止になっていないか確認してください。" },
+
+    "fail_human_output_publish_failed" => { en: "The finished file couldn't be saved to the output folder.", zh: "完成的文件没能保存到输出文件夹。", ja: "完成したファイルを出力先フォルダに保存できませんでした。" },
+    "fail_fix_output_publish_failed" => { en: "The file may be open in another program or locked. Close it, or choose another output folder, then try again.", zh: "目标文件可能正被其他程序打开或占用，请先关闭它，或换一个输出文件夹后重试。", ja: "出力先のファイルが別のアプリで開かれているか、使用中の可能性があります。閉じるか、別の出力先フォルダを選んで再試行してください。" },
+
+    "fail_human_subtitle_unsupported" => { en: "This subtitle can't be used with the chosen output format.", zh: "所选的输出格式不支持当前字幕。", ja: "選択した出力形式では、この字幕を使えません。" },
+    "fail_fix_subtitle_unsupported" => { en: "Choose another subtitle file or template, or deselect this subtitle, then try again.", zh: "请换一个字幕文件或模板，或取消选择这条字幕后再试。", ja: "別の字幕ファイルかテンプレートを選ぶか、この字幕の選択を外してから再試行してください。" },
+
+    "fail_human_no_audio" => { en: "This video has no sound, so there is nothing to extract.", zh: "这个视频没有声音，无法提取音频。", ja: "この動画には音声がないため、音声を書き出せません。" },
+    "fail_fix_no_audio" => { en: "Choose a video that has sound, or pick a template that doesn't extract audio.", zh: "请选择带声音的视频，或换一个不需要提取音频的模板。", ja: "音声のある動画を選ぶか、音声を取り出さないテンプレートを選んでください。" },
+
+    "fail_human_invalid_combination" => { en: "Some of these settings can't be used together.", zh: "这些设置不能同时使用。", ja: "これらの設定は同時に使えません。" },
+    "fail_fix_invalid_combination" => { en: "Remux only handles whole files and can't be combined with trimming or loudness levelling. Adjust the settings or clear the trim range, then try again.", zh: "仅换封装只能处理完整文件，不能和剪辑或响度均衡同用；请调整设置或清除剪辑区间后再试。", ja: "再封装のみはファイル全体が対象で、トリミングやラウドネス調整とは併用できません。設定を変えるか、トリミング範囲を解除してから再試行してください。" },
+
+    "fail_human_encoder_failed" => { en: "Conversion failed while processing the video.", zh: "处理视频时转换失败。", ja: "動画の処理中に変換が失敗しました。" },
+    "fail_fix_encoder_failed" => { en: "Try again with a different encoding option or template. The technical details below can help pinpoint the cause.", zh: "请换一种编码方式或模板重试；下方的技术细节有助于定位原因。", ja: "別のエンコード方法かテンプレートで再試行してください。下の技術的な詳細が原因の特定に役立ちます。" },
+
+    "fail_human_unknown" => { en: "Something went wrong during conversion.", zh: "转换时出现了未知问题。", ja: "変換中に原因不明の問題が発生しました。" },
+    "fail_fix_unknown" => { en: "Try again. If it still fails, copy the technical details and check the log.", zh: "请重试一次；如果仍然失败，可以复制技术细节并查看日志。", ja: "もう一度お試しください。それでも失敗する場合は、技術的な詳細をコピーしてログを確認してください。" },
+
+    // ------------------------------------------------------------ error details
+    "err_reason_label" => { en: "Reason", zh: "原因", ja: "原因" },
+    "err_raw_label" => { en: "Actual error", zh: "实际错误", ja: "実際のエラー" },
+    "btn_copy_raw" => { en: "Copy technical details", zh: "复制技术细节", ja: "技術的な詳細をコピー" },
+    "btn_copied" => { en: "Copied", zh: "已复制", ja: "コピーしました" },
+
+    // ------------------------------------------------------------ task UI additions
+    "editing_banner_detail" => { en: "Task {n} · {kind} · {files} files · {name}", zh: "任务 {n} · {kind} · {files} 个文件 · {name}", ja: "タスク {n} · {kind} · {files} ファイル · {name}" },
+    "tasks_checked_stats" => { en: "Selected {checked}/{total}", zh: "已选 {checked}/{total}", ja: "選択 {checked}/{total}" },
+    "task_status_unchecked" => { en: "Not selected", zh: "未勾选", ja: "未選択" },
+    "task_failed_count" => { en: "{n} failed", zh: "{n} 个失败", ja: "{n} 件失敗" },
+    "task_chip_loudness" => { en: "Loudness", zh: "响度", ja: "ラウドネス" },
+    "task_chip_trim" => { en: "Trim {n}", zh: "剪辑 {n}", ja: "トリミング {n}" },
+    "task_chip_subs" => { en: "Subtitles {n}", zh: "字幕 {n}", ja: "字幕 {n}" },
+    "editing_inputs_title" => { en: "Task snapshot · inputs", zh: "任务快照 · 输入文件", ja: "タスクスナップショット · 入力" },
+    "editing_badge" => { en: "Editing", zh: "编辑中", ja: "編集中" },
+    "task_enqueue_empty_hint" => { en: "Load files first", zh: "请先载入文件", ja: "先にファイルを追加してください" },
+        "edit_switch_dirty" => { en: "Finish or cancel the current snapshot edit first.", zh: "请先更新或取消当前快照编辑。", ja: "先に現在のスナップショット編集を更新またはキャンセルしてください。" },
+    "log_task_edit_started" => { en: "Editing task snapshot {n}", zh: "开始编辑任务 {n} 的快照", ja: "タスク {n} のスナップショット編集を開始" },
+    "status_edit_cancelled" => { en: "Snapshot edit cancelled", zh: "已取消快照编辑", ja: "スナップショット編集をキャンセルしました" },
+    "log_task_snapshot_updated" => { en: "Updated task snapshot {n}: {name}", zh: "已更新任务 {n} 的参数快照：{name}", ja: "タスク {n} のスナップショットを更新しました: {name}" },
+    "status_task_updated" => { en: "Updated task {n} snapshot", zh: "已更新任务 {n} 的快照", ja: "タスク {n} のスナップショットを更新しました" },
+    "log_task_enqueued" => { en: "Added task to queue: {name} ({n} files)", zh: "已加入任务队列：{name}（{n} 个文件）", ja: "タスクキューに追加: {name}（{n} ファイル）" },
+    "status_task_enqueued" => { en: "Added to task queue · {n} task(s)", zh: "已加入任务队列 · 共 {n} 个任务", ja: "タスクキューに追加 · {n} 件" },
+    "log_task_preflight_failed" => { en: "Task {name} could not start: {err}", zh: "任务 {name} 无法开始：{err}", ja: "タスク {name} を開始できません: {err}" },
+    "draft_pending_title" => { en: "Draft files are not in the queue yet", zh: "草稿里的文件还没加入任务队列", ja: "下書きのファイルがまだキューに入っていません" },
+    "draft_pending_body" => { en: "Click \u{201c}Add to Queue\u{201d} in the right sidebar first.", zh: "请先点击右栏底部的「加入到任务队列」。", ja: "先に右パネル下部の「タスクキューに追加」をクリックしてください。" },
+    "draft_pending_short" => { en: "Draft files not added to the task queue", zh: "草稿文件尚未加入任务队列", ja: "下書きのファイルがまだキューに追加されていません" },
+    "no_tasks_queued_title" => { en: "No tasks to run", zh: "没有可执行的任务", ja: "実行できるタスクがありません" },
+    "no_tasks_queued_body" => { en: "Load files and add them to the task queue first.", zh: "请先载入文件并加入到任务队列。", ja: "先にファイルを追加してタスクキューに入れてください。" },
+    "finish_edit_before_start" => { en: "Update or cancel the snapshot edit first", zh: "请先更新或取消快照编辑", ja: "先にスナップショット編集を更新するかキャンセルしてください" },
+    "edit_locked_status" => { en: "Stop the current run before editing the queue", zh: "请先停止当前运行再编辑队列", ja: "キューを編集する前に実行を停止してください" },
+    "task_progress_title" => { en: "Task {task}/{tasks} · {name} · files {done}/{total}", zh: "任务 {task}/{tasks} · {name} · 文件 {done}/{total}", ja: "タスク {task}/{tasks} · {name} · ファイル {done}/{total}" },
+    "footer_tasks_summary" => { en: "{checked}/{total} tasks selected", zh: "已选 {checked}/{total} 个任务", ja: "{total} 件中 {checked} 件選択" },
+    "draft_mode_tag" => { en: "New task draft", zh: "新任务草稿", ja: "新タスク下書き" },
+    "task_snapshot_title" => { en: "Task snapshot · Task {n}", zh: "任务快照 · 任务 {n}", ja: "タスクスナップショット · タスク {n}" },
+    "unsaved_changes" => { en: "Unsaved changes", zh: "有未保存的修改", ja: "保存されていない変更があります" },
+    "discard_edit_title" => { en: "Discard unsaved snapshot changes?", zh: "放弃未保存的快照修改？", ja: "保存されていないスナップショットの変更を破棄しますか？" },
+    "discard_edit_msg" => { en: "Your changes to this task snapshot will be lost.", zh: "你对这个任务快照的修改将不会保存。", ja: "このタスクスナップショットへの変更は保存されません。" },
+    "discard_edit_confirm" => { en: "Discard changes", zh: "放弃修改", ja: "変更を破棄" },
+    "discard_edit_keep" => { en: "Keep editing", zh: "继续编辑", ja: "編集を続ける" },
+    "task_kind_convert_desc" => { en: "Re-encode into the selected format", zh: "重新编码成你选的格式", ja: "選択した形式に再エンコード" },
+    "task_kind_remux_desc" => { en: "Copy streams into another container without re-encoding", zh: "不重新编码，只换封装", ja: "再エンコードせずコンテナだけ変更" },
+    "task_kind_audio_only_desc" => { en: "Extract only the sound track", zh: "只提取声音", ja: "音声だけを書き出す" },
+    "task_kind_video_only_desc" => { en: "Keep only the picture, drop audio", zh: "只保留画面，去掉声音", ja: "映像のみを残す" },
+    "task_kind_separate_desc" => { en: "Save the video and a separate audio file", zh: "主成片和单独音轨分开保存", ja: "映像と音声を別々に保存" },
+    "task_kind_merge_desc" => { en: "Join ordered clips into one video", zh: "把多段按顺序拼成一个成片", ja: "順番に結合して 1 本にする" },
+    "menu_edit_snapshot" => { en: "Edit task snapshot", zh: "编辑任务快照", ja: "タスクスナップショットを編集" },
+    "menu_move_front" => { en: "Move to top", zh: "移到最前", ja: "先頭へ移動" },
+    "menu_move_back" => { en: "Move to bottom", zh: "移到最后", ja: "最後へ移動" },
+    "menu_remove_task" => { en: "Remove task", zh: "移除任务", ja: "タスクを削除" },
+    "clear_tasks" => { en: "Clear tasks", zh: "清空任务队列", ja: "タスクをクリア" },
+    "parallel_short" => { en: "Concurrency", zh: "并发", ja: "同時実行" },
+    "completed_group_stats" => { en: "{n} done", zh: "完成 {n} 个文件", ja: "{n} 件完了" },
+    "completed_group_stats_failed" => { en: "{done} done · {failed} failed", zh: "完成 {done} · 失败 {failed}", ja: "完了 {done} · 失敗 {failed}" },
+    "completed_tasks_stats" => { en: "Completed tasks · {n}", zh: "已完成任务 · {n}", ja: "完了したタスク · {n}" },
+    "completed_tasks_stats_failed" => { en: "Completed tasks · {n} · {failed} failed", zh: "已完成任务 · {n} · 失败 {failed}", ja: "完了したタスク · {n} · 失敗 {failed}" },
 }
 
 /// Look up one string; unknown keys return a visible `?` placeholder.
@@ -465,4 +607,78 @@ pub fn tf(lang: Lang, key: &str, args: &[(&str, &str)]) -> String {
         text = text.replace(&format!("{{{name}}}"), value);
     }
     text
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::task_model::{FailureReason, Lifecycle, TaskKind};
+
+    #[test]
+    fn i18n_covers_task_model_keys() {
+        let mut keys: Vec<&'static str> = TaskKind::ALL.iter().map(|kind| kind.label_key()).collect();
+        keys.extend([Lifecycle::Stopped, Lifecycle::Running, Lifecycle::Paused].map(Lifecycle::key));
+        for reason in [
+            FailureReason::FfmpegMissing,
+            FailureReason::SourceMissing,
+            FailureReason::EncoderUnavailable,
+            FailureReason::VideoIntegrity,
+            FailureReason::AudioFailed,
+            FailureReason::OutputUnwritable,
+            FailureReason::OutputPublishFailed,
+            FailureReason::SubtitleUnsupported,
+            FailureReason::NoAudioTrack,
+            FailureReason::InvalidCombination,
+            FailureReason::EncoderFailed,
+            FailureReason::Unknown,
+        ] {
+            keys.push(reason.human_key());
+            keys.push(reason.suggestion_key());
+        }
+        for key in keys {
+            for lang in [Lang::En, Lang::Zh, Lang::Ja] {
+                assert_ne!(tr(lang, key), "?", "{key} missing for {lang:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn i18n_covers_task_queue_ui_keys() {
+        for key in [
+            "task_template_title",
+            "task_template_pick",
+            "btn_start",
+            "btn_resume",
+            "btn_add_to_queue",
+            "btn_update_snapshot",
+            "btn_cancel_edit",
+            "step_1_pick_template",
+            "step_2_add_files",
+            "step_3_tune_params",
+            "step_4_enqueue",
+            "draft_section_title",
+            "tasks_section_title",
+            "collapse_section",
+            "expand_section",
+            "tasks_empty",
+            "editing_banner",
+            "edit_restart_warning",
+            "task_locked_tip",
+            "task_status_done",
+            "task_more_files",
+            "task_status_queued",
+            "task_status_future",
+            "task_status_interrupted",
+            "task_status_failed",
+            "task_status_partial",
+            "err_reason_label",
+            "err_raw_label",
+            "btn_copy_raw",
+            "btn_copied",
+        ] {
+            for lang in [Lang::En, Lang::Zh, Lang::Ja] {
+                assert_ne!(tr(lang, key), "?", "{key} missing for {lang:?}");
+            }
+        }
+    }
 }

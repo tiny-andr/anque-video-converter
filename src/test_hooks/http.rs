@@ -14,6 +14,8 @@ use serde_json::{json, Map, Value};
 
 use super::session::ActionEffect;
 use super::{ServerShared, API_VERSION};
+use crate::i18n::{tr, Lang};
+use crate::task_model::{classify_failure, FailureReason};
 
 pub const MAX_HEADER_BYTES: usize = 16 * 1024;
 pub const MAX_BODY_BYTES: usize = 1024 * 1024;
@@ -60,6 +62,11 @@ impl HttpResponse {
         let mut map = Map::new();
         map.insert("code".into(), Value::String(err.code.clone()));
         map.insert("message".into(), Value::String(err.message.clone()));
+        let reason = reason_for_api_error(&err.code, &err.message);
+        map.insert("reason_key".into(), Value::String(reason.human_key().to_string()));
+        map.insert("human".into(), Value::String(tr(Lang::En, reason.human_key()).to_string()));
+        map.insert("suggestion".into(), Value::String(tr(Lang::En, reason.suggestion_key()).to_string()));
+        map.insert("raw".into(), Value::String(err.message.clone()));
         for (k, v) in &err.extra {
             map.insert(k.clone(), v.clone());
         }
@@ -81,10 +88,31 @@ impl HttpResponse {
     }
 }
 
+/// Every API error shares the same structured failure shape as worker
+/// failures: a stable reason key plus human explanation, suggestion and the
+/// untouched raw message.
+fn reason_for_api_error(code: &str, message: &str) -> FailureReason {
+    match code {
+        "ffmpeg_unavailable" => FailureReason::FfmpegMissing,
+        "invalid_argument" | "unknown_action" | "remux_blocked" | "no_files" | "no_tasks_checked" | "task_locked"
+        | "task_editing" | "edit_active" | "not_editing" | "not_running" | "not_paused" | "batch_busy" => {
+            FailureReason::InvalidCombination
+        }
+        "subtitle_probe_failed" | "subtitle_bitmap" | "subtitle_extract_failed" => FailureReason::SubtitleUnsupported,
+        "ffmpeg_failed" => FailureReason::EncoderFailed,
+        _ => classify_failure(&format!("{code}: {message}")),
+    }
+}
+
 fn error_json(code: &str, message: &str, extra: Option<(&str, Value)>) -> Value {
     let mut err = Map::new();
     err.insert("code".into(), Value::String(code.to_string()));
     err.insert("message".into(), Value::String(message.to_string()));
+    let reason = reason_for_api_error(code, message);
+    err.insert("reason_key".into(), Value::String(reason.human_key().to_string()));
+    err.insert("human".into(), Value::String(tr(Lang::En, reason.human_key()).to_string()));
+    err.insert("suggestion".into(), Value::String(tr(Lang::En, reason.suggestion_key()).to_string()));
+    err.insert("raw".into(), Value::String(message.to_string()));
     if let Some((k, v)) = extra {
         err.insert(k.to_string(), v);
     }
@@ -340,6 +368,11 @@ fn dispatch_inner(shared: &Arc<ServerShared>, request: &HttpRequest) -> HttpResp
             HttpResponse::json(200, session.snapshot())
         }
         (_, "/v1/state") => method_not_allowed("GET"),
+        ("GET", "/v1/catalog") => {
+            let session = shared.lock_session();
+            HttpResponse::json(200, session.catalog())
+        }
+        (_, "/v1/catalog") => method_not_allowed("GET"),
         ("GET", "/v1/events") => handle_events(shared, &request.query),
         (_, "/v1/events") => method_not_allowed("GET"),
         ("POST", "/v1/action") => handle_action(shared, request),

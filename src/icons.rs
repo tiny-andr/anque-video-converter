@@ -71,6 +71,50 @@ pub fn stop(p: &Painter, r: Rect, color: Color32, _w: f32) {
     p.rect_filled(square, CornerRadius::same(radius), color);
 }
 
+/// Drag handle: two columns of three soft dots, used on reorderable rows.
+/// Dot size follows both the stroke weight and the icon box so the grip stays
+/// visible at 16 px without looking heavy at toolbar sizes.
+pub fn grip(p: &Painter, r: Rect, color: Color32, w: f32) {
+    let radius = (w * 0.72).max(r.width() * 0.065);
+    for x in [0.34f32, 0.66] {
+        for y in [0.24f32, 0.5, 0.76] {
+            p.circle_filled(at(r, x, y), radius, color);
+        }
+    }
+}
+
+/// Edit: an outlined pencil leaning from its point at the lower-left to its
+/// cap at the upper-right. `along` runs from the point toward the cap and
+/// `across` is the perpendicular offset, so the cone, barrel and seam stay
+/// symmetric. Corners are rounded with the same small dots as `check`.
+pub fn pencil(p: &Painter, r: Rect, color: Color32, w: f32) {
+    let diag = std::f32::consts::FRAC_1_SQRT_2;
+    let pt = |along: f32, across: f32| {
+        at(r, 0.11 + along * diag + across * diag, 0.89 - along * diag + across * diag)
+    };
+    let half_width = 0.10;
+    let tip = pt(0.0, 0.0);
+    let lower_shoulder = pt(0.27, half_width);
+    let lower_end = pt(0.97, half_width);
+    let upper_end = pt(0.97, -half_width);
+    let upper_shoulder = pt(0.27, -half_width);
+    let stroke = Stroke::new(w, color);
+    for (a, b) in [
+        (tip, lower_shoulder),
+        (lower_shoulder, lower_end),
+        (lower_end, upper_end),
+        (upper_end, upper_shoulder),
+        (upper_shoulder, tip),
+    ] {
+        p.line_segment([a, b], stroke);
+    }
+    // Seam where the sharpened wood meets the barrel.
+    p.line_segment([lower_shoulder, upper_shoulder], stroke);
+    for corner in [tip, lower_shoulder, lower_end, upper_end, upper_shoulder] {
+        p.circle_filled(corner, w * 0.5, color);
+    }
+}
+
 pub fn check(p: &Painter, r: Rect, color: Color32, w: f32) {
     let pts = [at(r, 0.18, 0.54), at(r, 0.41, 0.76), at(r, 0.84, 0.25)];
     for pair in pts.windows(2) {
@@ -94,6 +138,12 @@ pub fn alert(p: &Painter, r: Rect, color: Color32, w: f32) {
     // Exclamation mark in the lower body of the triangle.
     line(p, r, 0.5, 0.38, 0.5, 0.60, color, w);
     p.circle_filled(at(r, 0.5, 0.71), w * 0.55, color);
+}
+
+/// Warning: the same triangle-and-exclamation mark as [`alert`], exposed
+/// under the plain name for task-queue failure badges. One drawing, no fork.
+pub fn warning(p: &Painter, r: Rect, color: Color32, w: f32) {
+    alert(p, r, color, w);
 }
 
 pub fn sun(p: &Painter, r: Rect, color: Color32, w: f32) {

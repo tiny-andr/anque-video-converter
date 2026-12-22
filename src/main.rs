@@ -111,6 +111,66 @@ fn rounded_rect(x: f32, y: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> b
     dx * dx + dy * dy <= r * r
 }
 
+/// Smallest workspace the layout supports, in logical points.
+const MIN_INNER_SIZE: [f32; 2] = [1040.0, 660.0];
+/// Fallback only when the OS screen metrics are unavailable.
+const FALLBACK_INNER_SIZE: [f32; 2] = [1220.0, 920.0];
+/// The first window covers 75% of the primary screen's area. Area scales with
+/// the square of each edge, so both edges take sqrt(0.75) ≈ 86.6% of the
+/// screen rather than 75% each (which would fill only 56% of the area).
+const WINDOW_AREA_FRACTION: f32 = 0.75;
+
+/// Logical-point inner size for a screen given in logical points. Rounded to
+/// whole points; on very small screens the supported minimum wins.
+fn inner_size_for_screen(screen_w: f32, screen_h: f32) -> [f32; 2] {
+    if !screen_w.is_finite() || !screen_h.is_finite() || screen_w <= 0.0 || screen_h <= 0.0 {
+        return FALLBACK_INNER_SIZE;
+    }
+    let edge = WINDOW_AREA_FRACTION.sqrt();
+    [(screen_w * edge).round().max(MIN_INNER_SIZE[0]), (screen_h * edge).round().max(MIN_INNER_SIZE[1])]
+}
+
+/// Primary display size in winit's logical points. winit enables per-monitor
+/// DPI awareness when it creates the event loop, which happens after these
+/// options are built; enable the same mode first so both the pixel bounds and
+/// DPI are physical, then convert. Without this a scaled display would hand
+/// winit pixels where it expects points and the window would be oversized.
+#[cfg(target_os = "windows")]
+fn primary_screen_logical_size() -> Option<(f32, f32)> {
+    #[link(name = "user32")]
+    extern "system" {
+        fn SetProcessDpiAwarenessContext(value: isize) -> i32;
+        fn GetDpiForSystem() -> u32;
+        fn GetSystemMetrics(index: i32) -> i32;
+    }
+    const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: isize = -4;
+    const SM_CXSCREEN: i32 = 0;
+    const SM_CYSCREEN: i32 = 1;
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+        let dpi = GetDpiForSystem();
+        let w = GetSystemMetrics(SM_CXSCREEN);
+        let h = GetSystemMetrics(SM_CYSCREEN);
+        if dpi == 0 || w <= 0 || h <= 0 {
+            return None;
+        }
+        let scale = dpi as f32 / 96.0;
+        Some((w as f32 / scale, h as f32 / scale))
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+fn primary_screen_logical_size() -> Option<(f32, f32)> {
+    None
+}
+
+fn default_inner_size() -> [f32; 2] {
+    match primary_screen_logical_size() {
+        Some((w, h)) => inner_size_for_screen(w, h),
+        None => FALLBACK_INNER_SIZE,
+    }
+}
+
 fn main() -> eframe::Result<()> {
     // `--update-result <report.json>` is reserved for the relaunch performed by
     // the updater; everything else stays a file/folder argument as before.
@@ -137,11 +197,12 @@ fn main() -> eframe::Result<()> {
     let update_report: Option<std::path::PathBuf> = parsed.update_report;
     let viewport = egui::ViewportBuilder::default()
         .with_title("Anque Video Converter")
-        // The sidebar gained the filename control; the default is taller so
-        // every setting stays visible without scrolling. Clamp to smaller
-        // logical work areas (high-DPI laptops); the sidebar still scrolls.
-        .with_inner_size([1220.0, 920.0])
-        .with_min_inner_size([1040.0, 660.0])
+        // Open at 75% of the primary screen's area (see inner_size_for_screen).
+        // Sizes are logical points so DPI scaling keeps the same visual share.
+        // The minimum is the smallest workspace the layout supports; egui still
+        // clamps to the monitor on unusually small displays.
+        .with_inner_size(default_inner_size())
+        .with_min_inner_size(MIN_INNER_SIZE)
         .with_clamp_size_to_monitor_size(true)
         .with_icon(Arc::new(make_icon()));
     let options = eframe::NativeOptions {
@@ -154,4 +215,43 @@ fn main() -> eframe::Result<()> {
         options,
         Box::new(move |cc| Ok(Box::new(ConverterApp::new(cc, initial.clone(), update_report.clone())))),
     )
+}
+
+#[cfg(test)]
+mod window_size_tests {
+    use super::*;
+
+    #[test]
+    fn startup_window_covers_three_quarters_of_the_screen_area() {
+        // Logical sizes cover 1920×1080 at 100% and 150%, 2560×1440, 4K and a
+        // small laptop panel. Both edges scale together so the aspect is kept.
+        // (1280×720 cannot honor 75% here: its target height is below the
+        // supported minimum, covered in the next test.)
+        for (screen_w, screen_h) in [(1920.0f32, 1080.0f32), (2560.0, 1440.0), (3840.0, 2160.0), (1366.0, 768.0)] {
+            let [w, h] = inner_size_for_screen(screen_w, screen_h);
+            let area_share = (w * h) / (screen_w * screen_h);
+            assert!((area_share - 0.75).abs() < 0.0015, "{screen_w}×{screen_h}: got {w}×{h} = {:.4} of the area", area_share);
+            assert!(w > 0.0 && h > 0.0);
+            if screen_w >= MIN_INNER_SIZE[0] && screen_h >= MIN_INNER_SIZE[1] {
+                assert!(w < screen_w && h < screen_h, "{screen_w}×{screen_h}: window must leave a margin");
+            }
+        }
+        // Regression: the default was 1220×920 (30% of this panel).
+        assert_eq!(inner_size_for_screen(2560.0, 1440.0), [2217.0, 1247.0]);
+        // A scaled display reports logical points (2560/1.5 × 1440/1.5); the
+        // requested logical size keeps the same share as the physical screen.
+        assert_eq!(inner_size_for_screen(1706.67, 960.0), [1478.0, 831.0]);
+    }
+
+    #[test]
+    fn unavailable_screen_metrics_fall_back_and_tiny_screens_keep_the_minimum() {
+        assert_eq!(inner_size_for_screen(f32::NAN, 1080.0), FALLBACK_INNER_SIZE);
+        assert_eq!(inner_size_for_screen(1920.0, f32::INFINITY), FALLBACK_INNER_SIZE);
+        assert_eq!(inner_size_for_screen(0.0, 0.0), FALLBACK_INNER_SIZE);
+        assert_eq!(inner_size_for_screen(-1920.0, 1080.0), FALLBACK_INNER_SIZE);
+        assert_eq!(inner_size_for_screen(800.0, 600.0), MIN_INNER_SIZE);
+        // 720p's 75% target is shorter than the smallest usable workspace, so
+        // width scales and height stops at the supported minimum.
+        assert_eq!(inner_size_for_screen(1280.0, 720.0), [1109.0, 660.0]);
+    }
 }

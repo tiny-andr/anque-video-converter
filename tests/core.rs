@@ -527,61 +527,75 @@ fn int_setting_is_clamped() {
 }
 
 #[test]
-fn missing_old_settings_get_defaults() {
-    let old: Map<String, Value> = json!({"output_dir": r"C:\Videos", "concurrency": 1, "encoder": "cpu"})
-        .as_object()
-        .unwrap()
-        .clone();
-    assert_eq!(saved_choice(&old, "quality", Quality::from_key, Quality::DEFAULT), Quality::Medium);
-    assert_eq!(saved_choice(&old, "resolution", Resolution::from_key, Resolution::DEFAULT), Resolution::Source);
-    assert_eq!(saved_choice(&old, "file_name_mode", FileNameMode::from_key, FileNameMode::DEFAULT), FileNameMode::Original);
+fn legacy_recipe_settings_are_ignored_and_only_preferences_restore() {
+    let tmp = TempDir::new("av1cfg_prefs");
+    let dir = tmp.path().to_string_lossy().into_owned();
+    let legacy: Map<String, Value> = json!({
+        "output_dir": dir,
+        "concurrency": 3,
+        "encoder": "cpu_aom",
+        "quality": "high",
+        "resolution": "1080p",
+        "file_name_mode": "random_suffix",
+        "output_template": "av1-webm",
+        "prores_profile": "4444_xq",
+        "output_content": "audio_only",
+        "audio_format": "flac",
+        "remux_only": true,
+        "loudness": true,
+        "language": "ja",
+        "theme": "light"
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+    let restored = SavedState::from_map(&legacy);
+    assert_eq!(restored.output_dir, dir);
+    assert_eq!(restored.concurrency, 3);
+    assert_eq!(restored.language.as_deref(), Some("ja"));
+    assert_eq!(restored.theme.as_deref(), Some("light"));
 }
 
 #[test]
-fn saved_choices_survive() {
-    let saved: Map<String, Value> = json!({"quality": "low", "resolution": "720p", "file_name_mode": "random_suffix"}).as_object().unwrap().clone();
-    assert_eq!(saved_choice(&saved, "quality", Quality::from_key, Quality::DEFAULT), Quality::Low);
-    assert_eq!(saved_choice(&saved, "resolution", Resolution::from_key, Resolution::DEFAULT), Resolution::Hd720);
-    assert_eq!(saved_choice(&saved, "file_name_mode", FileNameMode::from_key, FileNameMode::DEFAULT), FileNameMode::RandomSuffix);
-}
-
-#[test]
-fn settings_record_persists_the_filename_mode() {
+fn settings_record_persists_only_long_lived_preferences() {
     let rec = SettingsRecord {
         output_dir: r"E:\out",
         concurrency: 2,
-        encoder: "cpu_aom",
-        quality: Quality::Medium,
-        resolution: Resolution::Source,
-        file_name_mode: FileNameMode::RandomSuffix,
-        output_template: "av1-webm",
-        prores_profile: ProResProfile::Four4444,
         language: "zh",
         theme: "dark",
-        output_content: anque_video_converter::p0::OutputContent::FullVideo,
-        audio_format: anque_video_converter::p0::AudioFormat::M4a,
-        remux_only: false,
-        loudness: false,
     };
     let map = rec.to_map();
-    assert_eq!(map.get("file_name_mode"), Some(&json!("random_suffix")));
-    assert_eq!(map.get("output_template"), Some(&json!("av1-webm")));
-    assert_eq!(map.get("prores_profile"), Some(&json!("4444")));
+    let keys: HashSet<&str> = map.keys().map(|k| k.as_str()).collect();
+    assert_eq!(keys, HashSet::from(["output_dir", "concurrency", "language", "theme"]));
+    for recipe in [
+        "output_template", "encoder", "quality", "resolution", "file_name_mode", "prores_profile",
+        "output_content", "audio_format", "remux_only", "loudness",
+    ] {
+        assert_eq!(map.get(recipe), None, "{recipe} is a task recipe, not a launch preference");
+    }
+    assert_eq!(map.get("output_dir"), Some(&json!(r"E:\out")));
+    assert_eq!(map.get("concurrency"), Some(&json!(2)));
     let restored = SavedState::from_map(&map);
-    assert_eq!(restored.file_name_mode, FileNameMode::RandomSuffix);
-    assert_eq!(restored.output_template.id, "av1-webm");
-    assert!(restored.output_template_remembered, "the saved template is restored and can be marked as last used");
-    assert_eq!(restored.prores_profile, ProResProfile::Four4444);
+    assert_eq!(restored.concurrency, 2);
+    assert_eq!(restored.language.as_deref(), Some("zh"));
+    assert_eq!(restored.theme.as_deref(), Some("dark"));
 }
 
 #[test]
-fn junk_values_fall_back() {
-    for junk in [json!("ultra"), json!(""), json!(null), json!(3), json!(["low"]), json!({"key": "low"})] {
-        let saved: Map<String, Value> = json!({"quality": junk, "resolution": junk, "file_name_mode": junk}).as_object().unwrap().clone();
-        assert_eq!(saved_choice(&saved, "quality", Quality::from_key, Quality::DEFAULT), Quality::Medium);
-        assert_eq!(saved_choice(&saved, "resolution", Resolution::from_key, Resolution::DEFAULT), Resolution::Source);
-        assert_eq!(saved_choice(&saved, "file_name_mode", FileNameMode::from_key, FileNameMode::DEFAULT), FileNameMode::Original);
+fn junk_ui_preferences_fall_back_to_defaults() {
+    for junk in [json!(3), json!(null), json!(["dark"]), json!({"key": "light"})] {
+        let saved: Map<String, Value> = json!({"language": junk, "theme": junk, "output_dir": junk}).as_object().unwrap().clone();
+        let restored = SavedState::from_map(&saved);
+        assert_eq!(restored.language, None);
+        assert_eq!(restored.theme, None);
+        assert_eq!(restored.output_dir, default_output_dir());
+        assert_eq!(restored.concurrency, 1);
     }
+    let wrong_choice: Map<String, Value> = json!({"language": "fr", "theme": "neon", "concurrency": 99}).as_object().unwrap().clone();
+    let restored = SavedState::from_map(&wrong_choice);
+    assert_eq!(restored.language, None);
+    assert_eq!(restored.theme, None);
+    assert_eq!(restored.concurrency, 16);
 }
 
 // ------------------------------------------------------------------ ffmpeg command

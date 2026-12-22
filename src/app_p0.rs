@@ -226,9 +226,6 @@ impl ConverterApp {
 
     // ------------------------------------------------------------ opening panels
     fn open_trim_dialog(&mut self, id: ItemId) {
-        if self.is_busy() {
-            return;
-        }
         if self.remux_only {
             self.set_notice(
                 NoticeKind::Warn,
@@ -272,7 +269,7 @@ impl ConverterApp {
     }
 
     fn open_subtitle_dialog(&mut self, id: ItemId) {
-        if self.is_busy() || self.trim_dialog.is_some() {
+        if self.trim_dialog.is_some() {
             return;
         }
         if self.output_content == OutputContent::AudioOnly {

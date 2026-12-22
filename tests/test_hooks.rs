@@ -533,20 +533,41 @@ fn state_defaults_include_p0_fields_and_persist_inside_isolated_config() {
         assert_eq!(state["settings"]["language"], json!("zh"));
 
         let saved = saved_config(&fixture);
-        assert_eq!(saved["output_template"], json!("hevc-mp4"));
-        assert_eq!(saved["quality"], json!("high"));
-        assert_eq!(saved["resolution"], json!("1080p"));
+        for recipe in [
+            "output_template", "encoder", "quality", "resolution", "file_name_mode", "prores_profile",
+            "output_content", "audio_format", "remux_only", "loudness",
+        ] {
+            assert_eq!(saved.get(recipe), None, "{recipe} is session-only and must not be written");
+        }
         assert_eq!(saved["language"], json!("zh"));
-        assert_eq!(saved["output_content"], json!("full_video"));
-        assert_eq!(saved["audio_format"], json!("m4a"));
-        assert_eq!(saved["remux_only"], json!(false));
-        assert_eq!(saved["loudness"], json!(false));
+        assert_eq!(saved["theme"], json!("dark"));
+        assert_eq!(saved["concurrency"], json!(1));
 
         let after = real.as_ref().and_then(|p| std::fs::metadata(p).ok()).and_then(|m| m.modified().ok());
         assert_eq!(before, after, "real %APPDATA% config must not be touched");
         guard.shutdown()
     };
     assert_eq!(port, 0);
+
+    // A new process with the same config keeps the preferences but starts
+    // from a brand-new default task draft.
+    let guard = ServerGuard::new(fixture.spawn());
+    let port = guard.port();
+    let state = state_of(port, &fixture.token);
+    assert_eq!(state["settings"]["language"], json!("zh"));
+    assert_eq!(state["settings"]["template"], json!("h264-mp4"));
+    assert_eq!(state["settings"]["video_codec"], json!("h264"));
+    assert_eq!(state["settings"]["quality"], json!("medium"));
+    assert_eq!(state["settings"]["prores_profile"], json!("422_hq"));
+    assert_eq!(state["settings"]["resolution"], json!("source"));
+    assert_eq!(state["settings"]["file_name_mode"], json!("original"));
+    assert_eq!(state["settings"]["output_content"], json!("full_video"));
+    assert_eq!(state["settings"]["audio_format"], json!("m4a"));
+    assert_eq!(state["settings"]["remux_only"], json!(false));
+    assert_eq!(state["settings"]["loudness"], json!(false));
+    assert_eq!(state["queue"], json!([]));
+    assert_eq!(state["tasks"], json!([]));
+    assert_eq!(guard.shutdown(), 0);
 }
 
 #[test]
@@ -592,7 +613,7 @@ fn select_template_and_log_clearing_update_state() {
 }
 
 #[test]
-fn p0_batch_settings_persist_and_normalize() {
+fn p0_batch_settings_change_session_draft_and_stay_out_of_config() {
     let fixture = Fixture::new("p0settings");
     let guard = ServerGuard::new(fixture.spawn());
     let port = guard.port();
@@ -601,17 +622,17 @@ fn p0_batch_settings_persist_and_normalize() {
     assert_eq!(r["output_content"], json!("audio_only"));
     assert_eq!(r["remux_only"], json!(false));
     assert_eq!(state_of(port, &fixture.token)["settings"]["output_content"], json!("audio_only"));
-    assert_eq!(saved_config(&fixture)["output_content"], json!("audio_only"));
+    assert_eq!(saved_config(&fixture).get("output_content"), None);
 
     let r = ok_json(&post_action(port, &fixture.token, json!({"action":"set_audio_format","format":"flac"})));
     assert_eq!(r["audio_format"], json!("flac"));
     assert_eq!(state_of(port, &fixture.token)["settings"]["audio_format"], json!("flac"));
-    assert_eq!(saved_config(&fixture)["audio_format"], json!("flac"));
+    assert_eq!(saved_config(&fixture).get("audio_format"), None);
 
     let r = ok_json(&post_action(port, &fixture.token, json!({"action":"set_loudness","enabled":true})));
     assert_eq!(r["loudness"], json!(true));
     assert_eq!(state_of(port, &fixture.token)["settings"]["loudness"], json!(true));
-    assert_eq!(saved_config(&fixture)["loudness"], json!(true));
+    assert_eq!(saved_config(&fixture).get("loudness"), None);
 
     ok_json(&post_action(port, &fixture.token, json!({"action":"set_output_content","content":"full_video"})));
     let r = ok_json(&post_action(port, &fixture.token, json!({"action":"set_remux_only","enabled":true})));
@@ -623,9 +644,9 @@ fn p0_batch_settings_persist_and_normalize() {
     assert_eq!(settings["loudness"], json!(false));
     assert_eq!(settings["output_content"], json!("full_video"));
     let saved = saved_config(&fixture);
-    assert_eq!(saved["remux_only"], json!(true));
-    assert_eq!(saved["loudness"], json!(false));
-    assert_eq!(saved["output_content"], json!("full_video"));
+    for recipe in ["remux_only", "loudness", "output_content", "audio_format", "quality", "resolution", "output_template"] {
+        assert_eq!(saved.get(recipe), None, "{recipe} must not be written to config");
+    }
 
     let blocked = post_action(port, &fixture.token, json!({"action":"set_loudness","enabled":true}));
     assert_eq!(blocked.status, 409);
@@ -661,17 +682,20 @@ fn p0_batch_settings_persist_and_normalize() {
     }
     assert_eq!(guard.shutdown(), 0);
 
-    // Pre-written contradictory config is normalised when reopened.
+    // Legacy recipe keys in an old config are ignored: the next launch opens
+    // a fresh default draft instead of restoring or half-normalising them.
     std::fs::write(
         &fixture.config,
-        r#"{"output_content":"audio_only","remux_only":true,"loudness":true}"#,
+        r#"{"output_content":"audio_only","remux_only":true,"loudness":true,"quality":"high"}"#,
     )
     .unwrap();
     let guard = ServerGuard::new(fixture.spawn());
     let settings = &state_of(guard.port(), &fixture.token)["settings"];
-    assert_eq!(settings["output_content"], json!("audio_only"));
+    assert_eq!(settings["output_content"], json!("full_video"));
+    assert_eq!(settings["audio_format"], json!("m4a"));
     assert_eq!(settings["remux_only"], json!(false));
-    assert_eq!(settings["loudness"], json!(true));
+    assert_eq!(settings["loudness"], json!(false));
+    assert_eq!(settings["quality"], json!("medium"));
     assert_eq!(guard.shutdown(), 0);
 }
 
@@ -728,7 +752,7 @@ fn original_filename_mode_is_forced_when_source_shares_output_directory() {
     assert_eq!(r["forced"], json!(true));
     assert_eq!(r["file_name_mode"], json!("random_suffix"));
     assert_eq!(state_of(port, &fixture.token)["settings"]["file_name_mode"], json!("random_suffix"));
-    assert_eq!(saved_config(&fixture)["file_name_mode"], json!("random_suffix"));
+    assert_eq!(saved_config(&fixture).get("file_name_mode"), None, "filename mode is a session recipe, not a saved preference");
 
     let out2 = fixture.output_root.join("out2");
     ok_json(&post_action(port, &fixture.token, json!({"action":"set_output_dir","path":out2.to_string_lossy()})));
@@ -736,7 +760,7 @@ fn original_filename_mode_is_forced_when_source_shares_output_directory() {
     assert_eq!(r["forced"], json!(false));
     assert_eq!(r["file_name_mode"], json!("original"));
     assert_eq!(state_of(port, &fixture.token)["settings"]["file_name_mode"], json!("original"));
-    assert_eq!(saved_config(&fixture)["file_name_mode"], json!("original"));
+    assert_eq!(saved_config(&fixture).get("file_name_mode"), None);
     assert_eq!(guard.shutdown(), 0);
 }
 
@@ -1534,7 +1558,8 @@ fn start_prechecks_p0_conflicts_before_spawning() {
     assert_eq!(error_code(&r), "ffmpeg_unavailable");
     assert_eq!(guard.shutdown(), 0);
 
-    // Pre-written remux+loudness config normalises loudness off.
+    // A legacy remux+loudness config is ignored on launch: the new draft is
+    // the clean default (full video, remux off, loudness off).
     let fixture = Fixture::new("prechecks2");
     std::fs::write(
         &fixture.config,
@@ -1543,7 +1568,7 @@ fn start_prechecks_p0_conflicts_before_spawning() {
     .unwrap();
     let guard = ServerGuard::new(fixture.spawn());
     let settings = &state_of(guard.port(), &fixture.token)["settings"];
-    assert_eq!(settings["remux_only"], json!(true));
+    assert_eq!(settings["remux_only"], json!(false));
     assert_eq!(settings["loudness"], json!(false));
     assert_eq!(settings["output_content"], json!("full_video"));
     assert_eq!(guard.shutdown(), 0);
@@ -1877,7 +1902,7 @@ fn real_trim_and_loudness_apply_to_output() {
     assert!(approx(trim["end_sec"].as_f64().unwrap(), 5.52));
     ok_json(&post_action(port, &fixture.token, json!({"action":"set_loudness","enabled":true})));
     assert_eq!(state_of(port, &fixture.token)["settings"]["loudness"], json!(true));
-    assert_eq!(saved_config(&fixture)["loudness"], json!(true));
+    assert_eq!(saved_config(&fixture).get("loudness"), None);
     ok_json(&post_action(port, &fixture.token, json!({"action":"select_backend","backend":"h264_cpu"})));
     let started = ok_json(&post_action(port, &fixture.token, json!({"action":"start"})));
     assert_eq!(started["batch_id"], json!(1));
@@ -1898,7 +1923,7 @@ fn real_trim_and_loudness_apply_to_output() {
         "audio samples {samples} vs expected ~{expected_samples}"
     );
     assert_eq!(state_of(port, &fixture.token)["settings"]["loudness"], json!(true));
-    assert_eq!(saved_config(&fixture)["loudness"], json!(true));
+    assert_eq!(saved_config(&fixture).get("loudness"), None);
 
     // Clear trim for a fresh pending item and switch loudness off.
     ok_json(&post_action(port, &fixture.token, json!({"action":"add_files","paths":[source.to_string_lossy()]})));
@@ -2874,8 +2899,8 @@ fn concurrent_requests_are_serialized_and_answered() {
     assert_eq!(state["settings"]["audio_format"], json!("flac"));
     assert_eq!(state["settings"]["theme"], json!("light"));
     let saved = saved_config(&fixture);
-    assert_eq!(saved["output_content"], json!("video_only"));
-    assert_eq!(saved["audio_format"], json!("flac"));
+    assert_eq!(saved.get("output_content"), None, "recipe changes stay in the session draft");
+    assert_eq!(saved.get("audio_format"), None);
     assert_eq!(saved["theme"], json!("light"));
     assert_eq!(guard.shutdown(), 0);
 }
@@ -3098,5 +3123,406 @@ fn real_repeated_batches_increment_ids_and_never_overwrite_existing_deliverables
     assert_eq!(state["last_batch"]["done"], json!(1));
     assert_work_cleaned(&out_dir);
     assert_no_ffmpeg_children();
+    assert_eq!(guard.shutdown(), 0);
+}
+
+// ---------------------------------------------------------------- Task model + loopback agent surface
+
+fn wait_for_event(port: u16, token: &str, after: &mut u64, kind: &str, timeout: Duration) -> Vec<Value> {
+    let deadline = Instant::now() + timeout;
+    let mut out: Vec<Value> = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            let brief: Vec<&Value> = out.iter().filter(|e| e["type"] != json!("log") && e["type"] != json!("file_progress")).collect();
+            panic!("timed out waiting for event {kind}; events so far: {brief:?}");
+        }
+        let timeout_ms = remaining.as_millis().min(2000).max(1);
+        let path = format!("/v1/events?after={}&timeout_ms={}&limit=500", *after, timeout_ms);
+        let resp = get_with_token(port, token, &path);
+        assert_eq!(resp.status, 200, "events failed: {} {}", resp.status, resp.body);
+        let body = resp.json();
+        for ev in body["events"].as_array().unwrap().clone() {
+            let seq = ev["seq"].as_u64().unwrap();
+            assert!(seq > *after);
+            *after = seq;
+            let hit = ev["type"] == json!(kind);
+            out.push(ev);
+            if hit {
+                return out;
+            }
+        }
+    }
+}
+
+fn task_api_fixture_source(fixture: &Fixture, name: &str) -> String {
+    let dir = fixture.root.join("src");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join(name);
+    std::fs::write(&path, b"not-decoded-yet").unwrap();
+    path.to_string_lossy().into_owned()
+}
+
+#[test]
+fn catalog_and_task_queue_actions_edit_snapshots_through_the_loopback_api() {
+    let fixture = Fixture::new("task_api");
+    let guard = ServerGuard::new(fixture.spawn());
+    let port = guard.port();
+
+    let catalog = get_with_token(port, &fixture.token, "/v1/catalog");
+    assert_eq!(catalog.status, 200, "{}", catalog.body);
+    let cat = catalog.json();
+    assert!(cat["templates"].as_array().unwrap().iter().any(|t| t["id"] == json!("h264-mp4")));
+    assert!(cat["task_kinds"].as_array().unwrap().len() >= 5);
+    assert!(cat["backends"].as_array().unwrap().iter().any(|b| b["key"] == json!("h264_cpu")));
+
+    let a = task_api_fixture_source(&fixture, "a.mp4");
+    let b = task_api_fixture_source(&fixture, "b.mp4");
+    let out = fixture.output_root.join("tasks-out");
+
+    let first = ok_json(&post_action(port, &fixture.token, json!({
+        "action": "tasks.enqueue",
+        "paths": [a],
+        "params": {"template": "h264-mp4", "backend": "h264_cpu", "quality": "high", "output_dir": out.to_string_lossy()}
+    })));
+    assert_eq!(first["task"]["id"], json!(1));
+    assert_eq!(first["task"]["kind"], json!("convert"));
+    assert_eq!(first["task"]["checked"], json!(true));
+    assert_eq!(first["task"]["params"]["quality"], json!("high"));
+
+    let second = ok_json(&post_action(port, &fixture.token, json!({
+        "action": "tasks.enqueue",
+        "paths": [b],
+        "params": {"template": "h264-mp4", "backend": "h264_cpu", "quality": "low"}
+    })));
+    assert_eq!(second["task"]["id"], json!(2));
+
+    let state = state_of(port, &fixture.token);
+    assert_eq!(state["queue"], json!([]), "explicit task paths do not touch the draft queue");
+    assert_eq!(state["tasks"].as_array().unwrap().len(), 2);
+    assert_eq!(state["run"]["lifecycle"], json!("lifecycle_stopped"));
+
+    ok_json(&post_action(port, &fixture.token, json!({"action": "tasks.set_checked", "ids": [2], "checked": false})));
+    assert_eq!(state_of(port, &fixture.token)["tasks"][1]["checked"], json!(false));
+    ok_json(&post_action(port, &fixture.token, json!({"action": "tasks.select_all", "checked": true})));
+    assert!(state_of(port, &fixture.token)["tasks"].as_array().unwrap().iter().all(|t| t["checked"] == json!(true)));
+
+    let reordered = ok_json(&post_action(port, &fixture.token, json!({"action": "tasks.reorder", "ids": [2, 1]})));
+    assert_eq!(reordered["order"], json!([2, 1]));
+    ok_json(&post_action(port, &fixture.token, json!({"action": "tasks.move", "id": 1, "to": 0})));
+    assert_eq!(state_of(port, &fixture.token)["tasks"][0]["id"], json!(1));
+
+    // Snapshot edit: changes live in the working copy; update writes them back
+    // without leaking into the draft settings.
+    let draft_quality_before = state_of(port, &fixture.token)["settings"]["quality"].clone();
+    let editing = ok_json(&post_action(port, &fixture.token, json!({"action": "tasks.begin_edit", "id": 1})));
+    assert_eq!(editing["editing"], json!(true));
+    assert_eq!(state_of(port, &fixture.token)["edit_task_id"], json!(1));
+    ok_json(&post_action(port, &fixture.token, json!({"action": "set_quality", "quality": "low"})));
+    assert_eq!(state_of(port, &fixture.token)["edit_task_id"], json!(1));
+    let updated = ok_json(&post_action(port, &fixture.token, json!({"action": "tasks.update_snapshot"})));
+    assert_eq!(updated["task"]["params"]["quality"], json!("low"));
+    assert_eq!(updated["restarted"], json!(false));
+    let state = state_of(port, &fixture.token);
+    assert_eq!(state["edit_task_id"], Value::Null);
+    assert_eq!(state["settings"]["quality"], draft_quality_before, "snapshot edit must not leak into draft settings");
+    assert_eq!(state["tasks"][0]["params"]["quality"], json!("low"));
+
+    // Cancel restores the draft untouched.
+    ok_json(&post_action(port, &fixture.token, json!({"action": "tasks.begin_edit", "id": 2})));
+    ok_json(&post_action(port, &fixture.token, json!({"action": "set_quality", "quality": "high"})));
+    ok_json(&post_action(port, &fixture.token, json!({"action": "tasks.cancel_edit"})));
+    let state = state_of(port, &fixture.token);
+    assert_eq!(state["tasks"][1]["params"]["quality"], json!("low"));
+    assert_eq!(state["settings"]["quality"], draft_quality_before);
+
+    // Validation errors are stable.
+    let r = post_action(port, &fixture.token, json!({"action": "tasks.get", "id": 999}));
+    assert_eq!(r.status, 400);
+    assert_eq!(error_code(&r), "invalid_argument");
+    let err_body = r.json();
+    let err = &err_body["error"];
+    assert!(err["reason_key"].as_str().unwrap().starts_with("fail_human_"));
+    assert!(!err["human"].as_str().unwrap().is_empty());
+    assert!(!err["suggestion"].as_str().unwrap().is_empty());
+    assert_eq!(err["raw"], err["message"]);
+    let r = post_action(port, &fixture.token, json!({"action": "tasks.move", "id": 999, "to": 0}));
+    assert_eq!(r.status, 400);
+    let r = post_action(port, &fixture.token, json!({"action": "tasks.reorder", "ids": [1]}));
+    assert_eq!(r.status, 400);
+    let r = post_action(port, &fixture.token, json!({"action": "tasks.cancel_edit"}));
+    assert_eq!(r.status, 409);
+    assert_eq!(error_code(&r), "not_editing");
+    let removed = ok_json(&post_action(port, &fixture.token, json!({"action": "tasks.remove", "ids": [2]})));
+    assert_eq!(removed["removed"], json!([2]));
+    ok_json(&post_action(port, &fixture.token, json!({"action": "tasks.clear"})));
+    assert_eq!(state_of(port, &fixture.token)["tasks"], json!([]));
+
+    // Optional per-input extras are frozen into the task snapshot.
+    let srt = fixture.root.join("src").join("c.srt");
+    std::fs::write(&srt, "1\n00:00:00,000 --> 00:00:01,000\nhi\n").unwrap();
+    let with_extras = ok_json(&post_action(port, &fixture.token, json!({
+        "action": "tasks.enqueue",
+        "paths": [b],
+        "params": {"template": "h264-mp4", "backend": "h264_cpu", "output_dir": out.to_string_lossy(), "remux_only": true},
+        "extras": [{"removed_subtitles": [0, 0, 2], "subtitles": [srt.to_string_lossy()]}]
+    })));
+    let te = &with_extras["task"];
+    assert_eq!(te["kind"], json!("remux"));
+    assert_eq!(te["inputs"][0]["extras"]["removed_subtitles"], json!([0, 2]));
+    assert_eq!(te["inputs"][0]["extras"]["subtitles"][0], json!(srt.to_string_lossy().to_string()));
+    // Extra keys and bad extras are rejected with structured errors.
+    let r = post_action(port, &fixture.token, json!({"action": "tasks.enqueue", "paths": [b], "params": {"bogus": 1}}));
+    assert_eq!(r.status, 400);
+    let r = post_action(port, &fixture.token, json!({"action": "tasks.enqueue", "paths": [b], "extras": [{"trim": {"start_frame": 9, "end_frame": 1}}]}));
+    assert_eq!(r.status, 400);
+    assert_eq!(guard.shutdown(), 0);
+}
+
+#[test]
+fn real_tasks_run_sequentially_append_while_paused_and_interrupt_on_stop() {
+    let ff = ffmpeg_path();
+    let fixture = fixture_with_ffmpeg("task_seq");
+    let src_dir = fixture.root.join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let source = src_dir.join("source.mp4");
+    // Long enough to pause/stop while the encoder is still live.
+    make_av_clip(&ff, &source, 6.0, "480x270", 24, true);
+    let out1 = fixture.output_root.join("seq-1");
+    let out2 = fixture.output_root.join("seq-2");
+    let out3 = fixture.output_root.join("seq-3");
+    let guard = ServerGuard::new(fixture.spawn());
+    let port = guard.port();
+
+    let selected = post_action(port, &fixture.token, json!({"action":"select_backend","backend":"h264_cpu"}));
+    if selected.status == 409 {
+        eprintln!("h264_cpu unavailable on this machine; skipping: {}", selected.body);
+        return;
+    }
+    ok_json(&selected);
+    for (name, out, quality) in [("a.mp4", &out1, "high"), ("b.mp4", &out2, "low")] {
+        let p = src_dir.join(name);
+        make_av_clip(&ff, &p, 1.0, "160x90", 24, true);
+        ok_json(&post_action(port, &fixture.token, json!({
+            "action": "tasks.enqueue",
+            "paths": [p.to_string_lossy()],
+            "params": {"template": "h264-mp4", "backend": "h264_cpu", "quality": quality, "output_dir": out.to_string_lossy()}
+        })));
+    }
+    let mut after = 0u64;
+    let started = ok_json(&post_action(port, &fixture.token, json!({"action": "start"})));
+    assert_eq!(started["lifecycle"], json!("lifecycle_running"));
+    assert_eq!(started["active_task_id"], json!(1));
+    assert_eq!(started["run_id"], json!(1));
+    let state = state_of(port, &fixture.token);
+    assert_eq!(state["run"]["run_id"], json!(1));
+    assert_eq!(state["run"]["task_ordinal"], json!(1));
+    assert_eq!(state["run"]["tasks_total"], json!(2));
+    assert_eq!(state["run"]["active_task_id"], json!(1));
+    assert_eq!(state["run"]["files"].as_array().unwrap().len(), 1);
+    assert!(state["run"]["files"][0]["state"].is_string());
+
+    // Pause the live encoder, verify lock, append a third task, then resume.
+    let paused = ok_json(&post_action(port, &fixture.token, json!({"action": "pause"})));
+    assert_eq!(paused["state"], json!("paused"));
+    assert_eq!(state_of(port, &fixture.token)["run"]["lifecycle"], json!("lifecycle_paused"));
+    let locked = post_action(port, &fixture.token, json!({"action": "tasks.begin_edit", "id": 1}));
+    assert_eq!(locked.status, 409, "{}", locked.body);
+    assert_eq!(error_code(&locked), "task_locked");
+    let locked = post_action(port, &fixture.token, json!({"action": "tasks.set_checked", "ids": [1], "checked": false}));
+    assert_eq!(locked.status, 409);
+    assert_eq!(error_code(&locked), "task_locked");
+    // The draft stays editable while a task run is paused: build a new task
+    // through the ordinary draft actions, then enqueue it without paths.
+    ok_json(&post_action(port, &fixture.token, json!({"action": "set_output_dir", "path": out3.to_string_lossy()})));
+    ok_json(&post_action(port, &fixture.token, json!({"action": "set_quality", "quality": "low"})));
+    let draft_added = ok_json(&post_action(port, &fixture.token, json!({"action": "add_files", "paths": [source.to_string_lossy()]})));
+    let draft_id = draft_added["added"][0]["id"].as_u64().unwrap();
+    ok_json(&post_action(port, &fixture.token, json!({"action": "set_trim", "id": draft_id, "start_frame": 0, "end_frame": 11})));
+    let appended = ok_json(&post_action(port, &fixture.token, json!({"action": "tasks.enqueue"})));
+    assert_eq!(appended["task"]["id"], json!(3));
+    assert_eq!(appended["task"]["params"]["quality"], json!("low"));
+    assert_eq!(appended["task"]["params"]["output_dir"], json!(out3.to_string_lossy()));
+    assert_eq!(appended["task"]["inputs"][0]["extras"]["trim"]["frames"], json!(12));
+    assert_eq!(state_of(port, &fixture.token)["queue"], json!([]));
+    // Sealed tasks and draft settings did not leak into each other.
+    let state = state_of(port, &fixture.token);
+    assert_eq!(state["tasks"][0]["params"]["quality"], json!("high"));
+    assert_eq!(state["tasks"][1]["params"]["quality"], json!("low"));
+    assert_eq!(state["run"]["tasks_total"], json!(3));
+    ok_json(&post_action(port, &fixture.token, json!({"action": "resume"})));
+
+    let events = wait_for_event(port, &fixture.token, &mut after, "run_finished", Duration::from_secs(180));
+    assert_eq!(events.last().unwrap()["run_id"], json!(1));
+    assert_eq!(events.last().unwrap()["stopped"], json!(false));
+    let started_events: Vec<&Value> = events.iter().filter(|e| e["type"] == json!("task_started")).collect();
+    let started_tasks: Vec<u64> = started_events.iter().filter_map(|e| e["task_id"].as_u64()).collect();
+    assert_eq!(started_tasks, vec![1, 2, 3], "tasks must run in queue order, including the paused append");
+    let ordinals: Vec<u64> = started_events.iter().filter_map(|e| e["task_ordinal"].as_u64()).collect();
+    assert_eq!(ordinals, vec![1, 2, 3]);
+    assert_eq!(started_events[2]["tasks_total"], json!(3));
+    let finished_tasks: Vec<u64> = events
+        .iter()
+        .filter(|e| e["type"] == json!("task_finished"))
+        .filter_map(|e| e["task_id"].as_u64())
+        .collect();
+    assert_eq!(finished_tasks, vec![1, 2, 3]);
+    let state = state_of(port, &fixture.token);
+    assert_eq!(state["tasks"], json!([]));
+    assert_eq!(state["errors"], json!([]));
+    assert_eq!(state["run"]["lifecycle"], json!("lifecycle_stopped"));
+    assert_eq!(state["run"]["tasks_finished"], json!(3));
+    let completed = state["completed"].as_array().unwrap();
+    assert_eq!(completed.len(), 3);
+    assert!(completed.iter().all(|c| c["status"] == json!("done")));
+    // The trimmed third task must not publish the full-length clip frame count.
+    let trimmed_len = std::fs::metadata(std::fs::read_dir(&out3).unwrap().flatten().find(|e| e.path().is_file()).unwrap().path())
+        .unwrap()
+        .len();
+    let full_len = std::fs::metadata(std::fs::read_dir(&out2).unwrap().flatten().find(|e| e.path().is_file()).unwrap().path())
+        .unwrap()
+        .len();
+    assert!(trimmed_len < full_len, "trimmed task output ({trimmed_len}) should be smaller than full output ({full_len})");
+    for out in [&out1, &out2, &out3] {
+        let mp4s: Vec<_> = std::fs::read_dir(out)
+            .unwrap()
+            .flatten()
+            .filter(|e| e.path().extension().map(|x| x.eq_ignore_ascii_case("mp4")).unwrap_or(false))
+            .collect();
+        assert_eq!(mp4s.len(), 1, "one output in {}", out.display());
+        assert!(std::fs::metadata(mp4s[0].path()).unwrap().len() > 0);
+        assert_work_cleaned(out);
+    }
+
+    // Interrupt a running task, edit its snapshot and confirm the whole task
+    // resets to queued with no carried-over partial progress.
+    let out4 = fixture.output_root.join("seq-4");
+    let a4 = src_dir.join("a.mp4");
+    // Two inputs: stop during the second one leaves the first in the ledger
+    // while the interrupted task keeps only the remainder.
+    let fourth = ok_json(&post_action(port, &fixture.token, json!({
+        "action": "tasks.enqueue",
+        "paths": [a4.to_string_lossy(), source.to_string_lossy()],
+        "params": {"template": "h264-mp4", "backend": "h264_cpu", "quality": "high", "output_dir": out4.to_string_lossy()}
+    })));
+    assert_eq!(fourth["task"]["id"], json!(4));
+    let second_started = ok_json(&post_action(port, &fixture.token, json!({"action": "start"})));
+    assert_eq!(second_started["run_id"], json!(2));
+    // Wait until the short first input has been published, then stop the long one.
+    let deadline = Instant::now() + Duration::from_secs(60);
+    loop {
+        let state = state_of(port, &fixture.token);
+        if state["completed"].as_array().unwrap().iter().any(|c| c["task_id"] == json!(4) && c["status"] == json!("done")) {
+            break;
+        }
+        assert!(Instant::now() < deadline, "first input of task 4 never finished");
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    ok_json(&post_action(port, &fixture.token, json!({"action": "stop"})));
+    let events = wait_for_event(port, &fixture.token, &mut after, "task_interrupted", Duration::from_secs(60));
+    assert!(events.iter().any(|e| e["type"] == json!("task_interrupted")));
+    let drained = wait_for_event(port, &fixture.token, &mut after, "run_finished", Duration::from_secs(5));
+    assert_eq!(drained.last().unwrap()["stopped"], json!(true));
+    assert_eq!(drained.last().unwrap()["run_id"], json!(2));
+    let state = state_of(port, &fixture.token);
+    assert_eq!(state["tasks"][0]["id"], json!(4));
+    assert_eq!(state["tasks"][0]["state"], json!("interrupted"));
+    assert_eq!(state["tasks"][0]["completed_inputs"].as_array().unwrap().len(), 1);
+    assert_eq!(state["tasks"][0]["inputs"].as_array().unwrap().len(), 2);
+    assert_eq!(state["run"]["lifecycle"], json!("lifecycle_stopped"));
+    let first_count = std::fs::read_dir(&out4).unwrap().flatten().filter(|e| e.path().is_file()).count();
+    assert_eq!(first_count, 1, "published output of the completed input stays on disk");
+    // Editing the interrupted snapshot resets the whole task: no carried
+    // partial progress, all inputs run again from scratch.
+    ok_json(&post_action(port, &fixture.token, json!({"action": "tasks.begin_edit", "id": 4})));
+    assert_eq!(state_of(port, &fixture.token)["queue"].as_array().unwrap().len(), 2);
+    ok_json(&post_action(port, &fixture.token, json!({"action": "set_quality", "quality": "low"})));
+    let updated = ok_json(&post_action(port, &fixture.token, json!({"action": "tasks.update_snapshot", "id": 4})));
+    assert_eq!(updated["restarted"], json!(true));
+    assert_eq!(updated["task"]["state"], json!("queued"));
+    assert_eq!(updated["task"]["completed_inputs"], json!([]));
+    assert_eq!(updated["task"]["params"]["quality"], json!("low"));
+    // Starting again runs the full two-input task under the new snapshot.
+    ok_json(&post_action(port, &fixture.token, json!({"action": "start"})));
+    let rerun = wait_for_event(port, &fixture.token, &mut after, "run_finished", Duration::from_secs(180));
+    let rerun_started: Vec<&Value> = rerun
+        .iter()
+        .filter(|e| e["type"] == json!("task_started") && e["task_id"] == json!(4))
+        .collect();
+    assert_eq!(rerun_started.len(), 1);
+    assert_eq!(rerun_started[0]["total"], json!(2), "whole task reruns, not just the unfinished file");
+    let state = state_of(port, &fixture.token);
+    assert_eq!(state["tasks"], json!([]));
+    let done_for_4 = state["completed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|c| c["task_id"] == json!(4) && c["status"] == json!("done"))
+        .count();
+    assert_eq!(done_for_4, 3, "one old published output plus two fresh outputs from the reset task");
+    assert_eq!(guard.shutdown(), 0);
+}
+
+#[test]
+fn real_task_preflight_failure_does_not_block_the_next_task_and_reports_friendly_and_raw_error() {
+    let ff = ffmpeg_path();
+    let fixture = fixture_with_ffmpeg("task_fail");
+    let src_dir = fixture.root.join("src");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let gone = src_dir.join("gone.mp4");
+    make_av_clip(&ff, &gone, 1.0, "160x90", 24, true);
+    let good = src_dir.join("good.mp4");
+    make_av_clip(&ff, &good, 1.0, "160x90", 24, true);
+    let out1 = fixture.output_root.join("fail-1");
+    let out2 = fixture.output_root.join("fail-2");
+    let guard = ServerGuard::new(fixture.spawn());
+    let port = guard.port();
+    let selected = post_action(port, &fixture.token, json!({"action":"select_backend","backend":"h264_cpu"}));
+    if selected.status == 409 {
+        eprintln!("h264_cpu unavailable on this machine; skipping: {}", selected.body);
+        return;
+    }
+    ok_json(&selected);
+    ok_json(&post_action(port, &fixture.token, json!({
+        "action": "tasks.enqueue",
+        "paths": [gone.to_string_lossy()],
+        "params": {"template": "h264-mp4", "backend": "h264_cpu", "output_dir": out1.to_string_lossy()}
+    })));
+    ok_json(&post_action(port, &fixture.token, json!({
+        "action": "tasks.enqueue",
+        "paths": [good.to_string_lossy()],
+        "params": {"template": "h264-mp4", "backend": "h264_cpu", "output_dir": out2.to_string_lossy()}
+    })));
+    std::fs::remove_file(&gone).unwrap();
+    let mut after = 0u64;
+    ok_json(&post_action(port, &fixture.token, json!({"action": "start"})));
+    let events = wait_for_event(port, &fixture.token, &mut after, "run_finished", Duration::from_secs(120));
+    let failed = events.iter().find(|e| e["type"] == json!("task_failed")).expect("task_failed event");
+    let err = &failed["error"];
+    assert_eq!(err["reason_key"], json!("fail_human_source_missing"));
+    assert!(!err["human"].as_str().unwrap().is_empty());
+    assert!(!err["suggestion"].as_str().unwrap().is_empty());
+    assert!(err["raw"].as_str().unwrap().contains("gone.mp4"));
+    let finished = events.iter().find(|e| e["type"] == json!("task_finished")).expect("second task finished");
+    assert_eq!(finished["task_id"], json!(2));
+    let state = state_of(port, &fixture.token);
+    assert_eq!(state["tasks"], json!([]));
+    let completed = state["completed"].as_array().unwrap();
+    assert!(completed.iter().any(|c| c["status"] == json!("failed") && c["error"]["reason_key"] == json!("fail_human_source_missing")));
+    assert!(completed.iter().any(|c| c["status"] == json!("done")));
+    let errors = state["errors"].as_array().unwrap();
+    assert_eq!(errors.len(), 1);
+    assert_eq!(errors[0]["task_id"], json!(1));
+    assert_eq!(errors[0]["path"], json!(gone.to_string_lossy()));
+    assert_eq!(errors[0]["error"]["reason_key"], json!("fail_human_source_missing"));
+    assert!(errors[0]["error"]["human"].as_str().unwrap().len() > 0);
+    assert!(errors[0]["error"]["suggestion"].as_str().unwrap().len() > 0);
+    assert!(errors[0]["error"]["raw"].as_str().unwrap().contains("gone.mp4"));
+    assert!(std::fs::read_dir(&out2).unwrap().flatten().any(|e| e.path().is_file()));
+    // After the run the session is in task mode: a plain start with no
+    // checked tasks must not silently fall back to a flat draft batch.
+    let r = post_action(port, &fixture.token, json!({"action": "start"}));
+    assert_eq!(r.status, 409, "{}", r.body);
+    assert_eq!(error_code(&r), "no_tasks_checked");
     assert_eq!(guard.shutdown(), 0);
 }
