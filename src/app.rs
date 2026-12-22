@@ -1394,9 +1394,8 @@ impl ConverterApp {
         // folder. `plan_outputs` enforces the same gate independently.
         self.enforce_file_name_policy();
         let file_name_mode = self.effective_file_name_mode();
-        let plan_ext = p0::output_extension(template, output_content, audio_format);
-        let plan = naming::plan_outputs_for(&sources, &output_dir, file_name_mode, plan_ext);
-        let finals: Vec<String> = plan.iter().map(|(_, dst)| dst.clone()).collect();
+        let plan = crate::batch_plan::plan_batch(&sources, &output_dir, file_name_mode, template, output_content, audio_format);
+        let finals: Vec<String> = plan.finals;
 
         // Per-file choices are snapshotted with the rest of the batch job.
         let extras: Vec<TaskExtras> = self.queue.iter().map(|f| self.extras.get(&f.id).cloned().unwrap_or_default()).collect();

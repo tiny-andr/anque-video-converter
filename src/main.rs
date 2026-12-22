@@ -114,16 +114,27 @@ fn rounded_rect(x: f32, y: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> b
 fn main() -> eframe::Result<()> {
     // `--update-result <report.json>` is reserved for the relaunch performed by
     // the updater; everything else stays a file/folder argument as before.
-    let mut initial: Vec<String> = Vec::new();
-    let mut update_report: Option<std::path::PathBuf> = None;
-    let mut args = std::env::args().skip(1);
-    while let Some(arg) = args.next() {
-        if arg == "--update-result" {
-            update_report = args.next().map(std::path::PathBuf::from);
-        } else {
-            initial.push(arg);
+    // `--test-mode` only ever starts the opt-in loopback test server.
+    let parsed = anque_video_converter::cli::parse_args(std::env::args().skip(1));
+    let mode = match anque_video_converter::cli::resolve_mode(parsed.clone(), cfg!(feature = "test-hooks")) {
+        Ok(mode) => mode,
+        Err(err) => std::process::exit(err.exit_code()),
+    };
+    match mode {
+        anque_video_converter::cli::RunMode::TestServer => {
+            #[cfg(feature = "test-hooks")]
+            {
+                std::process::exit(anque_video_converter::test_hooks::run_from_env());
+            }
+            #[cfg(not(feature = "test-hooks"))]
+            {
+                std::process::exit(2);
+            }
         }
+        anque_video_converter::cli::RunMode::Gui => {}
     }
+    let initial: Vec<String> = parsed.initial;
+    let update_report: Option<std::path::PathBuf> = parsed.update_report;
     let viewport = egui::ViewportBuilder::default()
         .with_title("Anque Video Converter")
         // The sidebar gained the filename control; the default is taller so

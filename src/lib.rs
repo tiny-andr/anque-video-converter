@@ -7,6 +7,8 @@
 #![allow(deprecated)]
 
 pub mod app;
+pub mod batch_plan;
+pub mod cli;
 pub mod explorer;
 pub mod ffmpeg;
 pub mod formats;
@@ -22,3 +24,6 @@ pub mod subtitles;
 pub mod theme;
 pub mod update;
 pub mod worker;
+
+#[cfg(feature = "test-hooks")]
+pub mod test_hooks;

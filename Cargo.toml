@@ -21,6 +21,8 @@ path = "src/main.rs"
 default = []
 # Embed vendor/ffmpeg/ffmpeg.exe into the executable (release packaging).
 bundled = []
+# Opt-in test interface: --test-mode loopback HTTP server. Never default.
+test-hooks = []
 
 [dependencies]
 eframe = { version = "0.38.1", default-features = false, features = [

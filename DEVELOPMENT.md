@@ -26,6 +26,40 @@ cargo test --offline
 - 更新器新增的依赖：`ureq 2.12.1`（`default-features = false, features = ["tls"]`，rustls + webpki roots，不走系统 schannel）、`semver 1.0`、`sha2 0.10`、`url 2.5`。`Cargo.lock` 锁定全部传递依赖。
 - 离线构建需要 Cargo 缓存中已有依赖；首次构建去掉 `--offline`。
 
+## 测试口子（`--test-mode`，非默认 feature）
+
+- **定位与边界**：`test-hooks` 是 Cargo 非默认 feature（`default = []`），只有带 `--features test-hooks` 的构建才编译 `src/test_hooks/` 并提供回环 HTTP 控制面；默认发行构建不包含任何测试服务代码。`--test-mode` 必须是唯一参数；默认构建下它以退出码 2 失败且不创建 ready 文件、不监听端口、不创建窗口。它不覆盖 GUI 绘制、模态框、文件对话框、更新器、UIA/accesskit，也不覆盖 libmpv 预览（`preview::PreviewEngine` / `ANQUE_LIBMPV_PATH` 与测试口源码无引用，主函数在 `run_native` 之前分流，不加载 GL/mpv，不依赖 `libmpv-2.dll`）；没有光标/键盘注入代码，所有操作按动作名与参数完成。测试口复用 `p0`/`subtitles`/`worker`/`batch_plan`/`naming`/`settings`/`ffmpeg`，`extras` 只驻内存，不写 `SavedState`。
+- **启动与隔离环境变量**（全部必需项缺失或非法时退出码 2；`--test-mode --update-result` 也被拒绝）：
+  - `ANQUE_TEST_TOKEN`：32–128 个 ASCII `[A-Za-z0-9_-]` 字符，必填。
+  - `ANQUE_CONFIG`：隔离配置文件路径（不读写真实 `%APPDATA%`）。
+  - `ANQUE_TEST_OUTPUT_DIR`：绝对路径的输出根；所有输出目录与字幕提取都必须落在该根内。
+  - `ANQUE_TEST_READY_FILE`：父目录必须已存在且文件不得已存在；服务只写 `api_version`/`app_version`/`pid`/`port`/`started_at_unix`，不含 token；正常关闭（含退出码 0）由守卫删除；第二个实例不会覆盖已有 ready 文件。
+  - `ANQUE_TEST_PORT`：可选，默认 `0` 由系统分配，只绑定 `127.0.0.1`。
+  - `ANQUE_TEST_FFMPEG`：可选，指向已存在的 ffmpeg 文件；否则走常规 `ffmpeg::resolve_ffmpeg()`。
+- **退出码**：`0` 正常关闭；`2` 启动/配置错误，或默认构建请求 `--test-mode`；`3` 端口绑定或 ready 文件发布失败；`4` I/O 或线程异常。
+- **HTTP 子集**（`http://127.0.0.1:<port>`）：每个 `/v1/*` 请求都必须带唯一的 `Authorization: Bearer <token>`（常量时间比较），否则 `401 unauthorized`；没有 CORS/远程监听。解析器只接受 `GET`/`POST` 且 `Connection: close`，拒绝 `Transfer-Encoding`、重复/非法 `Content-Length`、缺失 `Content-Length` 的 POST；请求头上限 16 KiB、请求体上限 1 MiB（超限 `413 payload_too_large`、`400 bad_request`/`415 unsupported_media_type`/`400 invalid_json`）；并发连接上限 32（超出直接 `503 server_busy`）。Handler panic 被 `catch_unwind` 兜底为 `500 internal`，后续请求继续处理。所有响应（JSON 或错误）在发送前把 token 替换为 `[REDACTED]`；日志入环、错误 message 与快照在会话内也脱敏，错误不回显请求头/请求体/期望 token。成功响应形如 `{"api_version":1,"ok":true,...}`，错误形如 `{"api_version":1,"error":{"code":"...","message":"..."}}`（错误码一律稳定字符串，文案不回显用户输入）。错误路由返回 `404 not_found`，方法不对返回 `405 method_not_allowed` 并带 `Allow`。
+- **只读端点**：
+  - `GET /v1/health` → `api_version`、`ok`、`app_version`、`pid`、`test_mode`。
+  - `GET /v1/state` → `settings`（含批次级 P0 锁存外的当前值：`template`/`video_codec`/`backend`/`quality`/`prores_profile`/`resolution`/`file_name_mode`/`concurrency`/`output_content`/`audio_format`/`remux_only`/`loudness`/`output_dir`/`language`/`theme`）、`availability`、`queue`（`id`/`path`/`planned`/`planned_sidecar`/`extras{trim,subtitles,removed_subtitles}`）、`completed`（`id`/`path`/`status`/`final_path`/`sidecar_path`/`detail`）、`batch`（活跃批次或 `null`）、`last_batch`（`batch_id`/`stopped`/`done`/`failed`/`total` 与锁存的 `output_content`/`audio_format`/`remux_only`/`loudness`）。测试模式默认 `language=en`、`theme=dark`，不探测系统 locale。
+  - `GET /v1/events?after=&timeout_ms=&limit=`：`after` 为游标（默认 0，返回 `seq > after`）；`timeout_ms` 0–30000（默认 0，无事件时长轮询，等待期间释放会话锁，其他请求照常响应）；`limit` 1–500（默认 200）；参数重复/未知/越界 → `400 invalid_argument`；`after` 早于最旧可用事件 → `409 events_expired`（附 `oldest_seq`）。响应 `{"api_version":1,"events":[...],"next_after":...,"last_seq":...}`；关闭时等待中的长轮询以 `503 server_busy` 唤醒。事件 `seq` 从 1 严格递增，环形缓冲容量 4096，`clear_log` 只移除 `log` 事件且不倒退游标。
+- **事件类型**：`log`（`stamp`/`tone`/`text`）、`batch_started`（`batch_id`/`template`/`backend`/`finals`/`sidecars`/`output_content`/`audio_format`/`remux_only`/`loudness`）、`file_started`（`batch_id`/`file_id`/`slot`）、`file_progress`（`file_id`/`pct` 0..1 或 `null`/`eta`/`position`；暂停期间按 app 规则丢弃、`pct` 冻结）、`file_finalizing`（`file_id`）、`file_finished`（`file_id`/`outcome`：`done` 带 `final_path`/`sidecar_path`；`failed` 带 `kind`/`detail`；`canceled`）、`batch_finished`（`batch_id`/`stopped`/`done`/`failed`/`total` 与锁存的 `output_content`/`audio_format`/`remux_only`/`loudness`）。
+- **动作端点** `POST /v1/action`（`Content-Type: application/json`，请求体为对象；未知动作 `400 unknown_action`，未知字段/类型不对 `400 invalid_argument`）：
+  - 设置类：`select_template {template}`（换编码族清空编码器）、`select_backend {backend}`（仅当前编码族；不可用 `409 backend_unavailable`）、`redetect_encoders {}`、`set_quality {quality}`、`set_prores_profile {profile}`、`set_resolution {resolution}`、`set_file_name_mode {mode}`、`set_concurrency {value}`（1..=16）、`set_output_dir {path}`（必须绝对路径、禁止 `..`、解析后必须在输出根内）、`set_language {language}`、`set_theme {theme}`、`clear_log {}`、`set_output_content {content}`、`set_audio_format {format}`、`set_remux_only {enabled}`、`set_loudness {enabled}`。
+  - 批次级 P0 设置规范化：`remux_only=true` 时强制 `loudness=false`；切到 `audio_only`/`separate`/`video_only` 时关 `remux_only`；`remux_only=true` 且已有待转换项带 trim 或开启 `set_loudness true` → `409 remux_blocked` / `409 loudness_blocked`。运行中批次只改下一批，`batch` 中锁存值不变。
+  - 队列类：`add_files {paths}`（只与待转换队列去重；自动发现同目录外挂字幕；返回 `added[{id,path,subtitles}]` 与 `skipped[{path,reason}]`，reason 含 `not_a_file`/`unsupported_extension`/`duplicate_pending`）、`remove_pending {ids}`、`clear_queue {}`、`clear_completed {}`、`requeue_failed {id}`（仅失败项；同路径已在队列 `409 already_pending`，非失败项 `409 not_failed`；保留原 id 与 extras 追加到队尾）。
+  - 每文件 extras：`set_trim {id,start_frame,end_frame,fps?}`（闭合区间，默认 25fps，fps 1..=240；返回 `frames`/`start_sec`/`end_sec`）、`clear_trim {id}`、`set_subtitles {id,paths}`（存在的 `.srt/.ass/.ssa/.vtt`，去重，空数组清空）、`set_removed_subtitles {id,ordinals}`（去重排序，最多 64 个）、`probe_clip {id}`（ffmpeg 不可用 `503 ffmpeg_unavailable`，读不出 `409 clip_meta_unavailable`）、`list_embedded_subtitles {id}`（`409 subtitle_probe_failed`）、`extract_subtitle {id,ordinal}`（只写 `output_dir` 且在根内；不存在序号 `400 invalid_argument`；位图 `409 subtitle_bitmap`；失败 `409 subtitle_extract_failed`；不覆盖已有文件）。
+  - 运行控制：`start {}`（同步预检顺序：`batch_busy` → 清理缺失源 → `no_files` → `remux_blocked` → `subtitle_incompatible` → `ffmpeg_unavailable` → 需要视频编码器时探测/`no_encoder`；`audio_only`/仅换封装不需要视频编码器，`backend` 为占位键且不探测/不启动编码器；返回 `batch_id`/`backend`/`template`/`finals`/`sidecars` 及锁存的 P0 字段）、`pause {}`（`409 not_running` / `pause_failed`）、`resume {}`（`409 not_paused` / `resume_failed`）、`stop {}`（`409 no_active_batch`；`canceled` 项回队列保留 id/extras，清理工作目录，不发布半成品）、`shutdown {}`（先回 `200 {"api_version":1,"ok":true,"shutting_down":true}`，随后停止活跃批次、回收 pump/FFmpeg 子进程（含 P0 音频辅助进程）、删除 ready 文件并退出 0）。
+  - 运行中（`running`/`paused`/`stopping`）所有队列/每文件/提取/`start` 动作返回 `409 batch_busy`；`shutdown` 在关闭期间的新请求得到 `503 server_busy` 或连接关闭。
+  - 后台失败不静默：worker 的 `file_finished failed` 事件、`completed[].status=="failed"` 与 `detail` 存在，不发布成片；`Done`/`Failed` 从队列移入 `completed` 头部，`Canceled` 保留在队列。
+- **测试命令**（Windows 11；真实转码用 `vendor\ffmpeg\ffmpeg.exe` 或 `ANQUE_TEST_FFMPEG`，`--test-threads=1`）：
+  - `cargo test --offline --locked --features test-hooks`：**178 项通过、0 失败、33 ignored**（lib 63 含 `http::tests::handler_panic_is_contained`；`tests/cli.rs` 4；`core` 65；`formats_core` 13；`formats_e2e` 1 + 5 ignored；`p0_e2e` 9 ignored；`pause_resume` 3 ignored；`test_hooks` 31 + 16 ignored；`test_hooks_gate` 1）。默认 `cargo test --offline --locked` 为 **146 项通过、0 失败、17 ignored**（lib 62、cli 4、core 65、formats_core 13、formats_e2e 1 + 5 ignored、p0_e2e 9 ignored、pause_resume 3 ignored、test_hooks 0、gate 1；计划文本的静态统计 152 项 = 132 运行 + 20 ignored 与本工作树实测不一致，以实际运行为准）。真实转码 e2e：`cargo test --offline --locked --features test-hooks --test test_hooks -- --ignored --nocapture --test-threads=1`：**16 项通过**（probe/内嵌字幕、完整批次事件、5 种仅音频、仅画面/分开 sidecar、trim+loudness、remux 多轨/移除字幕、软字幕封装与提取、运行中拒绝变更、失败/重排队、暂停/继续、停止清理、shutdown 清理、P0 音频辅助进程停止、连续批次不覆盖）。
+  - 既有回归：`cargo test --offline --locked --test formats_e2e -- --ignored --nocapture --test-threads=1`、`cargo test --offline --locked --test pause_resume -- --ignored --nocapture --test-threads=1`、`cargo test --offline --locked --test p0_e2e -- --ignored --nocapture --test-threads=1`。
+  - 验收脚本（PowerShell 7；不调用 `build.bat`，不加载 libmpv）：
+    - `pwsh -NoProfile -File tools/test-hooks-smoke.ps1 -Mode Hooks -Binary .\target\release\anque_video_converter.exe -Ffmpeg .\vendor\ffmpeg\ffmpeg.exe`：必须用 `cargo build --release --offline --locked --features bundled,test-hooks` 的 exe；在临时目录生成 4 秒有声合成源，校验 `/v1/health`/`/v1/state` 默认 P0 字段、`set_output_dir`、`add_files`、`set_trim` 后 `set_remux_only true` 得 `409 remux_blocked` 再 `clear_trim`、选择可用 H.264 编码器、第一轮完整视频批次、第二轮 `audio_only`+`flac`+`loudness true`（不重新选编码器，验证仅音频占位后端）、ffmpeg 解码/流校验、`shutdown` 后 ready 文件删除与工作目录清理，成功退出 0。默认（不含 hooks）构建跑 Hooks 模式会以 `server exited before ready file (exit code 2)` 失败。
+    - `pwsh -NoProfile -File tools/test-hooks-smoke.ps1 -Mode Gate -Binary .\target\release\anque_video_converter.exe`：对重新 `cargo build --release --offline --locked --features bundled` 的默认发行版验证 `--test-mode` 退出码为 2 且不生成 ready 文件；再用 `Select-String -Path .\target\release\anque_video_converter.exe -Pattern 'ANQUE_TEST_TOKEN' -SimpleMatch -Quiet` 确认为 `False`，`cargo tree --offline --locked --features bundled -e features` 不出现 `test-hooks` 特性。
+    - 说明：`build.bat` 本来就同时获取 ffmpeg 与 libmpv-2.dll 并只带 `--features bundled`；测试口构建与 smoke 脚本都不需要 libmpv。hooks 发行构建会覆盖 `target\release` 同名 exe，完成后必须重新构建不含 `test-hooks` 的默认发行版再跑 Gate。
+    - 已知环境事实：FFmpeg 9.1 的 `loudnorm` 对短于约 3 秒的输入在收尾时会输出超大帧，FLAC 编码器会报 `invalid block size`（2 秒源失败，3 秒及以上成功）；因此 smoke 脚本用 4 秒合成源跑真实的 `audio_only`+`flac`+`loudness` 批次，这是相对计划文本（2 秒源）的偏差，未改动 worker/p0。
+
 ## 模块地图
 
 | 文件 | 职责 |
@@ -50,7 +84,16 @@ cargo test --offline
 | `update.json` | 仓库根目录的静态版本清单（schema v1），由 raw 静态 CDN 提供；不经过 GitHub API |
 | `tests/core.rs` | 从旧测试移植并扩充的 65 个集成测试；另有 33 个模块内单元测试（共 98 个默认测试，含列表布局、文件名两档、受控发布与更新器） |
 | `tests/formats_core.rs` | 11 个多格式纯测试：默认与顺序、组合合法性（WebM 拒绝 AAC）、各音频与封装命令、分段载体、命名扩展名、ProRes profile、后端矩阵、设置迁移 |
-| `tests/formats_e2e.rs` | 1 个默认纯参数测试 + 4 个 `#[ignore]` 真实 FFmpeg 端到端测试（10 模板全流程、仅视频源、六种 ProRes profile、本机可用硬件后端） |
+| `tests/formats_e2e.rs` | 1 个默认纯参数测试 + 5 个 `#[ignore]` 真实 FFmpeg 端到端测试（10 模板全流程、仅视频源、六种 ProRes profile、本机可用硬件后端） |
+| `src/p0.rs` | P0 纯数据与 FFmpeg 参数构建：`OutputContent`（完整视频/仅音频/仅画面/分开保存）、`AudioFormat`（m4a/mp3/flac/wav/opus，含纯解复用与编码参数）、`FrameRange`（含首含尾帧区间）、`TaskExtras`（trim/外部字幕/移除内嵌字幕序号）、`LOUDNORM_FILTER` 与 `audio_filter_with_rate`、`sidecar_audio_path`/`output_extension`、容器字幕兼容判断 `subtitle_supported`、remux 与字幕参数；worker 与 UI 共用同一份定义 |
+| `src/subtitles.rs` | 外部字幕自动发现 `discover_external`、内嵌字幕列表 `list_embedded`、文本字幕提取 `extract_blocking`（SRT/ASS/SSA；位图流只列出并明确拒绝）、不覆盖的提取命名 |
+| `src/preview.rs` | Windows 专属的懒加载 libmpv 预览引擎 `PreviewEngine`：按需加载 `libmpv-2.dll`、创建 mpv 实例与 OpenGL 离屏 FBO 渲染；仅 GUI 预览使用，测试口不引用、不加载，测试模式不需要该 DLL |
+| `src/app_p0.rs` | 被 `app.rs` 以 `include!` 并入的 P0 界面状态与面板：逐帧剪辑窗口（带懒加载 libmpv 预览）、每文件字幕面板、输出内容/响度/仅换封装控件；仅 GUI，测试口不覆盖绘制与对话框 |
+| `src/batch_plan.rs` | 批次规划共享函数 `plan_batch`：有效文件名策略、P0 输出扩展名、分开保存的 sidecar 规划；同时供 `ConverterApp::begin_batch` 与 `HeadlessSession` 使用（6 个单元测试） |
+| `src/cli.rs` | 命令行参数解析 `parse_args`/`resolve_mode`：`--update-result <report>`、位置参数、唯一参数 `--test-mode`（是否真正进入测试服务由非默认 `test-hooks` feature 决定；默认构建返回退出码 2） |
+| `src/test_hooks/` | 仅 `test-hooks` feature 编译的回环 HTTP 测试口：`mod.rs`（启动配置/ready 文件/accept 循环/关闭清理）、`http.rs`（受限 HTTP/1.1 解析、Bearer 鉴权、路由、长轮询、panic 兜底、响应脱敏）、`session.rs`（`HeadlessSession`：设置/队列/extras/后端探测/批次执行/pump/事件环/暂停停止/输出根隔离） |
+| `tests/cli.rs`、`tests/test_hooks.rs`、`tests/test_hooks_gate.rs` | 新增测试：CLI 解析 4 项；测试口集成 31 项 + 16 项 `#[ignore]` 真实转码 e2e（需 `--features test-hooks`）；默认构建拒绝 `--test-mode` 门禁 1 项 |
+| `tools/test-hooks-smoke.ps1` | PowerShell 7 验收脚本：`-Mode Hooks` 用带 `test-hooks` 的 exe 跑两轮真实批次并校验产物与清理；`-Mode Gate` 用默认发行版验证 `--test-mode` 退出 2 且无 ready 文件 |
 
 ## 一次批处理的生命周期
 
