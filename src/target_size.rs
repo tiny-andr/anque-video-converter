@@ -9,7 +9,7 @@
 //! encoders have no two-pass mode here, so they run one VBR pass aimed at the
 //! same computed bitrate; the result is an approximation, bounded by maxrate.
 
-use crate::formats::{audio_kbps, Backend, Quality};
+use crate::formats::{audio_kbps, quality_args, Backend, EncoderFamily, Quality};
 
 /// Audio in target-size mode is always encoded at the middle tier's nominal
 /// bitrate so the size budget is deterministic and does not depend on the
@@ -143,69 +143,80 @@ pub fn plan_target_size(target_mib: u64, duration_secs: f64, has_audio: bool) ->
     })
 }
 
-/// CPU encoders that get a real analysis pass before the delivery encode.
-/// Hardware encoders run a single VBR pass at the same computed bitrate.
-pub fn backend_runs_two_pass(backend_key: &str) -> bool {
-    matches!(backend_key, "h264_cpu" | "hevc_cpu" | "vp9_cpu" | "cpu" | "cpu_aom")
+/// Value of `flag` in a backend's Medium quality-tier argument list.
+fn tier_value(backend: &Backend, flag: &str) -> Option<&'static str> {
+    quality_args(backend, Quality::Medium)
+        .chunks_exact(2)
+        .find(|pair| pair[0] == flag)
+        .map(|pair| pair[1])
+}
+
+/// Copy the fixed, non-rate-control codec options (preset flavour, tuning,
+/// x265 params, quality preset names, ...) from the backend's own tier table,
+/// dropping only the flags named in `rate_control`. Target-size mode therefore
+/// inherits the reviewed per-codec settings instead of maintaining a second
+/// copy that can drift (the reversed QSV preset lived in both copies).
+fn copy_fixed_options(backend: &Backend, rate_control: &[&str], args: &mut Vec<String>) {
+    for pair in quality_args(backend, Quality::Medium).chunks_exact(2) {
+        if !rate_control.contains(&pair[0]) {
+            args.push(pair[0].to_string());
+            args.push(pair[1].to_string());
+        }
+    }
 }
 
 /// Video encoder arguments for target-size mode. Replaces the CRF/CQ/QP tier
-/// arguments entirely; only codec, per-backend rate control and the fixed GOP
-/// remain. `pass` is `Some(1|2)` only for two-pass CPU encoders. The caller
-/// appends colour tags and video filters exactly as for a quality-tier encode.
+/// rate-control arguments with a bitrate budget; codec, per-family rate
+/// control, fixed options and GOP are derived from the same [`Backend`] table
+/// that drives quality tiers. `pass` is `Some(1|2)` only for two-pass CPU
+/// families. The caller appends colour tags and video filters exactly as for
+/// a quality-tier encode.
 pub fn target_video_args(backend: &Backend, video_kbps: u32, pass: Option<u8>) -> Vec<String> {
+    if backend.family == EncoderFamily::ProRes {
+        // Intra-only and profile-driven: there is no bitrate target. An empty
+        // list is a defensive signal to the caller, never an encoder command.
+        return Vec::new();
+    }
     let k = video_kbps.to_string();
+    let kbps = format!("{k}k");
+    // Hardware VBR keeps short spikes bounded with the conventional
+    // two-second buffer window.
+    let cap = video_kbps.saturating_mul(2).max(video_kbps).to_string() + "k";
     let mut args: Vec<String> = vec!["-c:v".into(), backend.codec.into()];
     let mut two_pass_tail = Vec::<String>::new();
-    let kbps = format!("{k}k");
-    match backend.key {
-        "h264_cpu" => {
-            args.extend(["-preset".into(), "medium".into(), "-b:v".into(), kbps.clone()]);
-            two_pass_tail = vec!["-pass".into(), pass.unwrap_or(1).to_string(), "-passlogfile".into(), PASSLOG_PREFIX.into()];
+    let pass_tail = || vec!["-pass".to_string(), pass.unwrap_or(1).to_string(), "-passlogfile".into(), PASSLOG_PREFIX.into()];
+    match backend.family {
+        EncoderFamily::X264 | EncoderFamily::X265 | EncoderFamily::Vp9 | EncoderFamily::SvtAv1 | EncoderFamily::Aom => {
+            copy_fixed_options(backend, &["-crf", "-b:v"], &mut args);
+            args.extend(["-b:v".into(), kbps.clone()]);
+            two_pass_tail = pass_tail();
         }
-        "hevc_cpu" => {
-            args.extend(["-preset".into(), "medium".into(), "-b:v".into(), kbps.clone(), "-x265-params".into(), "bframes=0".into()]);
-            two_pass_tail = vec!["-pass".into(), pass.unwrap_or(1).to_string(), "-passlogfile".into(), PASSLOG_PREFIX.into()];
+        EncoderFamily::Qsv => {
+            // Quality-biased preset inherited from the tier table; QSV's
+            // numbers run backwards (1 = veryslow, 7 = veryfast). Lookahead is
+            // deliberately not added to target-size mode.
+            let preset = tier_value(backend, "-preset").expect("QSV tier defines -preset");
+            args.extend(["-preset".into(), preset.into(), "-b:v".into(), kbps.clone(), "-maxrate".into(), kbps.clone(), "-bufsize".into(), cap]);
         }
-        "vp9_cpu" => {
+        EncoderFamily::Nvenc => {
+            let preset = tier_value(backend, "-preset").expect("NVENC tier defines -preset");
+            let tune = tier_value(backend, "-tune").expect("NVENC tier defines -tune");
             args.extend([
-                "-row-mt".into(), "1".into(), "-deadline".into(), "good".into(), "-cpu-used".into(), "2".into(), "-b:v".into(), kbps.clone(),
+                "-preset".into(), preset.into(), "-rc".into(), "vbr".into(), "-b:v".into(), kbps.clone(),
+                "-maxrate".into(), kbps.clone(), "-bufsize".into(), cap, "-tune".into(), tune.into(),
             ]);
-            two_pass_tail = vec!["-pass".into(), pass.unwrap_or(1).to_string(), "-passlogfile".into(), PASSLOG_PREFIX.into()];
         }
-        "cpu_aom" => {
-            args.extend(["-cpu-used".into(), "6".into(), "-b:v".into(), kbps.clone()]);
-            two_pass_tail = vec!["-pass".into(), pass.unwrap_or(1).to_string(), "-passlogfile".into(), PASSLOG_PREFIX.into()];
+        EncoderFamily::Amf => {
+            let quality = tier_value(backend, "-quality").expect("AMF tier defines -quality");
+            args.extend([
+                "-quality".into(), quality.into(), "-rc".into(), "vbr_peak".into(), "-b:v".into(), kbps.clone(),
+                "-maxrate".into(), kbps.clone(), "-bufsize".into(), cap,
+            ]);
         }
-        "cpu" => {
-            args.extend(["-preset".into(), "6".into(), "-b:v".into(), kbps.clone()]);
-            two_pass_tail = vec!["-pass".into(), pass.unwrap_or(1).to_string(), "-passlogfile".into(), PASSLOG_PREFIX.into()];
-        }
-        // Single-pass hardware VBR. `maxrate` keeps short spikes bounded;
-        // bufSize uses the conventional two-second window.
-        "h264_intel" | "hevc_intel" | "intel" => {
-            let cap = video_kbps.saturating_mul(2).max(video_kbps).to_string() + "k";
-            // QSV preset 7 is veryfast, 1 is veryslow. Target-size mode also
-            // needs the quality-biased preset, not the speed-biased one.
-            args.extend(["-preset".into(), "1".into(), "-b:v".into(), kbps.clone(), "-maxrate".into(), kbps.clone(), "-bufsize".into(), cap]);
-        }
-        "h264_nvidia" | "hevc_nvidia" | "nvidia" => {
-            let cap = video_kbps.saturating_mul(2).max(video_kbps).to_string() + "k";
-            args.extend(["-preset".into(), "p7".into(), "-rc".into(), "vbr".into(), "-b:v".into(), kbps.clone(), "-maxrate".into(), kbps.clone(), "-bufsize".into(), cap, "-tune".into(), "hq".into()]);
-        }
-        "h264_amd" | "hevc_amd" | "amd" => {
-            let cap = video_kbps.saturating_mul(2).max(video_kbps).to_string() + "k";
-            args.extend(["-quality".into(), "quality".into(), "-rc".into(), "vbr_peak".into(), "-b:v".into(), kbps.clone(), "-maxrate".into(), kbps.clone(), "-bufsize".into(), cap]);
-        }
-        // ProRes is intra-only profile-driven and has no bitrate target; the
-        // model never offers target-size mode for it. An empty list is a
-        // defensive signal to the caller, never an encoder command.
-        _ => return Vec::new(),
+        EncoderFamily::ProRes => unreachable!("returned above"),
     }
-    if backend_runs_two_pass(backend.key) {
+    if backend.runs_two_pass() {
         args.extend(two_pass_tail);
-    } else {
-        debug_assert!(pass.is_none() || !backend_runs_two_pass(backend.key));
     }
     args.extend(["-g".into(), "240".into()]);
     args
@@ -316,7 +327,7 @@ mod tests {
     #[test]
     fn target_video_args_replace_quality_tiers_for_every_lossy_backend() {
         for backend in crate::formats::ALL_BACKENDS.iter().filter(|b| b.key != "prores_cpu") {
-            let two = backend_runs_two_pass(backend.key);
+            let two = backend.runs_two_pass();
             let first = target_video_args(backend, 1500, Some(1));
             let second = target_video_args(backend, 1500, Some(2));
             let single = target_video_args(backend, 1500, None);
@@ -328,6 +339,21 @@ mod tests {
             // None of the quality-tier controls may leak into a bitrate encode.
             for forbidden in ["-crf", "-cq", "-qp_i", "-global_quality", "-b:a", "-vf", "-pix_fmt"] {
                 assert!(!second.iter().any(|a| a == forbidden), "{} leaked {forbidden}: {second:?}", backend.key);
+            }
+            // Everything in the reviewed Medium tier that is not a rate-control
+            // knob must survive into target mode: preset flavour (including
+            // QSV's reversed numeric preset), tuning, cpu-used, x265 params...
+            // The old bug had quality tiers on preset 1 while target mode kept
+            // a separately hand-written preset 7. Both now come from one table.
+            let rate_control = ["-crf", "-cq", "-rc", "-qp_i", "-qp_p", "-qp_b", "-global_quality", "-b:v", "-look_ahead", "-look_ahead_depth"];
+            for pair in quality_args(backend, Quality::Medium).chunks_exact(2) {
+                if !rate_control.contains(&pair[0]) {
+                    assert!(
+                        single.windows(2).any(|w| w[0] == pair[0] && w[1] == pair[1]),
+                        "{} target-size mode dropped fixed Medium-tier option {} {} (derived args: {single:?})",
+                        backend.key, pair[0], pair[1]
+                    );
+                }
             }
             if two {
                 assert!(first.windows(2).any(|w| w == ["-pass", "1"]), "{}: {first:?}", backend.key);

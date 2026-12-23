@@ -37,7 +37,7 @@ use crate::merge::{
 };
 use crate::progress::ProgressTracker;
 use crate::target_size::{
-    backend_runs_two_pass, plan_target_size, target_first_pass_command, target_video_args, TargetSizePlan, PASSLOG_PREFIX, TARGET_AUDIO_QUALITY,
+    plan_target_size, target_first_pass_command, target_video_args, TargetSizePlan, PASSLOG_PREFIX, TARGET_AUDIO_QUALITY,
 };
 
 /// Settings latched when a batch starts; changing pickers mid-batch only
@@ -1218,7 +1218,7 @@ fn run_merge(shared: &Arc<Shared>) {
             fail(format!("target-size compression: unknown encoder backend {}", job.backend_key));
             return;
         };
-        let pass = if backend_runs_two_pass(backend.key) { Some(2) } else { None };
+        let pass = if backend.runs_two_pass() { Some(2) } else { None };
         let a = target_video_args(backend, plan.video_kbps, pass);
         if a.is_empty() {
             fail(format!("target-size compression is not available for encoder {}", backend.key));
@@ -1238,7 +1238,7 @@ fn run_merge(shared: &Arc<Shared>) {
     // trimmed picture-only graph first. Statistics live in the private work
     // directory and disappear with it.
     if let Some(plan) = target_plan {
-        if let Some(backend) = backend_by_key(&job.backend_key).filter(|b| backend_runs_two_pass(b.key)) {
+        if let Some(backend) = backend_by_key(&job.backend_key).filter(|b| b.runs_two_pass()) {
             let mut first_args = target_video_args(backend, plan.video_kbps, Some(1));
             if mapped_any {
                 first_args.extend(hdr2sdr::sdr_output_tag_args());
@@ -1771,7 +1771,7 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
             fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
             return;
         };
-        let pass = if backend_runs_two_pass(backend.key) { Some(2) } else { None };
+        let pass = if backend.runs_two_pass() { Some(2) } else { None };
         let mut a = target_video_args(backend, plan.video_kbps, pass);
         if a.is_empty() {
             let msg = format!("target-size compression is not available for encoder {}", backend.key);
@@ -1840,7 +1840,7 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
     // like the delivery pass. It maps the same frames through the same filters
     // and writes only encoder statistics, never a deliverable or audio.
     if let Some(plan) = target_plan {
-        if let Some(backend) = backend_by_key(&shared.job.backend_key).filter(|b| backend_runs_two_pass(b.key)) {
+        if let Some(backend) = backend_by_key(&shared.job.backend_key).filter(|b| b.runs_two_pass()) {
             let mut first_args = target_video_args(backend, plan.video_kbps, Some(1));
             if let Some(vf) = scale_filter(shared.job.resolution) {
                 first_args.push("-vf".into());

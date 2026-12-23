@@ -441,3 +441,49 @@ fn libx265_cpu_tiers_disable_b_frames_for_lossless_segmentation() {
         assert!(!args.iter().any(|a| a == "-x265-params"), "{key} must not carry libx265 params");
     }
 }
+/// The reversed QSV preset was copied into every Intel table (AV1, H.264,
+/// HEVC) and into target-size mode, because each codec carried its own preset
+/// literal and summary. All QSV paths now inherit the named semantic constant
+/// and the summary is read back from the emitted args. This guards every QSV
+/// codec and both rate-control modes, not only the two H.264/HEVC quality rows.
+#[test]
+fn every_qsv_path_uses_the_quality_biased_preset_and_summarizes_what_it_sends() {
+    use anque_video_converter::target_size::target_video_args;
+
+    assert_eq!(QSV_PRESET_VERYSLOW, "1", "bundled FFmpeg numbers QSV presets backwards: 1 is veryslow");
+    let qsv: Vec<&Backend> = ALL_BACKENDS.iter().filter(|b| b.family == EncoderFamily::Qsv).collect();
+    assert_eq!(
+        qsv.iter().map(|b| b.key).collect::<Vec<_>>(),
+        vec!["intel", "h264_intel", "hevc_intel"],
+        "AV1, H.264 and HEVC each have an Intel QSV backend"
+    );
+    assert!(ALL_BACKENDS.iter().filter(|b| b.short == "QSV").all(|b| b.family == EncoderFamily::Qsv));
+    for backend in qsv {
+        assert!(backend.hardware);
+        let mut previous_gq: Option<f64> = None;
+        // Quality::ALL is High, Medium, Low; quantization rises as quality falls.
+        for quality in Quality::ALL {
+            let args = build_video_args_for(backend.key, quality, ProResProfile::DEFAULT, Resolution::Source);
+            let value = |flag: &str| args.windows(2).find(|w| w[0] == flag).map(|w| w[1].as_str());
+            assert_eq!(value("-preset"), Some(QSV_PRESET_VERYSLOW), "{} {quality:?} must ask QSV for veryslow: {args:?}", backend.key);
+            assert_ne!(value("-preset"), Some("7"), "{} {quality:?} must never ask QSV for veryfast: {args:?}", backend.key);
+            let gq: f64 = value("-global_quality").and_then(|v| v.parse().ok()).expect("QSV tier has numeric global_quality");
+            if let Some(previous) = previous_gq {
+                assert!(gq > previous, "{} {quality:?}: lower quality must use a higher quantizer: {args:?}", backend.key);
+            }
+            previous_gq = Some(gq);
+            let summary = knob_summary_for(backend.key, quality, ProResProfile::DEFAULT);
+            assert!(summary.contains(&format!("Global Q {}", value("-global_quality").unwrap())), "{} summary drifted from args: {summary}", backend.key);
+            assert!(summary.contains("veryslow"), "{} summary must name the real preset: {summary}", backend.key);
+            assert!(!summary.contains("veryfast"), "{} summary must not claim the old reversed preset: {summary}", backend.key);
+            assert_eq!(summary.contains("lookahead"), value("-look_ahead") == Some("1"), "{} summary must match whether lookahead is actually sent: {summary} / {args:?}", backend.key);
+        }
+        let target = target_video_args(backend, 1500, None);
+        let target_preset = target.windows(2).find(|w| w[0] == "-preset").map(|w| w[1].as_str());
+        let tier_preset = quality_args(backend, Quality::Medium).chunks_exact(2).find(|p| p[0] == "-preset").map(|p| p[1]);
+        assert_eq!(target_preset, tier_preset, "{} target-size mode must inherit the same QSV preset as its quality tiers: {target:?}", backend.key);
+        assert_eq!(target_preset, Some(QSV_PRESET_VERYSLOW));
+        assert!(!target.iter().any(|a| a == "-look_ahead" || a == "-look_ahead_depth"), "{} target-size mode deliberately omits lookahead: {target:?}", backend.key);
+        assert!(target.windows(2).any(|w| w == ["-maxrate", "1500k"]) && target.windows(2).any(|w| w == ["-bufsize", "3000k"]));
+    }
+}

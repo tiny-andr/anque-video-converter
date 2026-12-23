@@ -5,8 +5,9 @@
 //! resolution, naming and destination stay independent controls.
 //!
 //! `presets.rs` re-exports this module so older imports keep working. The AV1
-//! backend table, its arguments and the AAC/MP4 defaults are byte-for-byte the
-//! 1.0.4 values; new formats are additive.
+//! backend keys/order, AAC/MP4 defaults and tier argument shapes retain the
+//! 1.0.4 layout; reviewed tuning such as the corrected QSV preset is recorded
+//! in the tables below. New formats are additive.
 
 // ------------------------------------------------------------------ quality tiers
 
@@ -557,6 +558,41 @@ pub fn template_for(video: VideoCodec, container: Container) -> Option<&'static 
 
 // ------------------------------------------------------------------ encoder backends
 
+/// How an encoder's rate control and presets are spelled. This is the single
+/// owner of encoder-family semantics: tier tables, target-size arguments, the
+/// two-pass decision and the UI knob summary all switch on this enum (an
+/// exhaustive match, so a new family cannot compile until each behaviour is
+/// defined), never on a hand-maintained list of backend keys.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EncoderFamily {
+    /// NVENC: p1 (fastest) … p7 (slowest/best quality); -cq lower is better.
+    Nvenc,
+    /// AMF: named -quality preset, QP/CQP lower is better.
+    Amf,
+    /// Intel QSV: numeric presets run backwards, 7 = veryfast … 1 = veryslow;
+    /// -global_quality lower is better.
+    Qsv,
+    X264,
+    X265,
+    Vp9,
+    SvtAv1,
+    Aom,
+    ProRes,
+}
+
+impl EncoderFamily {
+    /// CPU encoders that run a real analysis pass before the delivery pass in
+    /// target-size mode. Hardware families and intra-only ProRes do not.
+    pub fn runs_two_pass(self) -> bool {
+        matches!(self, EncoderFamily::X264 | EncoderFamily::X265 | EncoderFamily::Vp9 | EncoderFamily::SvtAv1 | EncoderFamily::Aom)
+    }
+}
+
+/// The one quality-biased QSV preset in the bundled FFmpeg's reversed numeric
+/// scale. Tables and tests refer to the meaning ("veryslow"), never to a bare
+/// number copied from a vendor table's opposite direction.
+pub const QSV_PRESET_VERYSLOW: &str = "1";
+
 #[derive(Clone, Copy, Debug)]
 pub struct Backend {
     pub key: &'static str,
@@ -569,6 +605,8 @@ pub struct Backend {
     pub hardware: bool,
     /// Video codec this backend produces. A codec's list is filtered by it.
     pub video: VideoCodec,
+    /// Rate-control/preset semantics shared by every codec of this encoder.
+    pub family: EncoderFamily,
     pub(super) medium: &'static [&'static str],
     pub(super) high: &'static [&'static str],
     pub(super) low: &'static [&'static str],
@@ -585,10 +623,15 @@ impl Backend {
             _ => None,
         }
     }
+
+    pub fn runs_two_pass(&self) -> bool {
+        self.family.runs_two_pass()
+    }
 }
 
 /// AV1 backends in fixed preference order. Kept under its original name and
-/// contents so the 1.0.4 argument tests continue to pin them literally.
+/// argument-list shape so the legacy AV1 tests continue to pin the tiers;
+/// `family` records the encoder semantics shared with the other codecs.
 pub static ENCODER_BACKENDS: &[Backend] = &[
     Backend {
         key: "nvidia",
@@ -597,6 +640,7 @@ pub static ENCODER_BACKENDS: &[Backend] = &[
         short: "NVENC",
         hardware: true,
         video: VideoCodec::Av1,
+        family: EncoderFamily::Nvenc,
         medium: &["-preset", "p7", "-rc", "vbr", "-cq", "28", "-b:v", "0", "-tune", "hq"],
         high: &["-preset", "p7", "-rc", "vbr", "-cq", "22", "-b:v", "0", "-tune", "hq"],
         low: &["-preset", "p7", "-rc", "vbr", "-cq", "34", "-b:v", "0", "-tune", "hq"],
@@ -608,6 +652,7 @@ pub static ENCODER_BACKENDS: &[Backend] = &[
         short: "AMF",
         hardware: true,
         video: VideoCodec::Av1,
+        family: EncoderFamily::Amf,
         medium: &["-quality", "quality", "-rc", "cqp", "-qp_i", "28", "-qp_p", "28"],
         high: &["-quality", "quality", "-rc", "cqp", "-qp_i", "22", "-qp_p", "22"],
         low: &["-quality", "quality", "-rc", "cqp", "-qp_i", "34", "-qp_p", "34"],
@@ -619,12 +664,13 @@ pub static ENCODER_BACKENDS: &[Backend] = &[
         short: "QSV",
         hardware: true,
         video: VideoCodec::Av1,
+        family: EncoderFamily::Qsv,
         // QSV numbers its presets in the opposite direction: 7 is VERYFAST
         // and 1 is VERYSLOW. Keep the legacy rate-control tiers, but do not
         // ask an explicitly chosen hardware encoder for its fastest mode.
-        medium: &["-preset", "1", "-global_quality", "28"],
-        high: &["-preset", "1", "-global_quality", "22"],
-        low: &["-preset", "1", "-global_quality", "34"],
+        medium: &["-preset", QSV_PRESET_VERYSLOW, "-global_quality", "28"],
+        high: &["-preset", QSV_PRESET_VERYSLOW, "-global_quality", "22"],
+        low: &["-preset", QSV_PRESET_VERYSLOW, "-global_quality", "34"],
     },
     Backend {
         key: "cpu",
@@ -633,6 +679,7 @@ pub static ENCODER_BACKENDS: &[Backend] = &[
         short: "SVT-AV1",
         hardware: false,
         video: VideoCodec::Av1,
+        family: EncoderFamily::SvtAv1,
         medium: &["-preset", "6", "-crf", "30"],
         high: &["-preset", "6", "-crf", "24"],
         low: &["-preset", "6", "-crf", "36"],
@@ -648,6 +695,7 @@ pub static ENCODER_BACKENDS: &[Backend] = &[
         short: "libaom",
         hardware: false,
         video: VideoCodec::Av1,
+        family: EncoderFamily::Aom,
         medium: &["-cpu-used", "6", "-crf", "30"],
         high: &["-cpu-used", "6", "-crf", "24"],
         low: &["-cpu-used", "6", "-crf", "36"],
@@ -655,7 +703,7 @@ pub static ENCODER_BACKENDS: &[Backend] = &[
 ];
 
 /// Every backend the app knows, grouped by video codec in preference order.
-/// AV1 comes first and is the existing table above, unmodified.
+/// AV1 comes first and reuses the legacy table above verbatim.
 pub static ALL_BACKENDS: &[Backend] = &[
     ENCODER_BACKENDS[0],
     ENCODER_BACKENDS[1],
@@ -670,6 +718,7 @@ pub static ALL_BACKENDS: &[Backend] = &[
         short: "NVENC",
         hardware: true,
         video: VideoCodec::H264,
+        family: EncoderFamily::Nvenc,
         medium: &["-preset", "p7", "-rc", "vbr", "-cq", "28", "-b:v", "0", "-tune", "hq"],
         high: &["-preset", "p7", "-rc", "vbr", "-cq", "22", "-b:v", "0", "-tune", "hq"],
         low: &["-preset", "p7", "-rc", "vbr", "-cq", "34", "-b:v", "0", "-tune", "hq"],
@@ -681,6 +730,7 @@ pub static ALL_BACKENDS: &[Backend] = &[
         short: "AMF",
         hardware: true,
         video: VideoCodec::H264,
+        family: EncoderFamily::Amf,
         medium: &["-quality", "quality", "-rc", "cqp", "-qp_i", "28", "-qp_p", "28", "-qp_b", "28"],
         high: &["-quality", "quality", "-rc", "cqp", "-qp_i", "22", "-qp_p", "22", "-qp_b", "22"],
         low: &["-quality", "quality", "-rc", "cqp", "-qp_i", "34", "-qp_p", "34", "-qp_b", "34"],
@@ -692,6 +742,7 @@ pub static ALL_BACKENDS: &[Backend] = &[
         short: "QSV",
         hardware: true,
         video: VideoCodec::H264,
+        family: EncoderFamily::Qsv,
         // Bundled FFmpeg numbers h264_qsv presets 7=veryfast … 1=veryslow.
         // The old "7" was therefore the lowest-quality preset, not the best.
         // Real 1080p HDR review: the old medium produced obvious smearing and
@@ -699,9 +750,9 @@ pub static ALL_BACKENDS: &[Backend] = &[
         // detail. Lookahead is only 10 frames (~31 MB NV12 surfaces at 1080p)
         // and buys nearly the same quality as depth 40. Medium is deliberately
         // stronger than the old high tier so the untouched default is safe.
-        medium: &["-preset", "1", "-global_quality", "22", "-look_ahead", "1", "-look_ahead_depth", "10"],
-        high: &["-preset", "1", "-global_quality", "18", "-look_ahead", "1", "-look_ahead_depth", "10"],
-        low: &["-preset", "1", "-global_quality", "28", "-look_ahead", "1", "-look_ahead_depth", "10"],
+        medium: &["-preset", QSV_PRESET_VERYSLOW, "-global_quality", "22", "-look_ahead", "1", "-look_ahead_depth", "10"],
+        high: &["-preset", QSV_PRESET_VERYSLOW, "-global_quality", "18", "-look_ahead", "1", "-look_ahead_depth", "10"],
+        low: &["-preset", QSV_PRESET_VERYSLOW, "-global_quality", "28", "-look_ahead", "1", "-look_ahead_depth", "10"],
     },
     Backend {
         key: "h264_cpu",
@@ -710,6 +761,7 @@ pub static ALL_BACKENDS: &[Backend] = &[
         short: "x264",
         hardware: false,
         video: VideoCodec::H264,
+        family: EncoderFamily::X264,
         medium: &["-preset", "medium", "-crf", "23"],
         high: &["-preset", "medium", "-crf", "18"],
         low: &["-preset", "medium", "-crf", "28"],
@@ -722,6 +774,7 @@ pub static ALL_BACKENDS: &[Backend] = &[
         short: "NVENC",
         hardware: true,
         video: VideoCodec::Hevc,
+        family: EncoderFamily::Nvenc,
         medium: &["-preset", "p7", "-rc", "vbr", "-cq", "28", "-b:v", "0", "-tune", "hq"],
         high: &["-preset", "p7", "-rc", "vbr", "-cq", "22", "-b:v", "0", "-tune", "hq"],
         low: &["-preset", "p7", "-rc", "vbr", "-cq", "34", "-b:v", "0", "-tune", "hq"],
@@ -733,6 +786,7 @@ pub static ALL_BACKENDS: &[Backend] = &[
         short: "AMF",
         hardware: true,
         video: VideoCodec::Hevc,
+        family: EncoderFamily::Amf,
         medium: &["-quality", "quality", "-rc", "cqp", "-qp_i", "28", "-qp_p", "28"],
         high: &["-quality", "quality", "-rc", "cqp", "-qp_i", "22", "-qp_p", "22"],
         low: &["-quality", "quality", "-rc", "cqp", "-qp_i", "34", "-qp_p", "34"],
@@ -744,12 +798,13 @@ pub static ALL_BACKENDS: &[Backend] = &[
         short: "QSV",
         hardware: true,
         video: VideoCodec::Hevc,
+        family: EncoderFamily::Qsv,
         // Same reversed QSV preset numbering as H.264. HEVC needs fewer bits
         // for the same reviewed quality; these tiers were measured on HDR→SDR
         // 1080p output with VMAF/PSNR/SSIM rather than copied from H.264.
-        medium: &["-preset", "1", "-global_quality", "24", "-look_ahead", "1", "-look_ahead_depth", "10"],
-        high: &["-preset", "1", "-global_quality", "20", "-look_ahead", "1", "-look_ahead_depth", "10"],
-        low: &["-preset", "1", "-global_quality", "28", "-look_ahead", "1", "-look_ahead_depth", "10"],
+        medium: &["-preset", QSV_PRESET_VERYSLOW, "-global_quality", "24", "-look_ahead", "1", "-look_ahead_depth", "10"],
+        high: &["-preset", QSV_PRESET_VERYSLOW, "-global_quality", "20", "-look_ahead", "1", "-look_ahead_depth", "10"],
+        low: &["-preset", QSV_PRESET_VERYSLOW, "-global_quality", "28", "-look_ahead", "1", "-look_ahead_depth", "10"],
     },
     Backend {
         key: "hevc_cpu",
@@ -758,6 +813,7 @@ pub static ALL_BACKENDS: &[Backend] = &[
         short: "x265",
         hardware: false,
         video: VideoCodec::Hevc,
+        family: EncoderFamily::X265,
         // libx265's default B-frame reordering loses frames at `-f segment`
         // boundaries (about three per cut, with a gap in the segment list).
         // Disabling B-frames keeps the same GOP length and frame-exact
@@ -774,6 +830,7 @@ pub static ALL_BACKENDS: &[Backend] = &[
         short: "libvpx",
         hardware: false,
         video: VideoCodec::Vp9,
+        family: EncoderFamily::Vp9,
         medium: &["-row-mt", "1", "-deadline", "good", "-cpu-used", "2", "-crf", "31", "-b:v", "0"],
         high: &["-row-mt", "1", "-deadline", "good", "-cpu-used", "2", "-crf", "24", "-b:v", "0"],
         low: &["-row-mt", "1", "-deadline", "good", "-cpu-used", "2", "-crf", "38", "-b:v", "0"],
@@ -786,6 +843,7 @@ pub static ALL_BACKENDS: &[Backend] = &[
         short: "ProRes",
         hardware: false,
         video: VideoCodec::ProRes,
+        family: EncoderFamily::ProRes,
         medium: &[],
         high: &[],
         low: &[],
@@ -922,35 +980,51 @@ pub fn knob_summary(backend_key: &str, quality: Quality) -> String {
     knob_summary_for(backend_key, quality, ProResProfile::DEFAULT)
 }
 
+/// Bundled FFmpeg's numeric QSV preset names. Keeping the number-to-meaning
+/// mapping here means the UI can never advertise "veryslow" for a "7".
+fn qsv_preset_label(value: &str) -> String {
+    match value {
+        "1" => "veryslow".into(),
+        "2" => "slower".into(),
+        "3" => "slow".into(),
+        "4" => "medium".into(),
+        "5" => "fast".into(),
+        "6" => "faster".into(),
+        "7" => "veryfast".into(),
+        other => format!("preset {other}"),
+    }
+}
+
+/// Human label for the active rate-control knob, read from the exact
+/// arguments `build_video_args_for` produces. Nothing here is keyed by backend
+/// name or hard-codes a value: changing a tier table changes its summary with
+/// it, so the card can never keep advertising a preset that is no longer sent.
 pub fn knob_summary_for(backend_key: &str, quality: Quality, prores_profile: ProResProfile) -> String {
     let backend = backend_by_key(backend_key).unwrap_or(&ENCODER_BACKENDS[0]);
-    if backend.video == VideoCodec::ProRes {
+    if backend.family == EncoderFamily::ProRes {
         return match prores_profile {
             ProResProfile::Proxy | ProResProfile::Lt | ProResProfile::Standard | ProResProfile::Hq => "10-bit 4:2:2".to_string(),
             ProResProfile::Four4444 | ProResProfile::Four4444Xq => "12-bit 4:4:4".to_string(),
         };
     }
-    let args = build_video_args_for(backend_key, quality, prores_profile, Resolution::Source);
-    let value_of = |flag: &str| -> String {
-        args.iter()
-            .position(|a| a == flag)
-            .and_then(|i| args.get(i + 1))
-            .cloned()
-            .unwrap_or_default()
+    let args = build_video_args_for(backend.key, quality, prores_profile, Resolution::Source);
+    let value = |flag: &str| -> &str {
+        args.windows(2).find(|pair| pair[0] == flag).map(|pair| pair[1].as_str()).unwrap_or("")
     };
-    match backend.key {
-        // Original AV1 summaries, pinned by tests.
-        "nvidia" => format!("CQ {} · VBR · P7", value_of("-cq")),
-        "amd" => format!("QP {} · CQP", value_of("-qp_i")),
-        "intel" => format!("Global Q {} · veryslow", value_of("-global_quality")),
-        "cpu" => format!("CRF {} · Preset 6", value_of("-crf")),
-        "cpu_aom" => format!("CRF {} · cpu-used 6", value_of("-crf")),
-        // New lossy backends.
-        "h264_nvidia" | "hevc_nvidia" => format!("CQ {} · VBR · P7", value_of("-cq")),
-        "h264_amd" | "hevc_amd" => format!("QP {} · CQP", value_of("-qp_i")),
-        "h264_intel" | "hevc_intel" => format!("Global Q {} · veryslow + lookahead", value_of("-global_quality")),
-        "h264_cpu" | "hevc_cpu" => format!("CRF {} · preset medium", value_of("-crf")),
-        "vp9_cpu" => format!("CRF {} · cpu-used 2", value_of("-crf")),
-        _ => String::new(),
+    match backend.family {
+        EncoderFamily::Nvenc => format!("CQ {} · {} · {}", value("-cq"), value("-rc").to_uppercase(), value("-preset").to_uppercase()),
+        EncoderFamily::Amf => format!("QP {} · {}", value("-qp_i"), value("-rc").to_uppercase()),
+        EncoderFamily::Qsv => {
+            let mut text = format!("Global Q {} · {}", value("-global_quality"), qsv_preset_label(value("-preset")));
+            if value("-look_ahead") == "1" {
+                text.push_str(" + lookahead");
+            }
+            text
+        }
+        EncoderFamily::X264 | EncoderFamily::X265 => format!("CRF {} · preset {}", value("-crf"), value("-preset")),
+        EncoderFamily::Vp9 => format!("CRF {} · cpu-used {}", value("-crf"), value("-cpu-used")),
+        EncoderFamily::SvtAv1 => format!("CRF {} · Preset {}", value("-crf"), value("-preset")),
+        EncoderFamily::Aom => format!("CRF {} · cpu-used {}", value("-crf"), value("-cpu-used")),
+        EncoderFamily::ProRes => unreachable!("handled above"),
     }
 }
