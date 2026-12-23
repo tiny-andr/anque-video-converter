@@ -228,6 +228,16 @@ fn main() -> eframe::Result<()> {
     }
     let initial: Vec<String> = parsed.initial;
     let update_report: Option<std::path::PathBuf> = parsed.update_report;
+    let opened_from_shell = parsed.shell_open;
+    // Explorer starts one process per selected file for a static verb. Elect
+    // one receiver through the named pipe; the others hand over their file
+    // path and exit without creating a window. Regular launches still open
+    // their own window, and the first one also serves future right-click verbs.
+    let routing = anque_video_converter::shell_integration::route_launch(opened_from_shell, &initial);
+    if routing.forwarded {
+        return Ok(());
+    }
+    let mut shell_inbox = routing.inbox;
     // Read the remembered normal inner size before creating the viewport so
     // the very first frame opens at the user's size, already centered.
     let saved = settings::SavedState::load();
@@ -259,7 +269,15 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "Anque Video Converter",
         options,
-        Box::new(move |cc| Ok(Box::new(ConverterApp::new(cc, initial.clone(), update_report.clone())))),
+        Box::new(move |cc| {
+            Ok(Box::new(ConverterApp::new(
+                cc,
+                initial.clone(),
+                update_report.clone(),
+                shell_inbox.take(),
+                opened_from_shell,
+            )))
+        }),
     )
 }
 

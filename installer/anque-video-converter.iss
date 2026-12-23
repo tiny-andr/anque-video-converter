@@ -10,6 +10,7 @@
 #define MyAppExe "anque_video_converter.exe"
 #define MyAppPublisher "tiny-andr"
 #define MyAppURL "https://github.com/tiny-andr/anque-video-converter"
+#define MyAppMenuLabel "使用 Anque Video Converter 打开"
 
 [Setup]
 AppId={{2BDCDC4F-F882-4B95-A8E9-E55921A010BD}
@@ -59,6 +60,53 @@ Source: "..\dist\FFmpeg-README.txt"; DestDir: "{app}"; Flags: ignoreversion
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExe}"; Tasks: desktopicon
+
+; Per-user Explorer verbs for the same ten video extensions the app imports.
+; The app refreshes these on launch (portable/moved copies included); the
+; installer also makes them available before first launch and removes only our
+; own AnqueVideoConverter.Open key on uninstall. Explorer passes one selected
+; file per launched process; --shell-open hands every path to one window.
+[Registry]
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.mp4\shell\AnqueVideoConverter.Open"; ValueType: string; ValueName: ""; ValueData: "{#MyAppMenuLabel}"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.mp4\shell\AnqueVideoConverter.Open"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.mp4\shell\AnqueVideoConverter.Open"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExe},0"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.mp4\shell\AnqueVideoConverter.Open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExe}"" --shell-open ""%1"""; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.mov\shell\AnqueVideoConverter.Open"; ValueType: string; ValueName: ""; ValueData: "{#MyAppMenuLabel}"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.mov\shell\AnqueVideoConverter.Open"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.mov\shell\AnqueVideoConverter.Open"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExe},0"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.mov\shell\AnqueVideoConverter.Open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExe}"" --shell-open ""%1"""; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.mkv\shell\AnqueVideoConverter.Open"; ValueType: string; ValueName: ""; ValueData: "{#MyAppMenuLabel}"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.mkv\shell\AnqueVideoConverter.Open"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.mkv\shell\AnqueVideoConverter.Open"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExe},0"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.mkv\shell\AnqueVideoConverter.Open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExe}"" --shell-open ""%1"""; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.avi\shell\AnqueVideoConverter.Open"; ValueType: string; ValueName: ""; ValueData: "{#MyAppMenuLabel}"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.avi\shell\AnqueVideoConverter.Open"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.avi\shell\AnqueVideoConverter.Open"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExe},0"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.avi\shell\AnqueVideoConverter.Open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExe}"" --shell-open ""%1"""; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.wmv\shell\AnqueVideoConverter.Open"; ValueType: string; ValueName: ""; ValueData: "{#MyAppMenuLabel}"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.wmv\shell\AnqueVideoConverter.Open"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.wmv\shell\AnqueVideoConverter.Open"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExe},0"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.wmv\shell\AnqueVideoConverter.Open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExe}"" --shell-open ""%1"""; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.flv\shell\AnqueVideoConverter.Open"; ValueType: string; ValueName: ""; ValueData: "{#MyAppMenuLabel}"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.flv\shell\AnqueVideoConverter.Open"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.flv\shell\AnqueVideoConverter.Open"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExe},0"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.flv\shell\AnqueVideoConverter.Open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExe}"" --shell-open ""%1"""; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.webm\shell\AnqueVideoConverter.Open"; ValueType: string; ValueName: ""; ValueData: "{#MyAppMenuLabel}"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.webm\shell\AnqueVideoConverter.Open"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.webm\shell\AnqueVideoConverter.Open"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExe},0"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.webm\shell\AnqueVideoConverter.Open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExe}"" --shell-open ""%1"""; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.m4v\shell\AnqueVideoConverter.Open"; ValueType: string; ValueName: ""; ValueData: "{#MyAppMenuLabel}"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.m4v\shell\AnqueVideoConverter.Open"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.m4v\shell\AnqueVideoConverter.Open"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExe},0"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.m4v\shell\AnqueVideoConverter.Open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExe}"" --shell-open ""%1"""; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.mts\shell\AnqueVideoConverter.Open"; ValueType: string; ValueName: ""; ValueData: "{#MyAppMenuLabel}"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.mts\shell\AnqueVideoConverter.Open"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.mts\shell\AnqueVideoConverter.Open"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExe},0"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.mts\shell\AnqueVideoConverter.Open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExe}"" --shell-open ""%1"""; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.m2ts\shell\AnqueVideoConverter.Open"; ValueType: string; ValueName: ""; ValueData: "{#MyAppMenuLabel}"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.m2ts\shell\AnqueVideoConverter.Open"; ValueType: string; ValueName: "MultiSelectModel"; ValueData: "Player"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.m2ts\shell\AnqueVideoConverter.Open"; ValueType: string; ValueName: "Icon"; ValueData: "{app}\{#MyAppExe},0"
+Root: HKCU; Subkey: "Software\Classes\SystemFileAssociations\.m2ts\shell\AnqueVideoConverter.Open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\{#MyAppExe}"" --shell-open ""%1"""; Flags: uninsdeletekey
 
 [Run]
 Filename: "{app}\{#MyAppExe}"; Description: "{cm:LaunchProgram,{#MyAppName}}"; Flags: nowait postinstall skipifsilent

@@ -24,6 +24,7 @@ pub mod presets;
 pub mod preview;
 pub mod progress;
 pub mod settings;
+pub mod shell_integration;
 pub mod subtitles;
 pub mod subtitle_style;
 pub mod target_size;

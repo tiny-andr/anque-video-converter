@@ -515,6 +515,8 @@ pub struct HeadlessSession {
     /// Long-lived appearance preference; the headless API does not render a
     /// window but must preserve this key when it rewrites the config.
     ui_scale: UiScale,
+    /// Explorer menu preference is owned by the native GUI; preserve it here.
+    context_menu_enabled: bool,
     output_content: OutputContent,
     audio_format: AudioFormat,
     remux_only: bool,
@@ -571,6 +573,7 @@ impl HeadlessSession {
             notify_on_success: saved.notify_on_success,
             notify_volume: saved.notify_volume,
             ui_scale: saved.ui_scale,
+            context_menu_enabled: saved.context_menu_enabled,
             output_content: OutputContent::DEFAULT,
             audio_format: AudioFormat::DEFAULT,
             remux_only: false,
@@ -613,6 +616,7 @@ impl HeadlessSession {
             notify_on_success: self.notify_on_success,
             notify_volume: self.notify_volume,
             ui_scale: self.ui_scale,
+            context_menu_enabled: self.context_menu_enabled,
         };
         let map = rec.to_map();
         let _ = settings::save_settings(&map, &self.config_path);

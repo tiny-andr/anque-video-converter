@@ -32,7 +32,7 @@ use crate::task_model::{
 };
 use crate::worker::{BatchControl, BatchJob, FailKind, FileOutcome, WorkerEvent};
 use crate::target_size::{self, TargetSizeInputError};
-use crate::{explorer, ffmpeg, icons, naming, notifications, platform, progress, settings, worker};
+use crate::{explorer, ffmpeg, icons, naming, notifications, platform, progress, settings, shell_integration, worker};
 
 const HEADER_H: f32 = 62.0;
 /// Footer: 84 px transport/readout row + 28 px lifecycle status strip.
@@ -519,6 +519,7 @@ struct SegmentAnimations {
     notifications: SlideAnim,
     notification_volume: SlideAnim,
     ui_scale: SlideAnim,
+    context_menu: SlideAnim,
 }
 
 impl SegmentAnimations {
@@ -542,6 +543,7 @@ impl SegmentAnimations {
             &mut self.notifications,
             &mut self.notification_volume,
             &mut self.ui_scale,
+            &mut self.context_menu,
         ] {
             a.moving = false;
         }
@@ -562,6 +564,7 @@ impl SegmentAnimations {
             self.notifications,
             self.notification_volume,
             self.ui_scale,
+            self.context_menu,
         ]
         .iter()
         .any(|a| a.moving)
@@ -679,6 +682,8 @@ enum Action {
     SetNotifyVolume(u8),
     /// Persisted interface magnification preset: standard / large / extra large.
     SetUiScale(UiScale),
+    /// Persisted choice to add/remove our video-file Explorer verbs.
+    SetContextMenu(bool),
     CopyLog,
     ClearLog,
     DismissNotice,
@@ -872,6 +877,14 @@ pub struct ConverterApp {
     /// Applied as egui's whole-interface zoom so typography and painted chrome
     /// enlarge as one system.
     ui_scale: UiScale,
+    /// Whether Explorer's video right-click menu includes our verb. Persisted;
+    /// the registry is synchronised with `exe` whenever this changes or the
+    /// app launches, so a moved/updated executable never leaves a stale path.
+    context_menu_enabled: bool,
+    /// Receiver for paths forwarded by other right-click invocations. One
+    /// Explorer selection may start several processes; all but this window's
+    /// owner hand off and exit.
+    shell_inbox: Option<shell_integration::ShellInbox>,
     /// Native resize/min-size hand-off for a just-changed magnification.
     scale_resize: Option<PendingScaleResize>,
     /// Whether the compact settings dialog opened from the header is visible.
@@ -1078,7 +1091,13 @@ pub struct ConverterApp {
 }
 
 impl ConverterApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, initial_paths: Vec<String>, update_report_path: Option<PathBuf>) -> Self {
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        initial_paths: Vec<String>,
+        update_report_path: Option<PathBuf>,
+        shell_inbox: Option<shell_integration::ShellInbox>,
+        opened_from_shell: bool,
+    ) -> Self {
         let restored_report = update_report_path
             .as_deref()
             .and_then(update::take_update_report)
@@ -1102,6 +1121,28 @@ impl ConverterApp {
         let (ffmpeg_cmd, ffmpeg_source) = ffmpeg::resolve_ffmpeg();
         let mut app = Self::from_saved(saved, ffmpeg_cmd, ffmpeg_source, restored_report, lang, th);
         app.center_on_startup = 2;
+        if let Some(inbox) = shell_inbox {
+            let mut hwnd = None;
+            #[cfg(target_os = "windows")]
+            {
+                use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+                if let Ok(handle) = cc.window_handle() {
+                    if let RawWindowHandle::Win32(native) = handle.as_raw() {
+                        hwnd = Some(native.hwnd.get());
+                    }
+                }
+            }
+            inbox.attach_repaint(ctx, hwnd);
+            app.shell_inbox = Some(inbox);
+        }
+        // Sync the persisted preference with the registry on every launch.
+        // Enabling points every video verb at this executable; disabling
+        // removes only our own keys (and cleans up after a moved portable exe).
+        if let Ok(exe) = std::env::current_exe() {
+            if let Err(err) = shell_integration::sync_context_menu(&exe, app.context_menu_enabled) {
+                app.log(format!("Right-click menu: {err}"), LogTone::Bad);
+            }
+        }
         app.log_ffmpeg_source();
         // Probe the restored template's codec at launch (H.264/AVC on a fresh
         // config). Other codecs wait until a template asks for them, so their
@@ -1113,7 +1154,11 @@ impl ConverterApp {
         // Paused encoders live only in memory. There is deliberately no
         // session restore: an unfinished batch does not survive quitting.
         if !initial_paths.is_empty() {
-            app.handle_initial_paths(initial_paths);
+            if opened_from_shell {
+                app.handle_shell_open_paths(initial_paths);
+            } else {
+                app.handle_initial_paths(initial_paths);
+            }
         }
         app.enforce_file_name_policy();
         let cs = app.current_params().control_state();
@@ -1140,6 +1185,8 @@ impl ConverterApp {
             notify_on_success: saved.notify_on_success,
             notify_volume: notifications::normalize_volume(saved.notify_volume),
             ui_scale: saved.ui_scale,
+            context_menu_enabled: saved.context_menu_enabled,
+            shell_inbox: None,
             scale_resize: None,
             settings_dialog: false,
             notify_success: notifications::notify_task_success,
@@ -1288,6 +1335,7 @@ impl ConverterApp {
             notify_on_success: self.notify_on_success,
             notify_volume: self.notify_volume,
             ui_scale: self.ui_scale,
+            context_menu_enabled: self.context_menu_enabled,
         };
         if settings::save_current(&rec) {
             self.saved_window_size = self.window_size;
@@ -3021,6 +3069,58 @@ impl ConverterApp {
         }
     }
 
+    /// Add videos chosen through Explorer's right-click verb. Called once for
+/// the initial files when this process won the launch election, and again
+/// whenever another invocation of the verb forwards its selected file here.
+/// All of them join this window's live draft without starting a conversion.
+fn handle_shell_open_paths(&mut self, paths: Vec<String>) {
+        let mut videos = Vec::new();
+        for raw in paths {
+            let path = clean_path(&raw);
+            let p = Path::new(&path);
+            if p.is_file() && naming::is_video_path(p) {
+                videos.push(path);
+            }
+        }
+        let (added, duplicates) = self.add_paths(videos);
+        let total = self.queue.len();
+        // On a fully duplicate hand-off `added` is zero; name how many of the
+        // freshly selected files were already present instead of saying "0".
+        let selected_existing = if added > 0 { added } else { duplicates };
+        let n = selected_existing.to_string();
+        let total_text = total.to_string();
+        let key = if added > 0 { "status_shell_open" } else { "status_shell_open_duplicate" };
+        let line = tf(self.lang, key, &[("n", &n), ("total", &total_text)]);
+        self.set_status(line.clone());
+        if added > 0 {
+            self.log_normal(line);
+            self.notice = None;
+        }
+    }
+
+    /// Drain files forwarded by other right-click invocations into the draft.
+    /// Runs before drawing so they appear in this frame; brings a minimized or
+    /// background window forward because the user just asked it to open files.
+    fn poll_shell_open(&mut self, ctx: &egui::Context) {
+        let mut incoming = Vec::new();
+        if let Some(inbox) = &self.shell_inbox {
+            while let Ok(path) = inbox.try_recv() {
+                incoming.push(path);
+            }
+        }
+        if incoming.is_empty() {
+            return;
+        }
+        self.handle_shell_open_paths(incoming);
+        // Only un-minimize when actually minimized. Sending Restore to an
+        // already normal window makes some Windows builds shift its position.
+        if ctx.input(|i| i.viewport().minimized == Some(true)) {
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+        }
+        ctx.send_viewport_cmd(ViewportCommand::Focus);
+        ctx.request_repaint();
+    }
+
     fn handle_initial_paths(&mut self, args: Vec<String>) {
         let mut videos = Vec::new();
         for raw in args {
@@ -3554,6 +3654,36 @@ impl ConverterApp {
                     let _ = settings::save_ui_scale_preference(scale);
                 } else {
                     self.save_now();
+                }
+                ctx.request_repaint();
+            }
+            Action::SetContextMenu(enabled) => {
+                if self.context_menu_enabled == enabled {
+                    return;
+                }
+                // The registry is the source of truth for whether Explorer
+                // shows the verb. Only change the visible toggle and saved
+                // preference after Windows accepts the whole operation.
+                let synced = std::env::current_exe()
+                    .map_err(|e| e.to_string())
+                    .and_then(|exe| shell_integration::sync_context_menu(&exe, enabled));
+                match synced {
+                    Ok(()) => {
+                        self.context_menu_enabled = enabled;
+                        if self.editing.is_some() {
+                            // Snapshot working copy is not a settings draft;
+                            // this preference is independent of task recipes.
+                            let _ = settings::save_context_menu_preference(enabled);
+                        } else {
+                            self.save_now();
+                        }
+                    }
+                    Err(err) => {
+                        self.log(format!("Right-click menu: {err}"), LogTone::Bad);
+                        let title = self.t("context_menu_error_title").to_string();
+                        let body = tf(self.lang, "context_menu_error_body", &[("error", &err)]);
+                        self.set_notice(NoticeKind::Warn, title, body);
+                    }
                 }
                 ctx.request_repaint();
             }
@@ -4117,6 +4247,7 @@ impl ConverterApp {
         self.poll_worker(ctx);
         self.poll_update(ctx);
         self.poll_extraction(ctx);
+        self.poll_shell_open(ctx);
 
         // ---- animation clocks (all ease-out, snap when within a pixel).
         let cs = self.now_params().control_state();
@@ -5263,6 +5394,52 @@ mod task_ui_state_tests {
     }
 
     #[test]
+    fn explorer_right_click_paths_join_the_draft_in_one_window_and_duplicates_are_reported() {
+        let dir = std::env::temp_dir().join(format!("anque-shell-open-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = dir.join("第1集 片头 4K.MP4");
+        let second = dir.join("Episode 02, Part 2.mkv");
+        let third = dir.join("番外 花絮.webm");
+        let not_video = dir.join("说明.txt");
+        let missing = dir.join("已经被删除.mp4");
+        for file in [&first, &second, &third, &not_video] {
+            std::fs::write(file, b"fixture").unwrap();
+        }
+        let raw = |p: &std::path::Path| format!("\"{}\"", p.to_string_lossy());
+
+        let mut app = test_app();
+        app.lang = Lang::Zh;
+        app.handle_shell_open_paths(vec![
+            raw(&first),
+            raw(&second),
+            raw(&not_video),
+            raw(&missing),
+            first.to_string_lossy().into_owned(),
+        ]);
+        let listed: Vec<String> = app.queue.iter().map(|f| f.path.clone()).collect();
+        assert_eq!(listed, vec![first.to_string_lossy().into_owned(), second.to_string_lossy().into_owned()], "supported existing videos keep order; text, missing files and repeats do not enter the list");
+        assert_eq!(app.queue.len(), 2);
+        assert_eq!(app.status_text, "已从右键菜单添加 2 个文件 · 列表共 2 个");
+        assert!(app.tasks.tasks().is_empty(), "right-click only fills the draft; it never starts or queues encoding by itself");
+
+        // Forwarding from a second invocation later hits the same live list.
+        app.handle_shell_open_paths(vec![raw(&second), raw(&first)]);
+        assert_eq!(app.queue.len(), 2);
+        assert_eq!(app.status_text, "所选 2 个文件已在列表中 · 共 2 个");
+        app.handle_shell_open_paths(vec![raw(&third)]);
+        assert_eq!(app.queue.len(), 3);
+        assert_eq!(app.queue[2].path, third.to_string_lossy());
+        assert_eq!(app.status_text, "已从右键菜单添加 1 个文件 · 列表共 3 个");
+        app.lang = Lang::En;
+        let fourth = dir.join("Episode 04.mov");
+        std::fs::write(&fourth, b"fixture").unwrap();
+        app.handle_shell_open_paths(vec![raw(&fourth)]);
+        assert_eq!(app.status_text, "Added 1 file(s) from the right-click menu · 4 in the list");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn double_clicking_a_completed_task_reveals_its_first_published_result_file() {
         let base = std::env::temp_dir().join(format!("anque-task-reveal-first-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
@@ -5411,7 +5588,7 @@ mod task_ui_state_tests {
         assert_eq!(app.file_name_mode, FileNameMode::Original, "RandomSuffix is per-task draft too");
         assert!(app.custom_name.is_empty());
 
-        let record = settings::SettingsRecord { output_dir: "D:/out", concurrency: 1, language: "zh", theme: "light", window_size: None, notify_on_success: true, notify_volume: 75, ui_scale: UiScale::Standard };
+        let record = settings::SettingsRecord { output_dir: "D:/out", concurrency: 1, language: "zh", theme: "light", window_size: None, notify_on_success: true, notify_volume: 75, ui_scale: UiScale::Standard, context_menu_enabled: true };
         let persisted = record.to_map();
         assert!(!persisted.contains_key("custom_name") && !persisted.contains_key("file_name_mode"));
     }

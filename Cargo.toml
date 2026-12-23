@@ -30,7 +30,12 @@ test-hooks = []
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Media_Audio",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
     "Win32_System_LibraryLoader",
+    "Win32_System_Pipes",
+    "Win32_System_Registry",
     "Win32_UI_Shell",
     "Win32_UI_WindowsAndMessaging",
 ] }
@@ -42,6 +47,9 @@ eframe = { version = "0.38.1", default-features = false, features = [
     "system_fonts",
 ] }
 serde_json = "1.0"
+# Inspect the native top-level window handle so an Explorer hand-off can
+# restore a minimized receiver even before its next egui frame.
+raw-window-handle = "0.6"
 getrandom = "0.2"
 semver = "1.0"
 sha2 = "0.10"

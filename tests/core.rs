@@ -567,10 +567,11 @@ fn settings_record_persists_only_long_lived_preferences() {
         notify_on_success: false,
         notify_volume: 50,
         ui_scale: anque_video_converter::theme::UiScale::Large,
+        context_menu_enabled: false,
     };
     let map = rec.to_map();
     let keys: HashSet<&str> = map.keys().map(|k| k.as_str()).collect();
-    assert_eq!(keys, HashSet::from(["output_dir", "concurrency", "language", "theme", "window_size", "notify_on_success", "notify_volume", "ui_scale"]));
+    assert_eq!(keys, HashSet::from(["output_dir", "concurrency", "language", "theme", "window_size", "notify_on_success", "notify_volume", "ui_scale", "context_menu_enabled"]));
     for recipe in [
         "output_template", "encoder", "quality", "resolution", "file_name_mode", "prores_profile",
         "output_content", "audio_format", "remux_only", "loudness",
@@ -591,6 +592,24 @@ fn settings_record_persists_only_long_lived_preferences() {
     assert_eq!(restored.notify_volume, 50, "the chosen volume survives relaunch");
     assert_eq!(map.get("ui_scale"), Some(&json!("large")), "the interface magnification preset is a long-lived preference");
     assert_eq!(restored.ui_scale, anque_video_converter::theme::UiScale::Large, "the chosen interface scale survives relaunch");
+    assert_eq!(map.get("context_menu_enabled"), Some(&json!(false)), "the right-click menu opt-out is saved");
+    assert!(!restored.context_menu_enabled, "turning the Explorer verb off survives relaunch");
+}
+
+#[test]
+fn video_right_click_menu_is_on_by_default_and_only_an_explicit_false_disables_it() {
+    let fresh = SavedState::from_map(&serde_json::Map::new());
+    assert!(fresh.context_menu_enabled, "fresh installs offer the requested video-file menu");
+    let legacy: Map<String, Value> = json!({"language": "zh", "theme": "light", "ui_scale": "large"}).as_object().unwrap().clone();
+    assert!(SavedState::from_map(&legacy).context_menu_enabled, "existing configs gain the verb on first launch of the new build");
+    let off: Map<String, Value> = json!({"context_menu_enabled": false}).as_object().unwrap().clone();
+    assert!(!SavedState::from_map(&off).context_menu_enabled);
+    let on: Map<String, Value> = json!({"context_menu_enabled": true}).as_object().unwrap().clone();
+    assert!(SavedState::from_map(&on).context_menu_enabled);
+    for junk in [json!(null), json!(0), json!(1), json!("false"), json!("off"), json!({}), json!([])] {
+        let saved: Map<String, Value> = json!({"context_menu_enabled": junk}).as_object().unwrap().clone();
+        assert!(SavedState::from_map(&saved).context_menu_enabled, "malformed {junk} keeps the default");
+    }
 }
 
 #[test]
@@ -610,6 +629,7 @@ fn interface_scale_defaults_to_standard_and_only_offered_presets_restore() {
             notify_on_success: true,
             notify_volume: 75,
             ui_scale: scale,
+            context_menu_enabled: true,
         };
         let map = rec.to_map();
         assert_eq!(map.get("ui_scale"), Some(&json!(key)));
@@ -636,7 +656,7 @@ fn chime_volume_defaults_to_75_and_accepts_only_the_four_offered_steps() {
         assert_eq!(SavedState::from_map(&saved).notify_volume, 75, "unsupported volume {junk} falls back to the 75% default");
     }
     // SettingsRecord also refuses to write an unoffered level.
-    let rec = SettingsRecord { output_dir: "E:/out", concurrency: 1, language: "en", theme: "dark", window_size: None, notify_on_success: true, notify_volume: 60, ui_scale: anque_video_converter::theme::UiScale::Standard };
+    let rec = SettingsRecord { output_dir: "E:/out", concurrency: 1, language: "en", theme: "dark", window_size: None, notify_on_success: true, notify_volume: 60, ui_scale: anque_video_converter::theme::UiScale::Standard, context_menu_enabled: true };
     assert_eq!(rec.to_map().get("notify_volume"), Some(&json!(75)));
 }
 

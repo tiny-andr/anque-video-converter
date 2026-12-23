@@ -17,6 +17,10 @@ pub struct ParsedArgs {
     pub test_mode: bool,
     /// True when `--update-result` appeared at all (even without a value).
     pub saw_update_result: bool,
+    /// True when Explorer's per-file verb launched us with `--shell-open`.
+    /// The remaining positional arguments are the selected videos; they go
+    /// through the single-instance hand-off instead of opening extra windows.
+    pub shell_open: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -48,6 +52,8 @@ pub fn parse_args(args: impl IntoIterator<Item = String>) -> ParsedArgs {
             parsed.update_report = args.next().map(PathBuf::from);
         } else if arg == "--test-mode" {
             parsed.test_mode = true;
+        } else if arg == crate::shell_integration::SHELL_OPEN_FLAG {
+            parsed.shell_open = true;
         } else {
             parsed.initial.push(arg);
         }
@@ -60,7 +66,7 @@ pub fn resolve_mode(parsed: ParsedArgs, hooks_compiled: bool) -> Result<RunMode,
     if !parsed.test_mode {
         return Ok(RunMode::Gui);
     }
-    if !parsed.initial.is_empty() || parsed.saw_update_result || parsed.update_report.is_some() {
+    if !parsed.initial.is_empty() || parsed.saw_update_result || parsed.update_report.is_some() || parsed.shell_open {
         return Err(CliError::TestModeWithOtherArgs);
     }
     if !hooks_compiled {

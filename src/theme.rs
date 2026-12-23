@@ -684,6 +684,24 @@ mod typography_tests {
     }
 
     #[test]
+    fn right_click_setting_copy_fits_beside_its_switch_in_every_locale() {
+        // 430 pt row: 16 pt left inset, a 38 pt switch ending 16 pt from the
+        // right edge, and a 12 pt optical gap before the switch.
+        let max_text_w = 430.0 - 16.0 - 38.0 - 16.0 - 12.0;
+        for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Zh, crate::i18n::Lang::Ja] {
+            let ctx = egui::Context::default();
+            install_fonts(&ctx, lang);
+            let (title_w, desc_w) = ctx.fonts_mut(|fonts| {
+                let title = fonts.layout_no_wrap(crate::i18n::tr(lang, "settings_context_menu").to_string(), font(scale::BODY), Color32::WHITE);
+                let desc = fonts.layout_no_wrap(crate::i18n::tr(lang, "settings_context_menu_desc").to_string(), font(scale::CAPTION), Color32::WHITE);
+                (title.size().x, desc.size().x)
+            });
+            assert!(title_w <= max_text_w, "{lang:?} right-click menu title {title_w} collides with switch (max {max_text_w})");
+            assert!(desc_w <= max_text_w, "{lang:?} right-click menu description {desc_w} collides with switch (max {max_text_w})");
+        }
+    }
+
+    #[test]
     fn live_readout_face_has_tabular_digits_by_default() {
         let ctx = egui::Context::default();
         install_fonts(&ctx, crate::i18n::Lang::Zh);

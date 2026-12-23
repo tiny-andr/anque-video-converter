@@ -142,6 +142,11 @@ pub const DEFAULT_NOTIFY_VOLUME: u8 = crate::notifications::DEFAULT_VOLUME;
 /// Interface magnification preset: `standard`, `large` or `extra_large`.
 /// Missing in older files, so existing installations start at Standard.
 pub const UI_SCALE_KEY: &str = "ui_scale";
+/// Whether video files offer "使用 Anque Video Converter 打开" in Explorer's
+/// right-click menu. Missing in older files, so existing users opt in to the
+/// feature on the first launch of a build that has it. An explicit `false`
+/// removes our per-user verbs and is remembered across launches.
+pub const CONTEXT_MENU_KEY: &str = "context_menu_enabled";
 
 pub fn saved_ui_scale(settings: &Map<String, Value>) -> crate::theme::UiScale {
     settings
@@ -228,6 +233,9 @@ pub struct SavedState {
     /// Interface magnification preset. Independent of the OS DPI and of the
     /// task recipe; Standard is the original 100% layout.
     pub ui_scale: crate::theme::UiScale,
+    /// Video-file Explorer context menu, enabled by default for fresh and
+    /// existing installations. Only an explicit saved `false` opts out.
+    pub context_menu_enabled: bool,
 }
 
 impl SavedState {
@@ -242,6 +250,7 @@ impl SavedState {
             notify_on_success: saved_bool(settings, NOTIFY_ON_SUCCESS_KEY, true),
             notify_volume: saved_notify_volume(settings),
             ui_scale: saved_ui_scale(settings),
+            context_menu_enabled: saved_bool(settings, CONTEXT_MENU_KEY, true),
         }
     }
 
@@ -264,6 +273,7 @@ pub struct SettingsRecord<'a> {
     pub notify_on_success: bool,
     pub notify_volume: u8,
     pub ui_scale: crate::theme::UiScale,
+    pub context_menu_enabled: bool,
 }
 
 impl SettingsRecord<'_> {
@@ -276,6 +286,7 @@ impl SettingsRecord<'_> {
         map.insert(NOTIFY_ON_SUCCESS_KEY.into(), Value::Bool(self.notify_on_success));
         map.insert(NOTIFY_VOLUME_KEY.into(), Value::from(notify_volume_value(self.notify_volume)));
         map.insert(UI_SCALE_KEY.into(), Value::String(self.ui_scale.key().to_string()));
+        map.insert(CONTEXT_MENU_KEY.into(), Value::Bool(self.context_menu_enabled));
         if let Some(size) = self.window_size.and_then(|s| normalize_window_size(s[0], s[1])) {
             map.insert(WINDOW_SIZE_KEY.into(), window_size_value(size));
         }
@@ -333,5 +344,14 @@ pub fn save_ui_scale_preference(scale: crate::theme::UiScale) -> bool {
     let Some(path) = settings_path() else { return false };
     let mut map = load_settings(&path);
     map.insert(UI_SCALE_KEY.into(), Value::String(scale.key().to_string()));
+    save_settings(&map, &path)
+}
+
+/// Update only the Explorer context-menu preference. Like the other visual
+/// preferences this is independent of any task snapshot being edited.
+pub fn save_context_menu_preference(enabled: bool) -> bool {
+    let Some(path) = settings_path() else { return false };
+    let mut map = load_settings(&path);
+    map.insert(CONTEXT_MENU_KEY.into(), Value::Bool(enabled));
     save_settings(&map, &path)
 }

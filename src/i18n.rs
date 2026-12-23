@@ -271,6 +271,33 @@ strings! {
         zh: "发送系统通知并播放完成提示音；关闭后不提醒。",
         ja: "システム通知と完了音を鳴らします。オフで無効。"
     },
+    "settings_context_menu" => { en: "Video right-click menu", zh: "视频右键菜单", ja: "動画の右クリックメニュー" },
+    "settings_context_menu_desc" => {
+        en: "Open selected videos in Anque from Explorer.",
+        zh: "右键选中的视频会添加到 Anque。",
+        ja: "選んだ動画を Anque に追加します。"
+    },
+    "tip_context_menu" => {
+        en: "Show “Open with Anque Video Converter” when you right-click supported videos in Explorer. One or several selected videos are added to the file list in a single window.",
+        zh: "在资源管理器中右键受支持的视频时显示“使用 Anque Video Converter 打开”；选中一个或多个视频都会添加到同一个窗口的文件列表。",
+        ja: "エクスプローラーで対応動画を右クリックすると「Anque Video Converter で開く」を表示します。1 本でも複数本でも、同じウィンドウのファイル一覧に追加されます。"
+    },
+    "status_shell_open" => {
+        en: "Added {n} file(s) from the right-click menu · {total} in the list",
+        zh: "已从右键菜单添加 {n} 个文件 · 列表共 {total} 个",
+        ja: "右クリックメニューから {n} 件追加しました · リストは全 {total} 件"
+    },
+    "status_shell_open_duplicate" => {
+        en: "{n} selected file(s) already in the list · {total} total",
+        zh: "所选 {n} 个文件已在列表中 · 共 {total} 个",
+        ja: "選択した {n} 件はすでにリストにあります · 全 {total} 件"
+    },
+    "context_menu_error_title" => { en: "Could not update the right-click menu", zh: "无法更新右键菜单", ja: "右クリックメニューを更新できませんでした" },
+    "context_menu_error_body" => {
+        en: "Windows rejected the change: {error}",
+        zh: "Windows 拒绝了此次更改：{error}",
+        ja: "Windows が変更を拒否しました：{error}"
+    },
     "notify_success_title" => { en: "Conversion complete", zh: "转换成功", ja: "変換完了" },
     "notify_success_body" => {
         en: "Task completed successfully · {done} file(s) saved.",

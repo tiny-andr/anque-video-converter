@@ -44,6 +44,18 @@ fn test_mode_with_extra_args_or_update_result_is_rejected() {
 }
 
 #[test]
+fn explorer_verb_marker_is_not_a_file_and_only_applies_to_gui_launches() {
+    let parsed = parse_args(args(&["--shell-open", r"H:\片库\Episode 01.mp4"]));
+    assert!(parsed.shell_open);
+    assert_eq!(parsed.initial, vec![r"H:\片库\Episode 01.mp4".to_string()], "--shell-open itself is never added as a file");
+    assert_eq!(resolve_mode(parsed.clone(), true), Ok(RunMode::Gui));
+    let with_hooks = parse_args(args(&["--test-mode", "--shell-open"]));
+    assert_eq!(resolve_mode(with_hooks, true), Err(CliError::TestModeWithOtherArgs));
+    let normal = parse_args(args(&["a.mp4"]));
+    assert!(!normal.shell_open, "direct CLI launches keep their original behavior");
+}
+
+#[test]
 fn test_mode_without_compiled_hooks_is_rejected() {
     let parsed = parse_args(args(&["--test-mode"]));
     assert_eq!(resolve_mode(parsed, false), Err(CliError::TestHooksNotCompiled));
