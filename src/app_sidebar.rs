@@ -553,9 +553,10 @@ impl ConverterApp {
                 let header_cy = y + ACCEL_HEADER_CENTER_Y;
                 painter.text(pos2(x, header_cy), Align2::LEFT_CENTER, tr(lang, "encoder_section"), sec_font.clone(), p.muted);
                 if self.codec_probe_running(video) {
-                    // While a pass is in flight (startup, first use of a codec
-                    // or a manual re-detect) the right side is a status, not a
-                    // button: the action is already running and cannot repeat.
+                    // While the current codec's pass is in flight (launch,
+                    // waiting for a switched-to codec or a manual re-detect)
+                    // the right side is a status, not a button: the action is
+                    // already running and cannot repeat.
                     let a = 0.55 + 0.45 * (0.5 + 0.5 * (time * 4.5).sin());
                     painter.text(pos2(x + w, header_cy), Align2::RIGHT_CENTER, tr(lang, "probing"), theme::font(theme::scale::CAPTION), with_alpha(p.accent_text, a));
                 } else {

@@ -1,8 +1,9 @@
 //! The application: state, worker plumbing and the whole drawn interface.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
 use eframe::egui::{
@@ -599,10 +600,82 @@ struct RunInfo {
 }
 
 enum ProbeEvent {
-    Version(String),
-    Backend { key: &'static str, available: bool },
+    Version { generation: u64, version: String },
+    Backend { generation: u64, key: &'static str, available: bool },
     /// One codec's backends finished their trial runs.
-    Done(VideoCodec),
+    Done { generation: u64, video: VideoCodec },
+}
+
+/// One real trial-run pass over a single codec's backends.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ProbeJob {
+    video: VideoCodec,
+    /// Print FFmpeg's version banner before this job (the launch pass only).
+    report_version: bool,
+}
+
+/// Work plan shared by the UI and its single background probe worker. One
+/// worker keeps every real trial encode strictly sequential, so probing all
+/// codecs at launch never initialises several hardware encoders at once.
+#[derive(Default)]
+struct ProbeSchedule {
+    /// Bumped whenever cached verdicts are invalidated. The worker tags each
+    /// event with the generation it was probing for, and `poll_probe` drops
+    /// events from an older generation, so a superseded trial run can never
+    /// write a stale verdict back into the ledger.
+    generation: u64,
+    /// Normal order of the current pass.
+    queue: VecDeque<ProbeJob>,
+    /// Codecs the user is waiting on right now (template switch, enqueue,
+    /// snapshot edit). Picked before anything in `queue`.
+    urgent: VecDeque<ProbeJob>,
+    /// True while a worker thread is alive to drain this schedule.
+    worker_active: bool,
+}
+
+impl ProbeSchedule {
+    /// Replace everything with a fresh pass that visits every codec exactly
+    /// once, `first` ahead of the rest. Returns that order for the UI ledger.
+    fn start_pass(&mut self, first: VideoCodec, report_version: bool) -> Vec<VideoCodec> {
+        self.generation = self.generation.wrapping_add(1);
+        let mut order = Vec::with_capacity(VideoCodec::ALL.len());
+        order.push(first);
+        order.extend(VideoCodec::ALL.iter().copied().filter(|v| *v != first));
+        self.queue = order
+            .iter()
+            .map(|v| ProbeJob { video: *v, report_version: report_version && *v == first })
+            .collect();
+        self.urgent.clear();
+        order
+    }
+
+    /// Move a codec that is still waiting in this pass to the front. Codecs
+    /// already urgent, already running or already finished are left alone, so
+    /// one pass never trial-runs a codec twice.
+    fn bump(&mut self, video: VideoCodec) {
+        if self.urgent.iter().any(|j| j.video == video) {
+            return;
+        }
+        if let Some(pos) = self.queue.iter().position(|j| j.video == video) {
+            if let Some(job) = self.queue.remove(pos) {
+                self.urgent.push_back(job);
+            }
+        }
+    }
+
+    /// Next job for the worker, tagged with the generation it belongs to.
+    fn next_job(&mut self) -> Option<(u64, ProbeJob)> {
+        let job = self.urgent.pop_front().or_else(|| self.queue.pop_front())?;
+        Some((self.generation, job))
+    }
+
+    fn is_current(&self, generation: u64) -> bool {
+        self.generation == generation
+    }
+}
+
+fn lock_schedule(schedule: &Mutex<ProbeSchedule>) -> MutexGuard<'_, ProbeSchedule> {
+    schedule.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 // ------------------------------------------------------------------ probe ledger
@@ -967,10 +1040,10 @@ pub struct ConverterApp {
 
     availability: Vec<(&'static str, ProbeState)>,
     selected_backend: Option<&'static str>,
-    /// Codecs whose real trial-run probe has been launched / completed since
-    /// their last check. The restored template starts at launch; other codecs
-    /// are probed lazily on first use and their results cached until the user
-    /// asks for a re-detect.
+    /// Codecs enrolled in the current real-trial pass (queued, running or
+    /// finished). Every codec is enrolled at launch; verdicts stay cached in
+    /// `availability` for the whole session until a manual re-detect replaces
+    /// them with a fresh pass.
     probe_started: Vec<VideoCodec>,
     probe_done: Vec<VideoCodec>,
     /// Codecs whose encoders are being re-tested by hand. Their current
@@ -978,6 +1051,8 @@ pub struct ConverterApp {
     /// re-picked once every backend has reported, so an in-flight refresh
     /// cannot hijack the user's choice or fall back too early.
     manual_reprobes: Vec<VideoCodec>,
+    /// Plan shared with the single background probe worker.
+    probe_schedule: Arc<Mutex<ProbeSchedule>>,
     probe_tx: mpsc::Sender<ProbeEvent>,
     probe_rx: Receiver<ProbeEvent>,
     ffmpeg_cmd: String,
@@ -1156,11 +1231,13 @@ impl ConverterApp {
             }
         }
         app.log_ffmpeg_source();
-        // Probe the restored template's codec at launch (H.264/AVC on a fresh
-        // config). Other codecs wait until a template asks for them, so their
-        // trial encodes never slow down or clutter the default startup.
+        // Real trial runs for every codec start right after launch, the
+        // restored template's codec first (H.264/AVC on a fresh config). One
+        // background worker runs them sequentially, so the first frame is
+        // never blocked; verdicts stay cached for the session and switching
+        // templates later does not test again.
         let startup_video = app.template.video;
-        app.start_probing_codec(startup_video, true);
+        app.start_probe_pass(startup_video, true);
         app.start_update_check();
         update::cleanup_old_binaries();
         // Paused encoders live only in memory. There is deliberately no
@@ -1236,6 +1313,7 @@ impl ConverterApp {
             probe_started: Vec::new(),
             probe_done: Vec::new(),
             manual_reprobes: Vec::new(),
+            probe_schedule: Arc::new(Mutex::new(ProbeSchedule::default())),
             probe_tx,
             probe_rx,
             ffmpeg_cmd,
@@ -1967,7 +2045,7 @@ impl ConverterApp {
         // keep the same defensive behaviour as the old Start button.
         let params = self.now_params();
         if params.uses_video_encoder() && !self.codec_probe_done(self.template.video) {
-            self.start_probing_codec(self.template.video, false);
+            self.request_codec_probe(self.template.video);
         }
         let inputs = self.current_inputs();
         let Some(id) = self.tasks.enqueue(params, inputs) else {
@@ -2078,7 +2156,7 @@ impl ConverterApp {
         self.anchor_idx = None;
         self.apply_params(&task.params);
         if !self.codec_probe_done(task.params.template.video) {
-            self.start_probing_codec(task.params.template.video, false);
+            self.request_codec_probe(task.params.template.video);
         }
         self.editing = Some(EditSession { task_id: id, original: task, stash });
         self.task_error_open = None;
@@ -2651,30 +2729,88 @@ impl ConverterApp {
         self.log(text, LogTone::Dim);
     }
 
-    /// Launch real trial encodes for one codec's backends. A codec is probed
-    /// at most once until its cached verdicts are invalidated by a manual
-    /// re-detect; a dedicated tiny thread keeps startup and template switching
-    /// non-blocking.
-    fn start_probing_codec(&mut self, video: VideoCodec, log_version: bool) {
-        if self.probe_started.contains(&video) {
+    /// Start a fresh real-trial pass over every codec, `first` ahead of the
+    /// rest, on the single background probe worker. Verdicts of the previous
+    /// pass are replaced wholesale; events still in flight from it belong to
+    /// an older generation and are ignored when they arrive.
+    fn start_probe_pass(&mut self, first: VideoCodec, report_version: bool) {
+        let order = lock_schedule(&self.probe_schedule).start_pass(first, report_version);
+        self.probe_started = order;
+        self.probe_done.clear();
+        self.manual_reprobes.clear();
+        self.ensure_probe_worker();
+    }
+
+    /// Make sure one background worker is draining the shared schedule. All
+    /// real trial encodes happen on that thread, one FFmpeg child at a time,
+    /// so a full launch sweep never piles up hardware encoder sessions or
+    /// keeps several probe processes resident at once.
+    fn ensure_probe_worker(&mut self) {
+        let mut plan = lock_schedule(&self.probe_schedule);
+        if plan.worker_active || (plan.urgent.is_empty() && plan.queue.is_empty()) {
             return;
         }
-        self.probe_started.push(video);
+        plan.worker_active = true;
+        drop(plan);
+        let schedule = Arc::clone(&self.probe_schedule);
         let tx = self.probe_tx.clone();
         let cmd = self.ffmpeg_cmd.clone();
-        std::thread::spawn(move || {
-            if log_version {
+        std::thread::spawn(move || loop {
+            let next = {
+                let mut plan = lock_schedule(&schedule);
+                let next = plan.next_job();
+                if next.is_none() {
+                    plan.worker_active = false;
+                }
+                next
+            };
+            let Some((generation, job)) = next else {
+                return;
+            };
+            let video = job.video;
+            if job.report_version {
                 let version = ffmpeg::ffmpeg_version(&cmd);
-                let _ = tx.send(ProbeEvent::Version(version));
-            }
-            for backend in backends_for(video) {
-                let ok = ffmpeg::probe_backend(&cmd, backend);
-                if tx.send(ProbeEvent::Backend { key: backend.key, available: ok }).is_err() {
+                if tx.send(ProbeEvent::Version { generation, version }).is_err() {
                     return;
                 }
             }
-            let _ = tx.send(ProbeEvent::Done(video));
+            for backend in backends_for(video) {
+                let ok = ffmpeg::probe_backend(&cmd, backend);
+                if tx.send(ProbeEvent::Backend { generation, key: backend.key, available: ok }).is_err() {
+                    return;
+                }
+                if !lock_schedule(&schedule).is_current(generation) {
+                    // A manual re-detect replaced the pass while this backend
+                    // was running. Its remaining verdicts belong to the stale
+                    // generation; move on to the new plan instead.
+                    break;
+                }
+            }
+            if tx.send(ProbeEvent::Done { generation, video }).is_err() {
+                return;
+            }
         });
+    }
+
+    /// The UI wants `video`'s verdicts now. Cached results are reused as they
+    /// are; if its pass is still queued behind other codecs it is moved to the
+    /// front, so a template switch waits at most for the single codec already
+    /// in flight, never for the rest of the sweep.
+    fn request_codec_probe(&mut self, video: VideoCodec) {
+        let enrolled = self.probe_started.contains(&video);
+        {
+            let mut plan = lock_schedule(&self.probe_schedule);
+            plan.bump(video);
+            if !enrolled {
+                // Not part of any pass yet (a UI state built without the
+                // launch sweep): schedule it on its own.
+                plan.urgent.push_back(ProbeJob { video, report_version: false });
+            }
+        }
+        if !enrolled {
+            self.probe_started.push(video);
+        }
+        self.ensure_probe_worker();
     }
 
     /// First available backend for the current codec in preference order.
@@ -2682,47 +2818,29 @@ impl ConverterApp {
         preferred_backend_in(&self.availability, video)
     }
 
-    /// Manual re-detect from the Acceleration heading. The current codec's
-    /// rows go back to "Checking…" and are trial-encoded again on a worker
-    /// thread. Cached verdicts for the other codecs are dropped as well (any
-    /// codec already mid-probe finishes its fresh pass on its own), so the
-    /// next template switch re-tests them instead of reusing stale results.
-    /// The running batch, if any, is untouched: it already latched its encoder.
+    /// Manual re-detect from the Acceleration heading. Every cached verdict
+    /// goes back to "Checking…" and a fresh real-trial pass runs in the
+    /// background on every codec, the current one first, so later template
+    /// switches keep using verdicts from this pass instead of reusing or
+    /// waiting on stale ones. The running batch, if any, is untouched: it
+    /// already latched its encoder. The current codec keeps its selection
+    /// while its rows refill and is re-picked only once its pass finishes.
     fn redetect_backends(&mut self, ctx: &egui::Context) {
         let video = self.template.video;
         if self.codec_probe_running(video) {
             return;
         }
-        let still_probing: Vec<VideoCodec> = VideoCodec::ALL
-            .iter()
-            .copied()
-            .filter(|v| *v != video && self.codec_probe_running(*v))
-            .collect();
-        for v in VideoCodec::ALL.iter().copied() {
-            if v == video || still_probing.contains(&v) {
-                continue;
-            }
-            for backend in backends_for(v) {
-                if let Some(slot) = self.availability.iter_mut().find(|(k, _)| *k == backend.key) {
-                    slot.1 = ProbeState::Pending;
-                }
-            }
-            self.probe_done.retain(|d| *d != v);
-            self.probe_started.retain(|s| *s != v);
-        }
-        for backend in backends_for(video) {
+        for backend in ALL_BACKENDS {
             if let Some(slot) = self.availability.iter_mut().find(|(k, _)| *k == backend.key) {
                 slot.1 = ProbeState::Pending;
             }
         }
-        self.probe_done.retain(|d| *d != video);
-        self.probe_started.retain(|s| *s != video);
-        if !self.manual_reprobes.contains(&video) {
-            self.manual_reprobes.push(video);
-        }
+        self.start_probe_pass(video, false);
+        // Every codec is re-tested by hand for this pass: none of them may
+        // let an individual backend result take over the selection early.
+        self.manual_reprobes = VideoCodec::ALL.to_vec();
         let line = tf(self.lang, "log_redetect_encoders", &[]);
         self.log(line, LogTone::Accent);
-        self.start_probing_codec(video, false);
         ctx.request_repaint();
     }
 
@@ -2735,15 +2853,22 @@ impl ConverterApp {
             return;
         }
         let lang = self.lang;
+        let current = lock_schedule(&self.probe_schedule).generation;
         for ev in events {
             match ev {
-                ProbeEvent::Version(v) => {
+                ProbeEvent::Version { generation, version: v } => {
+                    if generation != current {
+                        continue;
+                    }
                     if !v.is_empty() {
                         let line = tf(lang, "log_ffmpeg_version", &[("ver", &v)]);
                         self.log(line, LogTone::Dim);
                     }
                 }
-                ProbeEvent::Backend { key, available } => {
+                ProbeEvent::Backend { generation, key, available } => {
+                    if generation != current {
+                        continue;
+                    }
                     record_probe_verdict(
                         &mut self.availability,
                         &mut self.selected_backend,
@@ -2753,7 +2878,10 @@ impl ConverterApp {
                         available,
                     );
                 }
-                ProbeEvent::Done(video) => {
+                ProbeEvent::Done { generation, video } => {
+                    if generation != current {
+                        continue;
+                    }
                     self.manual_reprobes.retain(|v| *v != video);
                     if !self.probe_done.contains(&video) {
                         self.probe_done.push(video);
@@ -3767,7 +3895,13 @@ fn handle_shell_open_paths(&mut self, paths: Vec<String>) {
                 // codecs auto-selects the first already-probed available one.
                 if previous_codec != next.video {
                     self.selected_backend = self.preferred_backend(next.video);
-                    self.start_probing_codec(next.video, false);
+                    if !self.codec_probe_done(next.video) {
+                        // Already probed at launch: reuse that verdict. Still
+                        // queued in the background sweep: jump to the front
+                        // so this switch waits at most for the codec already
+                        // in flight, never for the rest of the sweep.
+                        self.request_codec_probe(next.video);
+                    }
                 }
                 if copy_active {
                     // Only the target container and audio recipe change while
@@ -5164,8 +5298,8 @@ fn draw_dashed_round_rect(painter: &egui::Painter, rect: Rect, radius: f32, dash
 #[cfg(test)]
 mod probe_logic_tests {
     use super::{
-        backends_for, preferred_backend_in, probe_state_in, record_probe_verdict, settle_probe_selection, ProbeState,
-        VideoCodec, ALL_BACKENDS,
+        backends_for, preferred_backend_in, probe_state_in, record_probe_verdict, settle_probe_selection, ProbeSchedule,
+        ProbeState, VideoCodec, ALL_BACKENDS,
     };
 
     fn table(available: &[&'static str]) -> Vec<(&'static str, ProbeState)> {
@@ -5282,6 +5416,193 @@ mod probe_logic_tests {
         let none = table(&[]);
         assert_eq!(preferred_backend_in(&none, VideoCodec::Av1), None);
         assert_eq!(settle_probe_selection(&none, Some("nvidia"), VideoCodec::Av1), None);
+    }
+
+    #[test]
+    fn launch_pass_visits_every_codec_once_starting_with_the_restored_template() {
+        let mut plan = ProbeSchedule::default();
+        let order = plan.start_pass(VideoCodec::Hevc, true);
+        assert_eq!(order, vec![VideoCodec::Hevc, VideoCodec::H264, VideoCodec::Av1, VideoCodec::Vp9, VideoCodec::ProRes]);
+        let mut seen = Vec::new();
+        while let Some((generation, job)) = plan.next_job() {
+            assert_eq!(generation, plan.generation);
+            // Only the restored template's codec prints the FFmpeg banner.
+            assert_eq!(job.report_version, job.video == VideoCodec::Hevc);
+            seen.push(job.video);
+        }
+        assert_eq!(seen, order);
+        assert!(plan.next_job().is_none());
+    }
+
+    #[test]
+    fn codec_switch_bumps_a_queued_codec_without_duplicating_or_restarting_a_pass() {
+        let mut plan = ProbeSchedule::default();
+        let order = plan.start_pass(VideoCodec::H264, false);
+        let (generation, first) = plan.next_job().unwrap();
+        assert_eq!(first.video, VideoCodec::H264);
+        // H.264 is already running; asking for it again must not queue a second run.
+        plan.bump(VideoCodec::H264);
+        // ProRes is last in the sweep; switching to it moves it to the front.
+        plan.bump(VideoCodec::ProRes);
+        // Asking twice for the same waiting codec keeps a single entry.
+        plan.bump(VideoCodec::ProRes);
+        let mut seen = vec![first.video];
+        while let Some((g, job)) = plan.next_job() {
+            assert_eq!(g, generation);
+            assert!(!job.report_version);
+            seen.push(job.video);
+        }
+        assert_eq!(seen[..3], [VideoCodec::H264, VideoCodec::ProRes, VideoCodec::Hevc]);
+        assert_eq!(seen.len(), order.len());
+        assert_eq!(seen.iter().filter(|v| **v == VideoCodec::H264).count(), 1);
+        assert_eq!(seen.iter().filter(|v| **v == VideoCodec::ProRes).count(), 1);
+        // The rest of the sweep keeps its normal order behind the bumped codec.
+        assert_eq!(seen[3..], [VideoCodec::Av1, VideoCodec::Vp9]);
+    }
+
+    #[test]
+    fn a_new_pass_invalidates_events_still_in_flight_from_the_previous_one() {
+        let mut plan = ProbeSchedule::default();
+        plan.start_pass(VideoCodec::H264, true);
+        let (old, _) = plan.next_job().unwrap();
+        assert!(plan.is_current(old));
+        let order = plan.start_pass(VideoCodec::Av1, false);
+        assert_eq!(order, vec![VideoCodec::Av1, VideoCodec::H264, VideoCodec::Hevc, VideoCodec::Vp9, VideoCodec::ProRes]);
+        assert!(!plan.is_current(old), "late verdicts from the replaced pass must be dropped");
+        let (new, job) = plan.next_job().unwrap();
+        assert!(plan.is_current(new));
+        assert_eq!(job.video, VideoCodec::Av1);
+        assert!(!job.report_version, "a manual re-detect does not re-print the launch banner");
+        let mut seen = vec![job.video];
+        while let Some((g, job)) = plan.next_job() {
+            assert_eq!(g, new);
+            seen.push(job.video);
+        }
+        assert_eq!(seen.len(), VideoCodec::ALL.len());
+    }
+}
+
+/// Real-FFmpeg checks for the launch sweep and manual re-detect. Ignored by
+/// default like every E2E: run explicitly when touching encoder probing.
+#[cfg(test)]
+mod live_probe_tests {
+    use super::*;
+
+    fn live_app() -> ConverterApp {
+        let ffmpeg = Path::new(env!("CARGO_MANIFEST_DIR")).join("vendor").join("ffmpeg").join("ffmpeg.exe");
+        assert!(ffmpeg.is_file(), "bundled trial FFmpeg is required for live probe tests: {}", ffmpeg.display());
+        ConverterApp::from_saved(
+            settings::SavedState::from_map(&serde_json::Map::new()),
+            ffmpeg.to_string_lossy().into_owned(),
+            FfmpegSource::Vendor,
+            None,
+            Lang::En,
+            ThemeKind::Dark,
+        )
+    }
+
+    fn pump_until_all_probed(app: &mut ConverterApp, ctx: &egui::Context) {
+        let deadline = Instant::now() + Duration::from_secs(90);
+        loop {
+            app.poll_probe(ctx);
+            if app.probe_done.len() == VideoCodec::ALL.len() {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "timed out waiting for every codec: started={:?} done={:?}",
+                app.probe_started,
+                app.probe_done
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    fn wait_worker_idle(app: &ConverterApp) {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let idle = {
+                let plan = lock_schedule(&app.probe_schedule);
+                !plan.worker_active && plan.queue.is_empty() && plan.urgent.is_empty()
+            };
+            if idle {
+                return;
+            }
+            assert!(Instant::now() < deadline, "probe worker did not go idle");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    #[test]
+    #[ignore = "real FFmpeg trial encodes (vendor/ffmpeg/ffmpeg.exe)"]
+    fn launch_pass_probes_every_codec_without_any_template_switch_and_caches_the_verdicts() {
+        let mut app = live_app();
+        let ctx = egui::Context::default();
+        assert_eq!(app.template.video, VideoCodec::H264, "a fresh draft starts on H.264");
+        app.start_probe_pass(app.template.video, true);
+        let launch_generation = lock_schedule(&app.probe_schedule).generation;
+        // No template was ever switched: the launch sweep alone must fill the
+        // rows of every codec, not just the restored template's.
+        pump_until_all_probed(&mut app, &ctx);
+        assert_eq!(app.probe_started.len(), VideoCodec::ALL.len());
+        for backend in ALL_BACKENDS {
+            assert_ne!(app.probe_state(backend.key), ProbeState::Pending, "{} was never trial-run", backend.key);
+        }
+        let selected = app.selected_backend.expect("the launch codec settled on a backend");
+        assert_eq!(backend_by_key(selected).map(|b| b.video), Some(VideoCodec::H264));
+        assert_eq!(app.probe_state(selected), ProbeState::Available);
+        wait_worker_idle(&app);
+        // Every codec already holds a cached verdict, so switching templates
+        // picks from those results without restarting or re-running the pass.
+        for video in VideoCodec::ALL {
+            assert!(app.codec_probe_done(video));
+            assert!(!app.codec_probe_running(video));
+            let pick = app.preferred_backend(video).unwrap_or_else(|| panic!("{video:?} has no available backend"));
+            assert_eq!(app.probe_state(pick), ProbeState::Available);
+        }
+        assert_eq!(lock_schedule(&app.probe_schedule).generation, launch_generation);
+        assert!(app.manual_reprobes.is_empty());
+    }
+
+    #[test]
+    #[ignore = "real FFmpeg trial encodes (vendor/ffmpeg/ffmpeg.exe)"]
+    fn manual_redetect_retests_every_codec_and_drops_late_verdicts_from_the_replaced_pass() {
+        let mut app = live_app();
+        let ctx = egui::Context::default();
+        app.start_probe_pass(app.template.video, true);
+        pump_until_all_probed(&mut app, &ctx);
+        wait_worker_idle(&app);
+        let first_generation = lock_schedule(&app.probe_schedule).generation;
+        let before: Vec<(&'static str, ProbeState)> = app.availability.clone();
+
+        app.redetect_backends(&ctx);
+        let second_generation = lock_schedule(&app.probe_schedule).generation;
+        assert_ne!(second_generation, first_generation);
+        assert!(app.probe_done.is_empty());
+        assert_eq!(app.probe_started.len(), VideoCodec::ALL.len());
+        assert_eq!(app.manual_reprobes.len(), VideoCodec::ALL.len());
+        for backend in ALL_BACKENDS {
+            assert_eq!(app.probe_state(backend.key), ProbeState::Pending, "{} was not reset", backend.key);
+        }
+
+        // A verdict that was still travelling from the replaced pass must be
+        // ignored even if it contradicts the fresh result.
+        let key = app.selected_backend.expect("incumbent kept during manual re-detect");
+        let fresh = before.iter().find(|(k, _)| *k == key).map(|(_, s)| *s).unwrap();
+        let stale = if fresh == ProbeState::Available { false } else { true };
+        app.probe_tx.send(ProbeEvent::Backend { generation: first_generation, key, available: stale }).unwrap();
+        app.poll_probe(&ctx);
+        assert_eq!(app.probe_state(key), ProbeState::Pending, "stale generation leaked into the ledger");
+
+        pump_until_all_probed(&mut app, &ctx);
+        wait_worker_idle(&app);
+        for backend in ALL_BACKENDS {
+            assert_ne!(app.probe_state(backend.key), ProbeState::Pending, "{} was not re-tested", backend.key);
+        }
+        let selected = app.selected_backend.expect("re-detect settled on a backend");
+        assert_eq!(backend_by_key(selected).map(|b| b.video), Some(VideoCodec::H264));
+        assert_eq!(app.probe_state(selected), ProbeState::Available);
+        assert!(app.manual_reprobes.is_empty());
     }
 }
 

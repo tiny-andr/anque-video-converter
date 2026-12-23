@@ -226,7 +226,7 @@ strings! {
     "format_av1_blurb" => { en: "Next-generation codec, roughly half the size of H.264 at the same quality.", zh: "新一代编码，同画质下体积约为 H.264 的一半。", ja: "次世代コーデック。同じ画質なら H.264 の約半分のサイズ。" },
     "encoder_section" => { en: "Acceleration", zh: "编码加速", ja: "エンコード支援" },
     "redetect_encoders" => { en: "Re-detect", zh: "重新检测", ja: "再検出" },
-    "tip_redetect" => { en: "Test this template's encoders again — useful after installing or updating a GPU driver", zh: "重新实测当前模板的编码器 —— 安装或更新显卡驱动后可以点这里", ja: "このテンプレートのエンコーダーをもう一度試します — GPU ドライバーのインストールや更新後にお使いください" },
+    "tip_redetect" => { en: "Test every encoder again — useful after installing or updating a GPU driver", zh: "重新实测全部编码器 —— 安装或更新显卡驱动后可以点这里", ja: "すべてのエンコーダーをもう一度試します — GPU ドライバーのインストールや更新後にお使いください" },
     "log_redetect_encoders" => { en: "Re-detecting encoders…", zh: "正在重新检测编码器…", ja: "エンコーダーを再検出中…" },
     "probing" => { en: "Checking encoders…", zh: "正在检测编码器…", ja: "エンコーダーを確認中…" },
     "encoder_unavailable_hint" => { en: "Not usable on this machine", zh: "这台机器上不可用", ja: "この環境では使用できません" },
