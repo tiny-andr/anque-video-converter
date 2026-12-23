@@ -11,6 +11,7 @@ use eframe::egui::{
     ViewportCommand,
 };
 
+use crate::estimate::{EstimateRequest, EstimateWindow, SampleEstimator};
 use crate::ffmpeg::FfmpegSource;
 use crate::i18n::{tf, tr, Lang};
 use crate::formats::{
@@ -23,6 +24,7 @@ use crate::update::{self, ReleaseManifest, UpdateReport, UpdateStage, UpdaterEve
 use crate::p0::{self, AudioFormat, OutputContent, TaskExtras};
 use crate::preview::PreviewEngine;
 use crate::subtitles::{self, EmbeddedSubtitle};
+use crate::subtitle_style::SubtitleStyle;
 use crate::task_exec::{prepare_batch, PrepareError};
 use crate::task_model::{
     classify_worker_failure, FailureReason, FailureReport, Lifecycle, Task, TaskInput, TaskKind,
@@ -206,6 +208,9 @@ struct BatchRun {
     /// Output template latched for the whole batch.
     template: &'static OutputTemplate,
     quality: Quality,
+    /// Target-size cap latched for this batch. `Some` means the quality tier
+    /// was replaced by two-pass/single-pass bitrate encoding.
+    target_size_mib: Option<u64>,
     /// ProRes profile latched for this batch; only used with a ProRes template.
     prores_profile: ProResProfile,
     resolution: Resolution,
@@ -259,6 +264,9 @@ struct Completion {
 /// Everything the draft area owned before entering snapshot-edit mode, so the
 /// user's unfinished draft is stashed in memory and restored untouched.
 struct DraftStash {
+    target_size_mb: Option<u32>,
+    target_size_text: String,
+    draft_merge: bool,
     copy_video_stream: bool,
     queue: Vec<FileItem>,
     extras: HashMap<ItemId, TaskExtras>,
@@ -270,6 +278,8 @@ struct DraftStash {
     quality: Quality,
     resolution: Resolution,
     file_name_mode: FileNameMode,
+    custom_name: String,
+    custom_name_dirty: bool,
     output_text: String,
     output_content: OutputContent,
     audio_format: AudioFormat,
@@ -603,6 +613,8 @@ enum Action {
     ClearTasks,
     MoveTask(u64, usize),
     MoveTaskBy(u64, i32),
+    /// Reorder a clip inside the current ordered-merge draft.
+    MoveDraftItem(ItemId, usize),
     ToggleDraftCollapsed,
     ToggleTasksCollapsed,
     ToggleTaskError(u64),
@@ -735,12 +747,35 @@ pub struct ConverterApp {
     output_text: String,
     concurrency: i64,
     quality: Quality,
+    /// Target-size mode (session draft only, frozen into tasks on enqueue).
+    /// `Some` means the editable size field has been changed and video is
+    /// encoded to fit that many MiB instead of using `quality`. The text is
+    /// kept separately so the input is not reformatted while typing.
+    target_size_mb: Option<u32>,
+    target_size_text: String,
+    /// Ordered-merge draft mode. It is an ordinary editable draft: choosing
+    /// Merge only switches the kind, files still arrive through Add Files /
+    /// drop, the sidebar stays live and the normal Add to Queue action seals
+    /// the ordered inputs as one task.
+    draft_merge: bool,
+    /// Draft-row drag reorder in merge mode; per-file extras follow by id.
+    drag_draft: Option<ItemId>,
+    drag_draft_insert: Option<usize>,
+    /// Background real-sample size estimator for the draft's grey starting
+    /// suggestion. Owns at most one short trial encoder; never persists.
+    estimator: SampleEstimator,
     resolution: Resolution,
-    /// Current filename mode preference (persisted). When Original is chosen
-    /// while any unfinished source shares the output folder, it is switched to
-    /// RandomSuffix and stays there after the conflict clears; Original simply
-    /// becomes selectable again. It never switches back automatically.
+    /// Current filename mode of this draft. When Original is chosen while any
+    /// unfinished source shares the output folder it is switched to
+    /// RandomSuffix; Original becomes selectable again once the conflict
+    /// clears. A new task always starts again as Original.
     file_name_mode: FileNameMode,
+    /// Editable literal name for the Custom filename choice. Until the user
+    /// edits it, this mirrors the first draft file's sanitized main name.
+    /// Neither this text nor the Custom choice is ever remembered in settings;
+    /// both reset with every fresh task draft.
+    custom_name: String,
+    custom_name_dirty: bool,
     /// Selected built-in output template for this session. Restarting the app
     /// always starts again from the product default (H.264 MP4).
     template: &'static OutputTemplate,
@@ -882,6 +917,9 @@ pub struct ConverterApp {
     /// Opens a folder in the system file manager. A function pointer keeps the
     /// card click path testable without launching Explorer from unit tests.
     open_folder: fn(&str),
+    /// Reveals one published result file (selected) in Explorer. Injectable for
+    /// the same reason as `open_folder`.
+    reveal_result: fn(&str),
 }
 
 impl ConverterApp {
@@ -941,8 +979,16 @@ impl ConverterApp {
             // Every launch opens a fresh task draft with product defaults.
             // Recipe choices only live on this session's draft and snapshots.
             quality: Quality::DEFAULT,
+            target_size_mb: None,
+            target_size_text: String::new(),
+            draft_merge: false,
+            drag_draft: None,
+            drag_draft_insert: None,
+            estimator: SampleEstimator::new(),
             resolution: Resolution::DEFAULT,
             file_name_mode: FileNameMode::DEFAULT,
+            custom_name: String::new(),
+            custom_name_dirty: false,
             template: default_template(),
             prores_profile: ProResProfile::DEFAULT,
             output_content: OutputContent::DEFAULT,
@@ -1024,6 +1070,7 @@ impl ConverterApp {
             update_check_error: None,
             update_report: restored_report,
             open_folder: explorer::open_folder,
+            reveal_result: explorer::open_in_explorer,
         }
     }
 
@@ -1071,8 +1118,33 @@ impl ConverterApp {
         self.batch.is_some() || self.lifecycle != Lifecycle::Stopped
     }
 
+    /// Fresh custom-name text derived from the first draft file (empty when
+    /// there is no file yet). The field mirrors this until the user edits it.
+    fn default_custom_name(&self) -> String {
+        naming::default_custom_base(self.queue.first().map(|f| f.path.as_str()))
+    }
+
+    /// Reset filename configuration for a brand-new task draft. Custom text is
+    /// intentionally absent from saved settings and snapshots of old tasks.
+    fn reset_draft_naming(&mut self) {
+        self.file_name_mode = FileNameMode::Original;
+        self.custom_name.clear();
+        self.custom_name_dirty = false;
+    }
+
     fn now_params(&self) -> TaskParams {
         let template = self.template;
+        let custom_name = if self.file_name_mode == FileNameMode::Custom {
+            let typed = if self.custom_name_dirty {
+                self.custom_name.clone()
+            } else {
+                self.default_custom_name()
+            };
+            let sources: Vec<String> = self.queue.iter().map(|f| f.path.clone()).collect();
+            naming::resolved_custom_base(&typed, &sources)
+        } else {
+            String::new()
+        };
         let backend_key = if self.remux_only || self.output_content == OutputContent::AudioOnly {
             first_backend_for(template.video).key.to_string()
         } else {
@@ -1089,9 +1161,12 @@ impl ConverterApp {
             template,
             backend_key,
             quality: self.quality,
+            target_size_mib: self.target_size_mb.map(|m| m as u64),
+            merge_sequence: self.draft_merge,
             prores_profile: self.prores_profile,
             resolution: self.resolution,
             file_name_mode: self.file_name_mode,
+            custom_name,
             output_dir: clean_path(&settings::resolve_output_dir(&self.output_text)),
             output_content: self.output_content,
             audio_format: self.audio_format,
@@ -1110,9 +1185,14 @@ impl ConverterApp {
     fn apply_params(&mut self, params: &TaskParams) {
         self.template = params.template;
         self.quality = params.quality;
+        self.target_size_mb = params.targets_size().map(|m| m.min(u32::MAX as u64) as u32);
+        self.target_size_text = self.target_size_mb.map(|m| m.to_string()).unwrap_or_default();
+        self.draft_merge = params.merge_sequence;
         self.prores_profile = params.prores_profile;
         self.resolution = params.resolution;
         self.file_name_mode = params.file_name_mode;
+        self.custom_name = params.custom_name.clone();
+        self.custom_name_dirty = params.file_name_mode == FileNameMode::Custom;
         self.output_text = params.output_dir.clone();
         self.output_content = params.output_content;
         self.audio_format = params.audio_format;
@@ -1159,6 +1239,9 @@ impl ConverterApp {
 
     fn snapshot_for_stash(&self) -> DraftStash {
         DraftStash {
+            target_size_mb: self.target_size_mb,
+            target_size_text: self.target_size_text.clone(),
+            draft_merge: self.draft_merge,
             queue: self.queue.clone(),
             extras: self.extras.clone(),
             selected: self.selected.clone(),
@@ -1169,6 +1252,8 @@ impl ConverterApp {
             quality: self.quality,
             resolution: self.resolution,
             file_name_mode: self.file_name_mode,
+            custom_name: self.custom_name.clone(),
+            custom_name_dirty: self.custom_name_dirty,
             output_text: self.output_text.clone(),
             output_content: self.output_content,
             audio_format: self.audio_format,
@@ -1189,8 +1274,13 @@ impl ConverterApp {
         self.template = stash.template;
         self.prores_profile = stash.prores_profile;
         self.quality = stash.quality;
+        self.target_size_mb = stash.target_size_mb;
+        self.target_size_text = stash.target_size_text;
+        self.draft_merge = stash.draft_merge;
         self.resolution = stash.resolution;
         self.file_name_mode = stash.file_name_mode;
+        self.custom_name = stash.custom_name;
+        self.custom_name_dirty = stash.custom_name_dirty;
         self.output_text = stash.output_text;
         self.output_content = stash.output_content;
         self.audio_format = stash.audio_format;
@@ -1232,23 +1322,58 @@ impl ConverterApp {
     }
 
     fn select_task_kind(&mut self, kind: TaskKind) {
+        // Choosing an ordinary kind leaves ordered-merge draft mode. Merge
+        // itself does not open a wizard: it turns this same draft into an
+        // ordered list, leaving files, trim and every compatible sidebar
+        // parameter editable until Add to Queue seals the snapshot.
+        if kind != TaskKind::Merge {
+            self.draft_merge = false;
+        } else {
+            self.draft_merge = true;
+            self.remux_only = false;
+            self.output_content = OutputContent::FullVideo;
+            self.loudness = false;
+            // Remember the Separate fast-copy preference for a later kind;
+            // now_params() normalizes copies_video_stream to false for merge.
+            self.template_menu_open = false;
+            self.task_menu_open = false;
+            self.notice = None;
+            self.preview_dirty = true;
+            let label = tr(self.lang, kind.label_key());
+            self.log(tf(self.lang, "log_template_switched", &[("target", label)]), LogTone::Accent);
+            return;
+        }
         match kind {
             TaskKind::Convert => {
                 self.remux_only = false;
                 self.output_content = OutputContent::FullVideo;
             }
             TaskKind::Remux => {
-                if self.queue.iter().any(|f| self.extras.get(&f.id).and_then(|e| e.trim).is_some()) {
+                if self.has_draft_trim() {
                     self.set_notice(NoticeKind::Warn, self.t("remux_blocked_title").into(), self.t("remux_blocked_body").into());
+                    return;
+                }
+                if self.has_draft_burn() {
+                    self.set_notice(NoticeKind::Warn, self.t("remux_blocked_title").into(), self.t("remux_blocked_burn_body").into());
                     return;
                 }
                 self.remux_only = true;
                 self.output_content = OutputContent::FullVideo;
                 self.loudness = false;
+                if self.clear_target_size_mode() {
+                    self.log_normal(tr(self.lang, "log_target_size_cleared"));
+                }
             }
             TaskKind::AudioOnly => {
+                if self.has_draft_burn() {
+                    self.set_notice(NoticeKind::Warn, self.t("subs_burn_blocked_title").into(), self.t("audio_only_blocked_burn_body").into());
+                    return;
+                }
                 self.remux_only = false;
                 self.output_content = OutputContent::AudioOnly;
+                if self.clear_target_size_mode() {
+                    self.log_normal(tr(self.lang, "log_target_size_cleared"));
+                }
             }
             TaskKind::VideoOnly => {
                 self.remux_only = false;
@@ -1258,15 +1383,20 @@ impl ConverterApp {
             TaskKind::Separate => {
                 self.remux_only = false;
                 self.output_content = OutputContent::Separate;
-                // Stream copy cannot make a frame-exact cut. A draft that
-                // already carries trim ranges enters Separate on the encoding
-                // path instead of carrying an impossible default into a task.
-                if self.copy_video_stream && self.queue.iter().any(|f| self.extras.get(&f.id).and_then(|e| e.trim).is_some()) {
+                if self.clear_target_size_mode() {
+                    self.log_normal(tr(self.lang, "log_target_size_cleared"));
+                }
+                // Stream copy cannot make a frame-exact cut or paint hard
+                // subtitles. A draft that already carries either enters
+                // Separate on the encoding path instead of carrying an
+                // impossible default into a task.
+                if self.copy_video_stream && (self.has_draft_trim() || self.has_draft_burn()) {
+                    let body = if self.has_draft_trim() { self.t("copy_video_auto_off_trim") } else { self.t("copy_video_auto_off_burn") };
                     self.copy_video_stream = false;
-                    self.set_notice(NoticeKind::Warn, self.t("copy_video_blocked_title").into(), self.t("copy_video_auto_off_trim").into());
+                    self.set_notice(NoticeKind::Warn, self.t("copy_video_blocked_title").into(), body.into());
                 }
             }
-            TaskKind::Merge => return,
+            TaskKind::Merge => unreachable!("merge draft mode returned above"),
         }
         self.preview_dirty = true;
         let label = tr(self.lang, kind.label_key());
@@ -1285,6 +1415,14 @@ impl ConverterApp {
         }
         if self.queue.is_empty() {
             self.set_notice(NoticeKind::Warn, self.t("mb_no_files_title").into(), self.t("task_enqueue_empty_hint").into());
+            return;
+        }
+        // An ordered merge uses this same normal draft action, but refuses to
+        // seal an incomplete/incompatible draft with a specific explanation
+        // instead of letting it fail later when the queued task starts.
+        if let Some(problem) = self.merge_draft_problem() {
+            let body = if problem == "merge_soft_subs_short" { self.t("merge_soft_subs_block").to_string() } else { self.t(problem).to_string() };
+            self.set_notice(NoticeKind::Warn, self.t("merge_blocked_title").into(), body);
             return;
         }
         // A valid encoder must exist for the snapshot if this task needs one;
@@ -1314,6 +1452,14 @@ impl ConverterApp {
         self.anchor_idx = None;
         self.preview_dirty = false;
         self.notice = None;
+        // A merge is per-draft, like the files it consumed. The next fresh
+        // draft starts as an ordinary conversion until Merge is chosen again.
+        self.draft_merge = false;
+        self.drag_draft = None;
+        self.drag_draft_insert = None;
+        // Naming is per-draft too: every new task starts from Original again,
+        // never inheriting Random or the previous custom text.
+        self.reset_draft_naming();
         let line = tf(self.lang, "log_task_enqueued", &[("name", &name), ("n", &file_count.to_string())]);
         self.log(line, LogTone::Accent);
         let status = tf(self.lang, "status_task_enqueued", &[("n", &self.tasks.len().to_string())]);
@@ -1328,13 +1474,30 @@ impl ConverterApp {
     fn open_task_output_folder(&mut self, id: u64) {
         let Some(task) = self.tasks.get(id) else { return };
         let dir = clean_path(&settings::resolve_output_dir(&task.params.output_dir));
-        if Path::new(&dir).is_dir() {
-            (self.open_folder)(&dir);
+        if !Path::new(&dir).is_dir() {
+            let title = self.t("task_output_missing_title").to_string();
+            let body = tf(self.lang, "task_output_missing_body", &[("path", &dir)]);
+            self.set_notice(NoticeKind::Info, title, body);
             return;
         }
-        let title = self.t("task_output_missing_title").to_string();
-        let body = tf(self.lang, "task_output_missing_body", &[("path", &dir)]);
-        self.set_notice(NoticeKind::Info, title, body);
+        // A finished task opens its folder with the first published result
+        // selected. `task_results` keeps input order, so "first" means the
+        // first successful deliverable, skipping failed rows without a file.
+        // Incomplete tasks (queued/running/interrupted before any completion)
+        // still just open their frozen destination folder.
+        if task.state.is_completed() {
+            let first_published = self.task_results.get(&id).and_then(|files| {
+                files.iter().find_map(|file| match &file.status {
+                    RowStatus::Done { final_path } if !final_path.is_empty() && Path::new(final_path).is_file() => Some(final_path.clone()),
+                    _ => None,
+                })
+            });
+            if let Some(path) = first_published {
+                (self.reveal_result)(&path);
+                return;
+            }
+        }
+        (self.open_folder)(&dir);
     }
 
     fn enter_task_edit(&mut self, id: u64) {
@@ -1499,6 +1662,26 @@ impl ConverterApp {
                 format!("subtitle is not supported by the target container: {file} / {subtitle} -> {target}"),
                 FailureReason::SubtitleUnsupported,
             ),
+            PrepareError::BurnNeedsVideoReencode(file) => (
+                format!("burning subtitles into the picture requires video re-encoding; audio-only, remux-only and the copy-video-stream fast path cannot burn subtitles: {file}"),
+                FailureReason::InvalidCombination,
+            ),
+            PrepareError::BurnNeedsSingleSubtitle(file) => (
+                format!("burning subtitles requires exactly one selected external subtitle file: {file}"),
+                FailureReason::InvalidCombination,
+            ),
+            PrepareError::BurnSubtitleUnsupported { file, subtitle } => (
+                format!("subtitle format cannot be burned into the picture: {file} / {subtitle}"),
+                FailureReason::SubtitleUnsupported,
+            ),
+            PrepareError::MergeNeedsTwoSegments => (
+                "a merge needs at least two clips in playback order".to_string(),
+                FailureReason::InvalidCombination,
+            ),
+            PrepareError::MergeSoftSubtitlesUnsupported { file } => (
+                format!("soft subtitle tracks cannot be included in a merge: {file}. Burn them into the picture or remove them before merging."),
+                FailureReason::SubtitleUnsupported,
+            ),
         }
     }
 
@@ -1554,6 +1737,7 @@ impl ConverterApp {
                         .unwrap_or_else(|| first_backend_for(job.template.video).key);
                     let template = job.template;
                     let quality = job.quality;
+                    let target_size_mib = job.target_size_mib;
                     let prores_profile = job.prores_profile;
                     let resolution = job.resolution;
                     let file_name_mode = job.file_name_mode;
@@ -1566,16 +1750,31 @@ impl ConverterApp {
                     let (control, rx) = worker::spawn_batch(job);
                     self.worker_rx = Some(rx);
                     self.tasks.set_state(task_id, TaskState::Running);
-                    self.active_items = pending
-                        .iter()
-                        .enumerate()
-                        .map(|(idx, i)| {
-                            let mut item = FileItem::from_path(i.id, i.path.clone());
-                            item.planned = finals.get(idx).cloned();
-                            item.status = RowStatus::Pending;
-                            item
-                        })
-                        .collect();
+                    self.active_items = if task.params.merge_sequence {
+                        // A merge has one outcome (the joined film) even
+                        // though its snapshot holds several ordered segments.
+                        pending
+                            .first()
+                            .map(|i| {
+                                let mut item = FileItem::from_path(item_ids[0], i.path.clone());
+                                item.planned = finals.first().cloned();
+                                item.status = RowStatus::Pending;
+                                item
+                            })
+                            .into_iter()
+                            .collect()
+                    } else {
+                        pending
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, i)| {
+                                let mut item = FileItem::from_path(i.id, i.path.clone());
+                                item.planned = finals.get(idx).cloned();
+                                item.status = RowStatus::Pending;
+                                item
+                            })
+                            .collect()
+                    };
                     self.batch = Some(BatchRun {
                         id: batch_id,
                         task_id,
@@ -1586,6 +1785,7 @@ impl ConverterApp {
                         backend_key: backend_static,
                         template,
                         quality,
+                        target_size_mib,
                         prores_profile,
                         resolution,
                         file_name_mode,
@@ -1662,6 +1862,30 @@ impl ConverterApp {
             self.log_output_plan(&job.sources, &job.finals, &job.output_dir);
             return;
         }
+        if job.merge {
+            let backend_label = backend_by_key(job.backend_key.as_str()).map(|b| b.label.to_string()).unwrap_or_else(|| "?".into());
+            let quality = job
+                .target_size_mib
+                .map(|m| tf(lang, "task_sum_target", &[("size", &m.to_string())]))
+                .unwrap_or_else(|| tr(lang, params.quality.label_key()).to_string());
+            let line = tf(
+                lang,
+                "log_start_merge",
+                &[
+                    ("n", &job.sources.len().to_string()),
+                    ("label", &backend_label),
+                    ("target", &template.label()),
+                    ("quality", &quality),
+                    ("resolution", tr(lang, job.resolution.label_key())),
+                ],
+            );
+            self.log(line, LogTone::Accent);
+            if let Some(first_final) = job.finals.first() {
+                let line = tf(lang, "log_output_planned", &[("src", &job.sources[0]), ("dst", first_final)]);
+                self.log(line, LogTone::Normal);
+            }
+            return;
+        }
         let grade = if remux_only {
             tr(lang, "remux_log_detail").to_string()
         } else if audio_only_now {
@@ -1669,6 +1893,8 @@ impl ConverterApp {
             tr(lang, "audio_quality_source").to_string()
         } else if template.video == VideoCodec::ProRes {
             job.prores_profile.display().to_string()
+        } else if let Some(size) = job.target_size_mib {
+            tf(lang, "task_sum_target", &[("size", &size.to_string())])
         } else {
             tr(lang, params.quality.label_key()).to_string()
         };
@@ -2010,6 +2236,72 @@ impl ConverterApp {
         ctx.request_repaint();
     }
 
+    /// Recipe whose real output size the grey target suggestion should
+    /// estimate. None while a batch owns the machine, while target mode is
+    /// active (the entered cap replaces the suggestion), and for modes without
+    /// a lossy main-picture encode. The estimate describes the first draft
+    /// file; in target mode each file is independently capped at the entered size.
+    fn draft_estimate_request(&self) -> Option<EstimateRequest> {
+        // A merge cap applies to the single joined output over the sum of all
+// kept clip durations; a one-clip trial would materially understate it.
+        // Do not show or spend time on a misleading single-file estimate.
+        if self.is_busy() || self.target_size_mb.is_some() || self.draft_merge || !self.target_size_supported_now() {
+            return None;
+        }
+        let first = self.queue.first()?;
+        let backend = self.backend()?;
+        let meta = std::fs::metadata(&first.path).ok()?;
+        if !meta.is_file() || meta.len() == 0 {
+            return None;
+        }
+        let modified = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let window = self.extras.get(&first.id).and_then(|e| e.trim).map(|t| EstimateWindow {
+            start_sec: t.start_sec,
+            duration_sec: t.duration_sec(),
+        });
+        let window_key = window.map(|w| format!("{:.6}:{:.6}", w.start_sec, w.duration_sec)).unwrap_or_default();
+        // Identity includes the file version so replacing a source on disk
+        // invalidates its old measurement, plus every recipe input that changes
+        // encoded bytes. Path is debug-quoted; all fields are unambiguous.
+        let key = format!(
+            "{:?}|{}|{}|{}|{}|{}|{}|{}",
+            first.path,
+            meta.len(),
+            modified,
+            backend.key,
+            self.template.id,
+            self.quality.key(),
+            self.resolution.key(),
+            window_key
+        );
+        Some(EstimateRequest {
+            key,
+            ffmpeg: self.ffmpeg_cmd.clone(),
+            source: first.path.clone(),
+            backend_key: backend.key.to_string(),
+            template_id: self.template.id.to_string(),
+            quality: self.quality,
+            resolution: self.resolution,
+            window,
+        })
+    }
+
+    /// Poll the background trial encoder. While a debounce timer or trial is
+    /// alive the frame clock stays awake so its result appears promptly even
+    /// when the pointer is still.
+    fn poll_estimate(&mut self, ctx: &egui::Context) {
+        let desired = self.draft_estimate_request();
+        self.estimator.update(desired, Instant::now());
+        if self.estimator.is_busy() {
+            ctx.request_repaint();
+        }
+    }
+
     fn log_encoder_info(&mut self) {
         let Some(backend) = self.backend() else { return };
         let lang = self.lang;
@@ -2082,7 +2374,8 @@ impl ConverterApp {
         let sources: Vec<String> = self.queue.iter().map(|f| f.path.clone()).collect();
         let dir = clean_path(&settings::resolve_output_dir(&self.output_text));
         let ext = p0::output_extension(self.template, self.output_content, self.audio_format);
-        let plan = naming::plan_outputs_for(&sources, &dir, self.file_name_mode, ext);
+        let custom_name = self.now_params().custom_name;
+        let plan = naming::plan_outputs_named(&sources, &dir, self.file_name_mode, ext, &custom_name);
         for (item, (_, dst)) in self.queue.iter_mut().zip(plan.into_iter()) {
             item.planned = Some(dst);
         }
@@ -2272,6 +2565,9 @@ impl ConverterApp {
         let line = tf(self.lang, "log_removed", &[("n", &removed.to_string())]);
         self.log_normal(line);
         self.completion = None;
+        if self.queue.is_empty() {
+            self.reset_draft_naming();
+        }
     }
 
     /// "Clear queue" empties only the pending queue. Anything already finished
@@ -2285,6 +2581,7 @@ impl ConverterApp {
         self.anchor_idx = None;
         self.preview_dirty = false;
         self.completion = None;
+        self.reset_draft_naming();
         self.set_status(self.t("status_queue_cleared").into());
     }
 
@@ -2779,6 +3076,12 @@ impl ConverterApp {
                 let copy_active = self.output_content == OutputContent::Separate && self.copy_video_stream;
                 self.template = next;
                 self.template_menu_open = false;
+                // Target-size mode does not exist for ProRes (intra-only,
+                // profile-driven, no bitrate target). Leaving it restores the
+                // remembered quality tier for the new lossy template.
+                if next.video == VideoCodec::ProRes && self.clear_target_size_mode() {
+                    self.log_normal(tr(self.lang, "log_target_size_cleared"));
+                }
                 // Encoder keys are codec-specific. Staying on the same codec
                 // (AV1 MP4 -> AV1 MKV) keeps the chosen backend; switching
                 // codecs auto-selects the first already-probed available one.
@@ -2824,15 +3127,22 @@ impl ConverterApp {
                 ctx.request_repaint();
             }
             Action::SetQuality(q) => {
-                if self.quality == q {
+                // Choosing any quality tier (including the already-remembered
+                // one) explicitly leaves target-size mode.
+                let left_target = self.clear_target_size_mode();
+                if self.quality == q && !left_target {
                     return;
                 }
                 self.quality = q;
+                if left_target {
+                    self.log_normal(tr(self.lang, "log_target_size_cleared"));
+                }
                 let label = tr(self.lang, q.label_key());
                 let line = tf(self.lang, "log_quality_switched", &[("label", label)]);
                 self.log(line, LogTone::Accent);
                 self.log_encoder_info();
                 self.save_now();
+                ctx.request_repaint();
             }
             Action::SetResolution(r) => {
                 if self.resolution == r {
@@ -2855,6 +3165,9 @@ impl ConverterApp {
                     return;
                 }
                 self.file_name_mode = mode;
+                if mode == FileNameMode::Custom && !self.custom_name_dirty {
+                    self.custom_name = self.default_custom_name();
+                }
                 self.preview_dirty = true;
                 let line = tf(self.lang, "log_filename_mode_switched", &[("mode", tr(self.lang, mode.label_key()))]);
                 self.log(line, LogTone::Accent);
@@ -2969,6 +3282,7 @@ impl ConverterApp {
                     self.task_focus = Some(id);
                 }
             }
+            Action::MoveDraftItem(id, to) => self.move_draft_item(id, to),
             Action::MoveTaskBy(id, delta) => {
                 if self.is_busy() {
                     return;
@@ -3233,6 +3547,7 @@ impl ConverterApp {
         }
 
         self.poll_probe(ctx);
+        self.poll_estimate(ctx);
         self.poll_worker(ctx);
         self.poll_update(ctx);
         self.poll_extraction(ctx);
@@ -3283,11 +3598,13 @@ impl ConverterApp {
             }
         }
 
+        // A background update *check* is not a modal: it must never dim or
+        // disable the workspace. Only an active download/install owns input.
         let had_overlay = self.trim_dialog.is_some()
             || self.subtitle_dialog.is_some()
             || self.close_dialog
             || self.discard_edit_dialog
-            || self.update_needs_poll();
+            || self.is_updating();
 
         // Files dropped onto the window. OS drop events bypass widget hit-testing,
         // so ignore them explicitly while a dialog owns the window: a modal must
@@ -3295,11 +3612,25 @@ impl ConverterApp {
         let dropped: Vec<String> = ctx.input(|i| {
             i.raw.dropped_files.iter().map(|f| f.path().to_string_lossy().into_owned()).collect()
         });
-        if !dropped.is_empty() && !had_overlay {
-            self.handle_drop(dropped);
+        if !dropped.is_empty() {
+            if self.subtitle_dialog.is_some() && self.trim_dialog.is_none() && !self.close_dialog && !self.is_updating() {
+                // OS drops bypass egui hit-testing, so the open subtitle panel
+                // claims them explicitly: every supported subtitle file in
+                // the drop is offered together instead of being discarded as
+                // a background dialog drop.
+                if let Some(mut dlg) = self.subtitle_dialog.take() {
+                    self.add_subtitle_files_to_dialog(&mut dlg, dropped, ctx);
+                    self.subtitle_dialog = Some(dlg);
+                }
+            } else if !had_overlay {
+                self.handle_drop(dropped);
+            }
         }
         let drop_hover = !had_overlay && ctx.input(|i| !i.raw.hovered_files.is_empty());
-        if drop_hover {
+        let subtitle_drop_hover = self.subtitle_dialog.is_some()
+            && self.trim_dialog.is_none()
+            && ctx.input(|i| !i.raw.hovered_files.is_empty());
+        if drop_hover || subtitle_drop_hover {
             ctx.set_cursor_icon(CursorIcon::Copy);
         }
 
@@ -3723,6 +4054,8 @@ impl ConverterApp {
                 let backend = backend_by_key(batch.backend_key);
                 let grade = if batch.template.video == VideoCodec::ProRes {
                     batch.prores_profile.display().to_string()
+                } else if let Some(size) = batch.target_size_mib {
+                    tf(lang, "task_sum_target", &[("size", &size.to_string())])
                 } else {
                     tr(lang, batch.quality.label_key()).to_string()
                 };
@@ -4238,6 +4571,7 @@ mod task_ui_state_tests {
     use std::sync::Mutex;
 
     static OPENED_FOLDERS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static REVEALED_FILES: Mutex<Vec<String>> = Mutex::new(Vec::new());
 
     fn record_opened_folder(path: &str) {
         OPENED_FOLDERS.lock().unwrap().push(path.to_string());
@@ -4245,6 +4579,14 @@ mod task_ui_state_tests {
 
     fn opened_folders() -> Vec<String> {
         OPENED_FOLDERS.lock().unwrap().clone()
+    }
+
+    fn record_revealed_file(path: &str) {
+        REVEALED_FILES.lock().unwrap().push(path.to_string());
+    }
+
+    fn revealed_files() -> Vec<String> {
+        REVEALED_FILES.lock().unwrap().clone()
     }
 
     fn test_app() -> ConverterApp {
@@ -4263,6 +4605,7 @@ mod task_ui_state_tests {
         app.template = template_by_id("h264-mp4").unwrap();
         app.selected_backend = Some("h264_cpu");
         app.output_text = "H:/anque-task-tests/out".to_string();
+        app.reveal_result = record_revealed_file;
         app
     }
 
@@ -4271,6 +4614,43 @@ mod task_ui_state_tests {
         app.next_item_id += 1;
         app.queue.push(FileItem::from_path(id, path.to_string()));
         id
+    }
+
+    #[test]
+    fn double_clicking_a_completed_task_reveals_its_first_published_result_file() {
+        let base = std::env::temp_dir().join(format!("anque-task-reveal-first-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let first_result = base.join("成片 第一集.mp4");
+        let second_result = base.join("成片 第二集.mp4");
+        std::fs::write(&first_result, b"first").unwrap();
+        std::fs::write(&second_result, b"second").unwrap();
+
+        let mut app = test_app();
+        app.output_text = base.to_string_lossy().into_owned();
+        app.open_folder = record_opened_folder;
+        app.reveal_result = record_revealed_file;
+        OPENED_FOLDERS.lock().unwrap().clear();
+        REVEALED_FILES.lock().unwrap().clear();
+        let ids: Vec<ItemId> = ["a.mp4", "b.mp4", "c.mp4"].iter().map(|n| push_draft(&mut app, &format!("H:/src/{n}"))).collect();
+        app.enqueue_draft_task();
+        let id = app.tasks.tasks()[0].id;
+        app.tasks.mark_completed(id, 2, 1);
+        let mut failed = FileItem::from_path(ids[0], "H:/src/a.mp4".into());
+        failed.status = RowStatus::Failed { detail: "boom".into(), reason: None };
+        let mut first = FileItem::from_path(ids[1], "H:/src/b.mp4".into());
+        first.status = RowStatus::Done { final_path: first_result.to_string_lossy().into_owned() };
+        let mut second = FileItem::from_path(ids[2], "H:/src/c.mp4".into());
+        second.status = RowStatus::Done { final_path: second_result.to_string_lossy().into_owned() };
+        app.task_results.insert(id, vec![failed, first, second]);
+
+        let ctx = egui::Context::default();
+        app.apply_action(Action::TaskCardDoubleClicked(id), &ctx);
+        assert_eq!(revealed_files(), vec![first_result.to_string_lossy().into_owned()], "the first successful result is selected even when an earlier input failed");
+        assert!(opened_folders().is_empty(), "a completed task with a published file reveals that file instead of opening an unselected folder");
+        assert_eq!(app.tasks.get(id).unwrap().state, TaskState::Completed { done: 2, failed: 1 });
+        assert!(app.notice.is_none());
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -4287,7 +4667,8 @@ mod task_ui_state_tests {
             "output_template": "av1-webm",
             "quality": "high",
             "resolution": "1080p",
-            "file_name_mode": "random_suffix",
+            "file_name_mode": "custom",
+            "custom_name": "不该被记住的名字",
             "prores_profile": "4444_xq",
             "output_content": "audio_only",
             "audio_format": "flac",
@@ -4310,6 +4691,7 @@ mod task_ui_state_tests {
         assert_eq!(app.quality, Quality::DEFAULT);
         assert_eq!(app.resolution, Resolution::DEFAULT);
         assert_eq!(app.file_name_mode, FileNameMode::DEFAULT);
+        assert!(app.custom_name.is_empty() && !app.custom_name_dirty, "a custom filename choice/text is never remembered across launches");
         assert_eq!(app.prores_profile, ProResProfile::DEFAULT);
         assert_eq!(app.output_content, OutputContent::DEFAULT);
         assert_eq!(app.audio_format, AudioFormat::DEFAULT);
@@ -4320,6 +4702,72 @@ mod task_ui_state_tests {
         assert!(app.queue.is_empty() && app.extras.is_empty());
         assert!(app.tasks.is_empty() && app.task_results.is_empty() && app.editing.is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn background_update_check_never_disables_the_workspace_or_file_drops() {
+        let mut app = test_app();
+        app.update_phase = UpdatePhase::Checking;
+        assert!(app.update_needs_poll(), "the completed check still needs polling each frame");
+        assert!(!app.is_updating(), "checking is background work, not an install");
+        assert!(!had_modal_overlay(&app), "a pending background check must not dim the UI or swallow OS drops");
+        // Only actual install activity owns input like a modal.
+        app.update_phase = UpdatePhase::Downloading { received: 1, total: 10 };
+        assert!(had_modal_overlay(&app));
+        // If the checking worker disappears without a result, polling settles
+        // to Idle rather than leaving a permanent fake overlay behind.
+        let (tx, rx) = mpsc::channel();
+        drop(tx);
+        app.update_phase = UpdatePhase::Checking;
+        app.update_rx = Some(rx);
+        let ctx = egui::Context::default();
+        app.poll_update(&ctx);
+        assert_eq!(app.update_phase, UpdatePhase::Idle);
+        assert!(app.update_rx.is_none());
+        assert!(app.update_check_error.is_some());
+        assert!(!had_modal_overlay(&app));
+    }
+
+    #[test]
+    fn custom_filename_defaults_from_first_file_is_sanitized_frozen_and_forgotten_by_each_new_task() {
+        let mut app = test_app();
+        let ctx = egui::Context::default();
+        push_draft(&mut app, "D:/片库/旅行.final.MKV");
+        app.apply_action(Action::SetFileNameMode(FileNameMode::Custom), &ctx);
+        assert_eq!(app.file_name_mode, FileNameMode::Custom);
+        assert_eq!(app.custom_name, "旅行.final", "selecting Custom pre-fills the first file's main name");
+        assert!(!app.custom_name_dirty);
+        assert_eq!(app.now_params().custom_name, "旅行.final");
+
+        // A different first file updates an untouched default, but never
+        // overwrites text the user edited.
+        app.custom_name = r#"成片:第一集?"#.to_string();
+        app.custom_name_dirty = true;
+        let dirty = app.now_params();
+        assert_eq!(dirty.file_name_mode, FileNameMode::Custom);
+        assert_eq!(dirty.custom_name, "成片_第一集_", "typed filename is safe before planning or running");
+        app.enqueue_draft_task();
+        let frozen = app.tasks.tasks()[0].params.clone();
+        assert_eq!(frozen.file_name_mode, FileNameMode::Custom);
+        assert_eq!(frozen.custom_name, "成片_第一集_");
+        assert_eq!(app.file_name_mode, FileNameMode::Original, "the next draft returns to Original");
+        assert!(app.custom_name.is_empty() && !app.custom_name_dirty);
+
+        // A fresh task starts over: no stale custom text or mode, and
+        // choosing Custom again reads the new first file.
+        push_draft(&mut app, "D:/新素材/新的开始.mp4");
+        assert_eq!(app.now_params().file_name_mode, FileNameMode::Original);
+        assert!(app.now_params().custom_name.is_empty());
+        app.apply_action(Action::SetFileNameMode(FileNameMode::Custom), &ctx);
+        assert_eq!(app.custom_name, "新的开始");
+        app.file_name_mode = FileNameMode::RandomSuffix;
+        app.enqueue_draft_task();
+        assert_eq!(app.file_name_mode, FileNameMode::Original, "RandomSuffix is per-task draft too");
+        assert!(app.custom_name.is_empty());
+
+        let record = settings::SettingsRecord { output_dir: "D:/out", concurrency: 1, language: "zh", theme: "light" };
+        let persisted = record.to_map();
+        assert!(!persisted.contains_key("custom_name") && !persisted.contains_key("file_name_mode"));
     }
 
     #[test]
@@ -4864,9 +5312,12 @@ mod task_ui_state_tests {
             template: template_by_id("h264-mp4").unwrap(),
             backend_key: "h264_cpu".to_string(),
             quality: Quality::High,
+            target_size_mib: None,
+            merge_sequence: false,
             prores_profile: ProResProfile::DEFAULT,
             resolution: Resolution::Source,
             file_name_mode: FileNameMode::Original,
+            custom_name: String::new(),
             output_dir: "H:/out".to_string(),
             output_content: OutputContent::AudioOnly,
             audio_format: AudioFormat::M4a,
@@ -5064,6 +5515,155 @@ mod task_ui_state_tests {
         assert!(!app.tasks.get(id).unwrap().params.copy_video_stream, "cancel discards the snapshot edit");
         assert!(!app.copy_video_stream, "cancel restores the prior draft choice");
     }
+
+    #[test]
+    fn merge_is_a_live_ordered_draft_and_the_sidebar_recipe_still_responds() {
+        let mut app = test_app();
+        app.lang = Lang::Zh;
+        app.output_content = OutputContent::Separate;
+        app.copy_video_stream = true;
+        app.loudness = true;
+        push_draft(&mut app, "H:/src/first.mp4");
+        push_draft(&mut app, "H:/src/second.mp4");
+
+        // Choosing Merge only toggles draft mode; it does not clear files or
+        // seal anything. The ordinary sidebar controls keep their full effect.
+        app.select_task_kind(TaskKind::Merge);
+        assert!(app.draft_merge);
+        assert_eq!(app.tasks.len(), 0, "no task is enqueued by choosing the kind");
+        assert_eq!(app.queue.len(), 2, "existing draft files stay in place");
+        assert_eq!(app.now_params().kind(), TaskKind::Merge);
+        let cs = app.now_params().control_state();
+        assert!(cs.video_encoder && cs.quality && cs.resolution && cs.video_template && cs.output_dir, "{cs:?}");
+        assert!(!cs.output_content && !cs.loudness && !cs.audio_format && !cs.copy_video_switch);
+
+        app.apply_action(Action::SetQuality(Quality::High), &egui::Context::default());
+        app.apply_action(Action::SetResolution(Resolution::Fhd1080), &egui::Context::default());
+        app.target_size_text = "12".into();
+        app.target_size_mb = Some(12);
+        let tuned = app.now_params();
+        assert_eq!((tuned.quality, tuned.resolution, tuned.target_size_mib), (Quality::High, Resolution::Fhd1080, Some(12)));
+        assert!(tuned.merge_sequence && tuned.output_content == OutputContent::FullVideo && !tuned.remux_only && !tuned.copies_video_stream());
+
+        // Files added after choosing Merge use the very same normal draft
+        // pathway and append as the next ordered segment.
+        push_draft(&mut app, "H:/src/third.mp4");
+        assert_eq!(app.queue.len(), 3);
+
+        // Reorder by stable id: extras follow their clip, selection follows the rows.
+        let ids: Vec<ItemId> = app.queue.iter().map(|f| f.id).collect();
+        let trim = FrameRange::from_times(5, 14, 0.2, 0.6).unwrap();
+        app.extras.entry(ids[0]).or_default().trim = Some(trim);
+        app.extras.entry(ids[2]).or_default().subtitles = vec!["H:/src/soft.srt".into()];
+        app.selected = [0usize, 2].into_iter().collect();
+        app.focus_idx = Some(2);
+        app.move_draft_item(ids[2], 0);
+        assert_eq!(app.queue.iter().map(|f| f.id).collect::<Vec<_>>(), vec![ids[2], ids[0], ids[1]]);
+        assert_eq!(app.extras.get(&ids[0]).unwrap().trim, Some(trim), "trim stays with the moved-by-others clip");
+        assert_eq!(app.selected, [0usize, 1].into_iter().collect::<HashSet<_>>());
+        assert_eq!(app.focus_idx, Some(0));
+        app.move_draft_item(ids[0], 2);
+        assert_eq!(app.queue.iter().map(|f| f.id).collect::<Vec<_>>(), vec![ids[2], ids[1], ids[0]]);
+        assert_eq!(app.extras.get(&ids[2]).unwrap().subtitles, vec!["H:/src/soft.srt".to_string()]);
+        assert!(app.extras.get(&ids[0]).unwrap().burn_subtitle().is_none());
+    }
+
+    #[test]
+    fn merge_draft_enqueue_requires_two_clips_and_no_soft_subtitles_then_freezes_order_and_params() {
+        let mut app = test_app();
+        app.select_task_kind(TaskKind::Merge);
+        let a = push_draft(&mut app, "H:/src/a.mp4");
+        app.enqueue_draft_task();
+        assert_eq!(app.tasks.len(), 0, "one clip is not a merge");
+        assert_eq!(app.merge_draft_problem(), Some("merge_need_two_hint"));
+        assert!(app.notice.as_ref().unwrap().body.contains("两段") || app.notice.as_ref().unwrap().body.contains("least two"), "{:?}", app.notice);
+
+        let b = push_draft(&mut app, "H:/src/b.mp4");
+        assert_eq!(app.merge_draft_problem(), None);
+        app.extras.entry(a).or_default().subtitles = vec!["H:/src/caption.srt".into()];
+        app.enqueue_draft_task();
+        assert_eq!(app.tasks.len(), 0, "soft tracks are blocked before sealing, not only when the worker starts");
+        assert_eq!(app.merge_draft_problem(), Some("merge_soft_subs_short"));
+        assert_eq!(app.queue.len(), 2, "draft survives a rejected enqueue");
+
+        // Switching that same subtitle to burn-in makes the normal action valid.
+        let entry = app.extras.get_mut(&a).unwrap();
+        entry.burn_in = true;
+        entry.subtitle_style = SubtitleStyle::Unified;
+        app.quality = Quality::High;
+        app.resolution = Resolution::Hd720;
+        app.target_size_mb = Some(9);
+        app.enqueue_draft_task();
+        assert_eq!(app.tasks.len(), 1);
+        let task = app.tasks.tasks()[0].clone();
+        assert!(task.params.merge_sequence && task.params.kind() == TaskKind::Merge);
+        assert_eq!((task.params.quality, task.params.resolution, task.params.target_size_mib), (Quality::High, Resolution::Hd720, Some(9)));
+        assert_eq!(task.inputs.iter().map(|i| i.id).collect::<Vec<_>>(), vec![a, b], "playback order is the draft list order");
+        assert!(task.inputs[0].extras.burn_subtitle().is_some());
+        assert_eq!(task.inputs[0].extras.subtitle_style, SubtitleStyle::Unified);
+        assert!(app.queue.is_empty() && !app.draft_merge, "the consumed merge draft resets to an ordinary fresh draft");
+    }
+
+    #[test]
+    fn subtitle_panel_multi_file_drop_appends_soft_tracks_and_keeps_burn_candidates_explicit() {
+        let mut app = test_app();
+        app.lang = Lang::Zh;
+        let dir = std::env::temp_dir().join(format!("anque-sub-multi-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let s1 = dir.join("movie.zh.srt");
+        let s2 = dir.join("movie.en.ass");
+        let s3 = dir.join("movie.ja.vtt");
+        let bad = dir.join("notes.txt");
+        for p in [&s1, &s2, &s3, &bad] {
+            std::fs::write(p, b"fixture").unwrap();
+        }
+        let id = push_draft(&mut app, "H:/src/movie.mp4");
+        let mut dlg = SubtitleDialog {
+            item_id: id,
+            path: "H:/src/movie.mp4".into(),
+            name: "movie.mp4".into(),
+            available: Vec::new(),
+            embedded_rx: None,
+            embedded: None,
+            embedded_error: None,
+            error: None,
+            hint: None,
+        };
+        let ctx = egui::Context::default();
+        // Soft mode: every supported subtitle in the drop is added and selected;
+        // unsupported files are ignored with a visible count, duplicates vanish.
+        let dropped = vec![
+            s1.to_string_lossy().into_owned(),
+            s1.to_string_lossy().into_owned(),
+            s2.to_string_lossy().into_owned(),
+            s3.to_string_lossy().into_owned(),
+            bad.to_string_lossy().into_owned(),
+        ];
+        app.add_subtitle_files_to_dialog(&mut dlg, dropped.clone(), &ctx);
+        assert_eq!(dlg.available.len(), 3, "{:?}", dlg.available);
+        assert_eq!(app.extras.get(&id).unwrap().subtitles.len(), 3);
+        assert_eq!(dlg.hint.as_deref(), Some("已载入并选中 3 个字幕文件。 已忽略 1 个不支持或无法读取的文件。"));
+        app.add_subtitle_files_to_dialog(&mut dlg, dropped, &ctx);
+        assert_eq!(app.extras.get(&id).unwrap().subtitles.len(), 3, "repeating a drop never duplicates candidates");
+        assert_eq!(dlg.available.len(), 3);
+
+        // Burn mode renders exactly one. Dropping several files adds all to
+        // the candidate list without silently replacing the current choice.
+        let entry = app.extras.get_mut(&id).unwrap();
+        entry.burn_in = true;
+        entry.subtitles = vec![s1.to_string_lossy().into_owned()];
+        dlg.available.clear();
+        app.add_subtitle_files_to_dialog(&mut dlg, vec![s2.to_string_lossy().into_owned(), s3.to_string_lossy().into_owned()], &ctx);
+        assert_eq!(dlg.available.len(), 2, "both new files become visible candidates");
+        assert_eq!(app.extras.get(&id).unwrap().subtitles, vec![s1.to_string_lossy().into_owned()], "no silent pick while multiple candidates arrive");
+        assert!(dlg.hint.as_deref().unwrap().contains("2 条候选"), "{:?}", dlg.hint);
+        // Dropping one specific subtitle is an explicit choice and remains allowed.
+        app.add_subtitle_files_to_dialog(&mut dlg, vec![s3.to_string_lossy().into_owned()], &ctx);
+        assert_eq!(app.extras.get(&id).unwrap().subtitles, vec![s3.to_string_lossy().into_owned()]);
+        assert!(dlg.hint.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 include!("app_queue.rs");
@@ -5073,6 +5673,7 @@ include!("app_sidebar.rs");
 include!("app_update.rs");
 
 include!("app_p0.rs");
+include!("app_merge.rs");
 
 impl eframe::App for ConverterApp {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {

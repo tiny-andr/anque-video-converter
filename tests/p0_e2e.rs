@@ -52,6 +52,8 @@ fn job_for(ff: &str, source: &Path, out_dir: &Path, template: &'static OutputTem
         backend_key: backend.to_string(),
         template,
         quality: Quality::Medium,
+        target_size_mib: None,
+        merge: false,
         prores_profile: anque_video_converter::formats::ProResProfile::DEFAULT,
         resolution: Resolution::Source,
         file_name_mode: FileNameMode::Original,
@@ -205,7 +207,7 @@ fn frame_exact_trim_keeps_exactly_the_inclusive_range_with_audio() {
     // 37 and 143 sit far away from the forced keyframes at 0 and 250. Both
     // boundaries are non-round times. End frame 143 is part of the output.
     let trim = FrameRange::from_times(37, 143, 37.0 / 25.0, 144.0 / 25.0).unwrap();
-    job.extras = vec![TaskExtras { trim: Some(trim), subtitles: Vec::new(), removed_subtitles: Vec::new() }];
+    job.extras = vec![TaskExtras { trim: Some(trim), subtitles: Vec::new(), removed_subtitles: Vec::new(), burn_in: false, subtitle_style: Default::default() }];
     let final_path = PathBuf::from(run_job(job).expect("trim job succeeds"));
     assert_eq!(final_path, out_dir.join("clip.mp4"));
     assert!(!out_dir.join(".anque-video-converter").exists(), "work tree cleaned");
@@ -322,7 +324,7 @@ fn matching_audio_codecs_are_pure_demuxed_and_trim_forces_reencode() {
     job.output_content = OutputContent::AudioOnly;
     job.audio_format = AudioFormat::M4a;
     job.finals = vec![out_dir.join("clip.m4a").to_string_lossy().into_owned()];
-    job.extras = vec![TaskExtras { trim: FrameRange::from_times(25, 49, 1.0, 2.0), subtitles: Vec::new(), removed_subtitles: Vec::new() }];
+    job.extras = vec![TaskExtras { trim: FrameRange::from_times(25, 49, 1.0, 2.0), subtitles: Vec::new(), removed_subtitles: Vec::new(), burn_in: false, subtitle_style: Default::default() }];
     let trimmed = PathBuf::from(run_job(job).expect("trimmed AAC export"));
     let n = count_audio_samples(&ff, &trimmed.to_string_lossy()).unwrap();
     assert!(n.abs_diff(48_000) <= 1024, "1.0 s of 48 kHz audio expected, got {n}");
@@ -390,7 +392,7 @@ fn separate_default_copies_video_packets_and_disabling_it_restores_reencode() {
     // External soft subtitles still ride along with the copied picture.
     let subtitle = dir.join("fast.srt");
     fs::write(&subtitle, "1\n00:00:00,000 --> 00:00:01,000\nStream copy keeps subtitles\n").unwrap();
-    copy_job.extras = vec![TaskExtras { trim: None, subtitles: vec![subtitle.to_string_lossy().into_owned()], removed_subtitles: Vec::new() }];
+    copy_job.extras = vec![TaskExtras { trim: None, subtitles: vec![subtitle.to_string_lossy().into_owned()], removed_subtitles: Vec::new(), burn_in: false, subtitle_style: Default::default() }];
     let (control, rx) = worker::spawn_batch(copy_job);
     let mut pcts = Vec::new();
     let mut finalizing = 0usize;
@@ -480,7 +482,7 @@ fn separate_with_trim_and_loudness_processes_both_the_muxed_track_and_sidecar() 
     job.loudness = true;
     // 4.04 s: long enough for EBU R128 gated measurement to settle. Both the
     // muxed soundtrack and the sidecar must be trimmed and normalized.
-    job.extras = vec![TaskExtras { trim: FrameRange::from_times(37, 137, 37.0 / 25.0, 138.0 / 25.0), subtitles: Vec::new(), removed_subtitles: Vec::new() }];
+    job.extras = vec![TaskExtras { trim: FrameRange::from_times(37, 137, 37.0 / 25.0, 138.0 / 25.0), subtitles: Vec::new(), removed_subtitles: Vec::new(), burn_in: false, subtitle_style: Default::default() }];
     let video = PathBuf::from(run_job(job).expect("separate + trim + loudness succeeds"));
     let sidecar = out_dir.join("clip_audio.flac");
     assert!(video.is_file() && sidecar.is_file(), "both deliverables must exist");
@@ -536,7 +538,7 @@ fn remux_copies_picture_bit_for_bit_keeps_all_tracks_and_subtitling() {
     let out_dir = dir.join("out");
     let mut job = job_for(&ff, &source, &out_dir, template, "h264_cpu");
     job.remux_only = true;
-    job.extras = vec![TaskExtras { trim: None, subtitles: vec![external.to_string_lossy().into_owned()], removed_subtitles: Vec::new() }];
+    job.extras = vec![TaskExtras { trim: None, subtitles: vec![external.to_string_lossy().into_owned()], removed_subtitles: Vec::new(), burn_in: false, subtitle_style: Default::default() }];
     let final_path = PathBuf::from(run_job(job).expect("remux succeeds"));
     assert_eq!(final_path, out_dir.join("clip.mkv"));
     let b = banner(&ff, &final_path);
@@ -556,7 +558,7 @@ fn remux_copies_picture_bit_for_bit_keeps_all_tracks_and_subtitling() {
     let out_dir = dir.join("rejected");
     let mut job = job_for(&ff, &source, &out_dir, template, "h264_cpu");
     job.remux_only = true;
-    job.extras = vec![TaskExtras { trim: FrameRange::from_times(0, 10, 0.0, 11.0 / 24.0), subtitles: Vec::new(), removed_subtitles: Vec::new() }];
+    job.extras = vec![TaskExtras { trim: FrameRange::from_times(0, 10, 0.0, 11.0 / 24.0), subtitles: Vec::new(), removed_subtitles: Vec::new(), burn_in: false, subtitle_style: Default::default() }];
     let err = run_job(job).expect_err("remux + trim must be rejected");
     assert!(err.1.to_lowercase().contains("remux only"), "{err:?}");
     assert!(!out_dir.join("clip.mkv").exists());
@@ -604,7 +606,7 @@ fn remux_can_remove_selected_or_all_embedded_subtitle_tracks_without_touching_so
     let out_dir = dir.join("selective");
     let mut job = job_for(&ff, &source, &out_dir, template, "h264_cpu");
     job.remux_only = true;
-    job.extras = vec![TaskExtras { trim: None, subtitles: Vec::new(), removed_subtitles: vec![0, 2] }];
+    job.extras = vec![TaskExtras { trim: None, subtitles: Vec::new(), removed_subtitles: vec![0, 2], burn_in: false, subtitle_style: Default::default() }];
     let kept = PathBuf::from(run_job(job).expect("selective subtitle removal remux succeeds"));
     let kb = banner(&ff, &kept);
     assert!(kb.contains("Video: h264") && kb.contains("Audio: aac"), "picture and sound survive:\n{kb}");
@@ -621,7 +623,7 @@ fn remux_can_remove_selected_or_all_embedded_subtitle_tracks_without_touching_so
     let none_dir = dir.join("all-removed");
     let mut job = job_for(&ff, &source, &none_dir, template, "h264_cpu");
     job.remux_only = true;
-    job.extras = vec![TaskExtras { trim: None, subtitles: Vec::new(), removed_subtitles: vec![0, 1, 2, 3] }];
+    job.extras = vec![TaskExtras { trim: None, subtitles: Vec::new(), removed_subtitles: vec![0, 1, 2, 3], burn_in: false, subtitle_style: Default::default() }];
     let stripped = PathBuf::from(run_job(job).expect("removing all embedded subtitles succeeds"));
     let sb = banner(&ff, &stripped);
     assert!(!sb.contains("Subtitle:"), "all embedded subtitle tracks removed:\n{sb}");
@@ -648,7 +650,7 @@ fn soft_subtitles_embed_per_container_and_extraction_returns_text() {
     // MP4: SRT becomes mov_text; files remain external and untouched.
     let mp4_dir = dir.join("mp4");
     let mut job = job_for(&ff, &source, &mp4_dir, template_by_id("h264-mp4").unwrap(), "h264_cpu");
-    job.extras = vec![TaskExtras { trim: None, subtitles: vec![srt.to_string_lossy().into_owned()], removed_subtitles: Vec::new() }];
+    job.extras = vec![TaskExtras { trim: None, subtitles: vec![srt.to_string_lossy().into_owned()], removed_subtitles: Vec::new(), burn_in: false, subtitle_style: Default::default() }];
     let mp4 = PathBuf::from(run_job(job).expect("mp4 soft subtitles"));
     let streams = subtitles::list_embedded(&ff, &mp4.to_string_lossy()).unwrap();
     assert_eq!(streams.len(), 1);
@@ -662,7 +664,7 @@ fn soft_subtitles_embed_per_container_and_extraction_returns_text() {
     // MKV: ASS is copied so its style table and override tags survive.
     let mkv_dir = dir.join("mkv");
     let mut job = job_for(&ff, &source, &mkv_dir, template_by_id("h264-mkv").unwrap(), "h264_cpu");
-    job.extras = vec![TaskExtras { trim: None, subtitles: vec![ass.to_string_lossy().into_owned()], removed_subtitles: Vec::new() }];
+    job.extras = vec![TaskExtras { trim: None, subtitles: vec![ass.to_string_lossy().into_owned()], removed_subtitles: Vec::new(), burn_in: false, subtitle_style: Default::default() }];
     let mkv = PathBuf::from(run_job(job).expect("mkv ass copy"));
     let streams = subtitles::list_embedded(&ff, &mkv.to_string_lossy()).unwrap();
     assert_eq!(streams[0].codec, "ass");
@@ -675,7 +677,7 @@ fn soft_subtitles_embed_per_container_and_extraction_returns_text() {
     let webm_dir = dir.join("webm");
     let mut job = job_for(&ff, &source, &webm_dir, template_by_id("vp9-webm").unwrap(), "vp9_cpu");
     job.quality = Quality::Low;
-    job.extras = vec![TaskExtras { trim: None, subtitles: vec![srt.to_string_lossy().into_owned()], removed_subtitles: Vec::new() }];
+    job.extras = vec![TaskExtras { trim: None, subtitles: vec![srt.to_string_lossy().into_owned()], removed_subtitles: Vec::new(), burn_in: false, subtitle_style: Default::default() }];
     let webm = PathBuf::from(run_job(job).expect("webm soft subtitles"));
     let streams = subtitles::list_embedded(&ff, &webm.to_string_lossy()).unwrap();
     assert_eq!(streams[0].codec, "webvtt");
@@ -687,7 +689,7 @@ fn soft_subtitles_embed_per_container_and_extraction_returns_text() {
     fs::write(&bad, b"not a real subtitle").unwrap();
     let bad_dir = dir.join("bad");
     let mut job = job_for(&ff, &source, &bad_dir, template_by_id("h264-mp4").unwrap(), "h264_cpu");
-    job.extras = vec![TaskExtras { trim: None, subtitles: vec![bad.to_string_lossy().into_owned()], removed_subtitles: Vec::new() }];
+    job.extras = vec![TaskExtras { trim: None, subtitles: vec![bad.to_string_lossy().into_owned()], removed_subtitles: Vec::new(), burn_in: false, subtitle_style: Default::default() }];
     let err = run_job(job).expect_err("bitmap subtitle unsupported");
     assert!(err.1.contains("not supported"), "{err:?}");
     assert!(!bad_dir.join("clip.mp4").exists());

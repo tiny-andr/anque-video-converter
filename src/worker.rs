@@ -21,14 +21,23 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::ffmpeg::{
-    audio_command_processed, audio_command_processed_reporting, audio_export_command, audio_export_preserving_command,
-    command_with_no_window, copy_video_mux_command, finalize_command_with_subtitles, parse_media_banner,
-    parse_segment_list, remux_command, video_run_command_for, video_trim_command_for, MediaInfo,
+    audio_command_processed, audio_command_processed_reporting, audio_copy_command, audio_export_command,
+    audio_export_preserving_command, color_fidelity_issues, color_tag_args, command_with_no_window,
+    copy_video_mux_command, finalize_command_with_provenance, parse_media_banner, parse_segment_list,
+    parse_showinfo_color, remux_command, video_run_command_for, video_trim_command_for, MediaInfo, VideoColorInfo,
 };
-use crate::formats::{build_video_args_for, FileNameMode, OutputTemplate, ProResProfile, Quality, Resolution};
+use crate::formats::{backend_by_key, build_video_args_for, scale_filter, FileNameMode, OutputTemplate, ProResProfile, Quality, Resolution};
 use crate::naming;
-use crate::p0::{sidecar_audio_path, with_frame_trim, AudioFormat, OutputContent, TaskExtras};
+use crate::p0::{sidecar_audio_path, with_frame_filters, AudioFormat, OutputContent, TaskExtras};
+use crate::subtitle_style::{effective_burn_frame, prepare_burn_subtitle, SubtitleStyle};
+use crate::merge::{
+    choose_merge_canvas, choose_merge_fps, expected_merge_frames, merge_analysis_command, merge_audio_args, merge_encode_command,
+    merge_filtergraph, output_has_audio, strip_video_filter_args, MergeSegment, MERGE_SAMPLE_RATE,
+};
 use crate::progress::ProgressTracker;
+use crate::target_size::{
+    backend_runs_two_pass, plan_target_size, target_first_pass_command, target_video_args, TargetSizePlan, PASSLOG_PREFIX, TARGET_AUDIO_QUALITY,
+};
 
 /// Settings latched when a batch starts; changing pickers mid-batch only
 /// affects the next batch.
@@ -41,6 +50,13 @@ pub struct BatchJob {
     /// audio codec. Drives extension, audio pass, segments and final muxer.
     pub template: &'static OutputTemplate,
     pub quality: Quality,
+    /// Target-size compression in MiB. `Some` replaces the video quality
+    /// tier with bitrate-targeted encoding (two-pass for CPU backends,
+    /// single-pass VBR for hardware); audio uses the fixed target-mode bitrate.
+    pub target_size_mib: Option<u64>,
+    /// Ordered same-template merge of every entry in `sources` into the one
+    /// destination in `finals[0]`. Progress and outcomes use slot/idx 0.
+    pub merge: bool,
     /// ProRes profile latched alongside the lossy quality tier. Only consulted
     /// when the template's video codec is ProRes.
     pub prores_profile: ProResProfile,
@@ -460,14 +476,19 @@ pub fn spawn_batch(job: BatchJob) -> (BatchControl, Receiver<WorkerEvent>) {
     let join = std::thread::spawn(move || {
         let shared = coordinator_shared;
         let total = shared.order.len();
-        let workers = shared.job.concurrency.clamp(1, 16).min(total.max(1));
-        let mut handles = Vec::new();
-        for _ in 0..workers {
-            let worker_shared = Arc::clone(&shared);
-            handles.push(std::thread::spawn(move || worker_loop(worker_shared)));
-        }
-        for handle in handles {
-            let _ = handle.join();
+        if shared.job.merge {
+            // One ordered multi-input encode, one outcome on slot 0.
+            run_merge(&shared);
+        } else {
+            let workers = shared.job.concurrency.clamp(1, 16).min(total.max(1));
+            let mut handles = Vec::new();
+            for _ in 0..workers {
+                let worker_shared = Arc::clone(&shared);
+                handles.push(std::thread::spawn(move || worker_loop(worker_shared)));
+            }
+            for handle in handles {
+                let _ = handle.join();
+            }
         }
         // Every worker has joined, so no child needs the workspace any more.
         // Only our private work root and the unfinished work files it names
@@ -670,6 +691,11 @@ impl ProgressSpan {
     /// few percent stay reserved for integrity checks and publishing, which
     /// become the 100% finalizing state only when the work is really there.
     const SEPARATE_VIDEO: Self = Self { start: 3.0, end: 97.0 };
+    /// Target-size CPU encodes run a real analysis pass before the delivery
+    /// pass. Both are work the person waits for, so the bar moves through the
+    /// analysis first and never falls back to zero when pass two starts.
+    const TARGET_FIRST: Self = Self { start: 0.0, end: 45.0 };
+    const TARGET_SECOND: Self = Self { start: 45.0, end: 100.0 };
     /// Separate with "copy video stream only (fast)". There is no picture
     /// encode to own almost the whole bar: exporting the MP3 sidecar and
     /// encoding the muxed template audio are now the real work, while the
@@ -893,6 +919,37 @@ fn count_audio_samples_stream_tracked(shared: &Arc<Shared>, path: &str, stream_i
     samples.ok_or_else(|| format!("audio check produced no sample count for {path}"))
 }
 
+/// Decode only the first frame through `showinfo` to learn the colour tags,
+/// HDR static metadata and pixel format actually carried by a file. Tracked so
+/// Pause/Stop never leave this probe behind. `Ok(None)` means FFmpeg ran but
+/// produced no recognisable frame information.
+fn probe_video_color_tracked(shared: &Arc<Shared>, path: &str) -> Result<Option<VideoColorInfo>, String> {
+    let args: Vec<String> = vec![
+        shared.job.ffmpeg.clone(),
+        "-hide_banner".into(),
+        "-nostats".into(),
+        "-loglevel".into(),
+        "info".into(),
+        "-i".into(),
+        path.to_string(),
+        "-map".into(),
+        "0:v:0".into(),
+        "-vf".into(),
+        "showinfo".into(),
+        "-frames:v".into(),
+        "1".into(),
+        "-f".into(),
+        "null".into(),
+        "-".into(),
+    ];
+    let run = run_capture_tracked(shared, &args)?;
+    if !run.success {
+        return Err(format!("colour probe could not decode {path}: {}", run.stderr.last().map(|s| s.trim()).unwrap_or("")));
+    }
+    let info = parse_showinfo_color(run.stderr);
+    Ok(if info.is_empty() { None } else { Some(info) })
+}
+
 /// `None` means the task was already settled as failed or canceled while the
 /// counted child was running; callers simply return.
 fn checked_video_frames(shared: &Arc<Shared>, task: &Task, path: &str) -> Option<u64> {
@@ -944,6 +1001,321 @@ fn publish_or_rename(shared: &Arc<Shared>, task: &Task, work_path: &Path, planne
     }
 }
 
+/// Ordered same-template merge: every input is decoded, trimmed/normalised
+/// in one filter graph and encoded together into the single slot-0 output.
+/// It is deliberately one tracked FFmpeg child for delivery (plus an optional
+/// analysis child for two-pass CPU target mode): Pause freezes it, Stop kills
+/// it, and any failure discards the private `.part` without publishing.
+fn run_merge(shared: &Arc<Shared>) {
+    let slot = 0usize;
+    let batch_id = shared.job.batch_id;
+    let task = task_for(shared, slot);
+    let _ = shared.tx.send(WorkerEvent::FileStarted { batch_id, idx: slot });
+    if shared.mode.load(Ordering::SeqCst) == MODE_STOP {
+        canceled(shared, &task);
+        return;
+    }
+    if let Err(err) = fs::create_dir_all(&task.work_dir) {
+        let msg = format!("cannot create work folder {}: {err}", task.work_dir.display());
+        fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
+        return;
+    }
+    let job = &shared.job;
+    let sources = &job.sources;
+    let fail = |msg: String| {
+        fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
+    };
+    if sources.len() < 2 {
+        fail("a merge needs at least two input segments".into());
+        return;
+    }
+    if job.remux_only || job.output_content != OutputContent::FullVideo || job.copy_video_stream {
+        fail("merge always re-encodes every segment into one full-video deliverable; remux/stream-copy modes cannot be used".into());
+        return;
+    }
+
+    // Probe every segment up front. Missing metadata or a missing video
+    // stream fails before any encoder starts; nothing is published.
+    let mut infos: Vec<MediaInfo> = Vec::new();
+    for (i, src) in sources.iter().enumerate() {
+        if shared.mode.load(Ordering::SeqCst) == MODE_STOP {
+            canceled(shared, &task);
+            return;
+        }
+        let Some(info) = probe_tracked(shared, src) else {
+            if shared.mode.load(Ordering::SeqCst) == MODE_STOP {
+                canceled(shared, &task);
+            } else {
+                fail(format!("merge segment {} could not be probed: {src}", i + 1));
+            }
+            return;
+        };
+        infos.push(info);
+    }
+    if shared.mode.load(Ordering::SeqCst) == MODE_STOP {
+        canceled(shared, &task);
+        return;
+    }
+
+    // Colour metadata follows the first segment's picture. The graph converts
+    // to the matching 8/10-bit planar format; the final deliverable is checked
+    // against that first segment's declared properties before publish.
+    let first_color = match probe_video_color_tracked(shared, &sources[0]) {
+        Ok(info) => info.unwrap_or_default(),
+        Err(_) if shared.mode.load(Ordering::SeqCst) == MODE_STOP => {
+            canceled(shared, &task);
+            return;
+        }
+        Err(_) => VideoColorInfo::default(),
+    };
+    let pixel_format = if first_color.is_hdr() { "yuv420p10le" } else { "yuv420p" };
+    let fps = choose_merge_fps(infos.first().and_then(|i| i.fps));
+
+    let mut segments: Vec<MergeSegment> = Vec::new();
+    let mut total_duration = 0.0f64;
+    let mut dims: Vec<(u32, u32)> = Vec::new();
+    // Burn assets are prepared once the final canvas is known: Clear styles
+    // are generated with PlayRes equal to that canvas so typography and safe
+    // margins stay proportional after each source is normalised into it.
+    let mut pending_burns: Vec<(usize, PathBuf, SubtitleStyle)> = Vec::new();
+    for (i, info) in infos.iter().enumerate() {
+        let extras = job.extras.get(i).cloned().unwrap_or_default();
+        let Some((w, h)) = info.display_dimensions() else {
+            fail(format!("merge segment {} has no readable video dimensions: {}", i + 1, sources[i]));
+            return;
+        };
+        dims.push((w, h));
+        let (duration, frame_trim, audio_start, audio_end) = match extras.trim {
+            Some(t) => {
+                if t.start_frame > t.end_frame || !(t.duration_sec() > 0.0) {
+                    fail(format!("trim range is invalid for merge segment {}: start frame {} / end frame {}", i + 1, t.start_frame, t.end_frame));
+                    return;
+                }
+                (t.duration_sec(), Some((t.start_frame, t.end_frame)), t.start_sec, t.end_sec)
+            }
+            None => match info.duration.filter(|d| d.is_finite() && *d > 0.0) {
+                Some(d) => (d, None, 0.0, d),
+                None => {
+                    fail(format!("merge segment {} has no known positive duration: {}", i + 1, sources[i]));
+                    return;
+                }
+            },
+        };
+        if !duration.is_finite() || duration <= 0.0 {
+            fail(format!("merge segment {} is empty after trimming", i + 1));
+            return;
+        }
+        if extras.burn_in {
+            if extras.subtitles.len() != 1 || !crate::p0::burn_in_supported(&extras.subtitles[0]) {
+                fail(format!("burning subtitles for merge segment {} requires exactly one supported external subtitle file", i + 1));
+                return;
+            }
+            pending_burns.push((i, PathBuf::from(&extras.subtitles[0]), extras.subtitle_style));
+        } else if !extras.subtitles.is_empty() {
+            fail(format!("soft subtitle tracks are not supported on merged segments (segment {}); use burn-in pixels or remove the soft subtitles", i + 1));
+            return;
+        }
+        total_duration += duration;
+        segments.push(MergeSegment {
+            index: i,
+            has_audio: info.audio_streams > 0,
+            duration_sec: duration,
+            source_fps: info.fps,
+            pixel_format,
+            burn_filter: None,
+            frame_trim,
+            audio_start_sec: audio_start,
+            audio_end_sec: audio_end,
+        });
+    }
+    if !total_duration.is_finite() || total_duration <= 0.0 {
+        fail("merge has no positive total duration".into());
+        return;
+    }
+    let Some(canvas) = choose_merge_canvas(job.resolution, &dims) else {
+        fail("merge could not choose a common video canvas from the source dimensions".into());
+        return;
+    };
+    for (index, source, style) in pending_burns {
+        match prepare_burn_subtitle(&source, &task.work_dir, &format!("burn_{index}"), canvas, style) {
+            Ok(asset) => segments[index].burn_filter = Some(asset.filter),
+            Err(err) => {
+                fail(format!("cannot prepare subtitle for burning on merge segment {} ({err})", index + 1));
+                return;
+            }
+        }
+    }
+    let audio_out = output_has_audio(&segments);
+
+    // Target-size mode applies to the single merged deliverable as a whole,
+    // using the sum of kept segment durations and the final soundtrack policy.
+    let target_plan: Option<TargetSizePlan> = match job.target_size_mib {
+        Some(mib) => match plan_target_size(mib, total_duration, audio_out) {
+            Ok(plan) => Some(plan),
+            Err(msg) => {
+                fail(msg);
+                return;
+            }
+        },
+        None => None,
+    };
+    let graph = match merge_filtergraph(&segments, canvas, fps, audio_out) {
+        Ok(g) => g,
+        Err(msg) => {
+            fail(msg);
+            return;
+        }
+    };
+    let mut video_args = if let Some(plan) = target_plan {
+        let Some(backend) = backend_by_key(&job.backend_key) else {
+            fail(format!("target-size compression: unknown encoder backend {}", job.backend_key));
+            return;
+        };
+        let pass = if backend_runs_two_pass(backend.key) { Some(2) } else { None };
+        let a = target_video_args(backend, plan.video_kbps, pass);
+        if a.is_empty() {
+            fail(format!("target-size compression is not available for encoder {}", backend.key));
+            return;
+        }
+        a
+    } else {
+        strip_video_filter_args(&shared.video_args)
+    };
+    video_args.extend(color_tag_args(&first_color));
+
+    // Two-pass CPU target mode: analyse the exact same ordered, normalised,
+    // trimmed picture-only graph first. Statistics live in the private work
+    // directory and disappear with it.
+    if let Some(plan) = target_plan {
+        if let Some(backend) = backend_by_key(&job.backend_key).filter(|b| backend_runs_two_pass(b.key)) {
+            let mut first_args = target_video_args(backend, plan.video_kbps, Some(1));
+            first_args.extend(color_tag_args(&first_color));
+            let video_graph = match merge_filtergraph(&segments, canvas, fps, false) {
+                Ok(g) => g,
+                Err(msg) => {
+                    fail(msg);
+                    return;
+                }
+            };
+            let first_cmd = merge_analysis_command(&job.ffmpeg, sources, &video_graph, &first_args);
+            match run_simple_tracked(shared, &first_cmd, &task.work_dir, slot, Some(total_duration), ProgressSpan::TARGET_FIRST) {
+                Err(()) => {
+                    canceled(shared, &task);
+                    return;
+                }
+                Ok(Err(detail)) => {
+                    fail(format!("target-size analysis pass failed: {detail}"));
+                    return;
+                }
+                Ok(Ok(())) => {}
+            }
+            if shared.mode.load(Ordering::SeqCst) == MODE_STOP {
+                canceled(shared, &task);
+                return;
+            }
+            let stats_written = fs::read_dir(&task.work_dir)
+                .map(|entries| entries.flatten().any(|e| e.file_name().to_string_lossy().starts_with(PASSLOG_PREFIX)))
+                .unwrap_or(false);
+            if !stats_written {
+                fail("target-size analysis pass finished without writing encoder statistics; output was not published".into());
+                return;
+            }
+        }
+    }
+
+    let audio_quality = if target_plan.is_some() { TARGET_AUDIO_QUALITY } else { job.quality };
+    let audio_args = merge_audio_args(job.template, audio_quality);
+    let work_path = task.work_path.clone();
+    let args = merge_encode_command(&job.ffmpeg, sources, &graph, audio_out, &video_args, &audio_args, &work_path, job.template.container);
+    let span = if target_plan.is_some() { ProgressSpan::TARGET_SECOND } else { ProgressSpan::FULL };
+    match run_simple_tracked(shared, &args, &task.work_dir, slot, Some(total_duration), span) {
+        Err(()) => {
+            canceled(shared, &task);
+            return;
+        }
+        Ok(Err(detail)) => {
+            fail(format!("merge encode failed: {detail}"));
+            return;
+        }
+        Ok(Ok(())) => {}
+    }
+    if shared.mode.load(Ordering::SeqCst) == MODE_STOP {
+        canceled(shared, &task);
+        return;
+    }
+    let assembled_bytes = fs::metadata(&task.work_path).map(|m| m.len()).unwrap_or(0);
+    if assembled_bytes == 0 {
+        fail("merge finished without producing an output file".into());
+        return;
+    }
+    if let Some(plan) = target_plan {
+        if assembled_bytes > plan.target_bytes {
+            fail(format!(
+                "target-size check failed: merged output is {:.2} MB, above the requested {} MB cap (video aimed at {} kbps). Output was not published; a CPU encoder with two-pass mode tracks the target more closely.",
+                assembled_bytes as f64 / (1024.0 * 1024.0),
+                plan.target_mib,
+                plan.video_kbps
+            ));
+            return;
+        }
+    }
+    let _ = shared.tx.send(WorkerEvent::FileFinalizing { batch_id, idx: slot });
+
+    // Integrity gates on the real merged container before publish.
+    let Some(actual_frames) = checked_video_frames(shared, &task, &task.work_path) else { return };
+    let (expected_frames, conversion_tolerance) = expected_merge_frames(&segments, fps);
+    if actual_frames == 0 || (actual_frames as f64 - expected_frames).abs() > conversion_tolerance + 1.0 + 1e-9 {
+        fail(format!(
+            "frame check failed: normalized segments expected about {expected_frames:.0} frames (±{:.0}), merged output decoded {actual_frames}; output was not published",
+            conversion_tolerance + 1.0
+        ));
+        return;
+    }
+    if audio_out {
+        let Some(actual_samples) = checked_audio_samples(shared, &task, &task.work_path, 0) else { return };
+        let expected_samples = (total_duration * MERGE_SAMPLE_RATE as f64).round() as u64;
+        // Each independently trimmed segment can contribute a fraction of an
+        // audio frame at its boundary; a few thousand samples per segment is
+        // rounding, a missing track/segment is far larger and still caught.
+        let tolerance = 2048u64.saturating_mul(segments.len() as u64) + 2048;
+        if actual_samples.abs_diff(expected_samples) > tolerance {
+            fail(format!(
+                "audio check failed: merged output expected about {expected_samples} samples per channel (±{tolerance}), decoded {actual_samples}; output was not published"
+            ));
+            return;
+        }
+    }
+    if !first_color.is_empty() {
+        let output_color = match probe_video_color_tracked(shared, &task.work_path) {
+            Ok(Some(info)) => info,
+            Ok(None) => {
+                fail("colour fidelity check failed: the merged output exposed no video colour information; output was not published".into());
+                return;
+            }
+            Err(_) if shared.mode.load(Ordering::SeqCst) == MODE_STOP => {
+                canceled(shared, &task);
+                return;
+            }
+            Err(err) => {
+                fail(format!("colour fidelity check failed: {err}; output was not published"));
+                return;
+            }
+        };
+        let issues = color_fidelity_issues(&first_color, &output_color);
+        if !issues.is_empty() {
+            fail(format!("colour fidelity check failed: {}; the merged output could not preserve the first segment's colour/HDR properties and was not published", issues.join("; ")));
+            return;
+        }
+    }
+    match publish_or_rename(shared, &task, Path::new(&task.work_path), &task.final_path, job.template.extension()) {
+        Ok(actual_final) => {
+            let _ = fs::remove_dir_all(&task.work_dir);
+            emit_finished(shared, slot, FileOutcome::Done { final_path: actual_final });
+        }
+        Err(msg) => fail_task(shared, &task, FailKind::Replace(msg.clone()), msg),
+    }
+}
+
 /// Encode one file: probe, template audio once if present, video, lossless
 /// assembly and publish. A frozen child simply stops producing output; its blocking reader
 /// and wait calls resume where they were, so there is no special paused path.
@@ -991,13 +1363,38 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
             return;
         }
     }
-    for sub in &extras.subtitles {
-        if !crate::p0::subtitle_supported(sub, shared.job.template.container) {
-            let msg = format!("subtitle is not supported by the target container: {sub}");
+    let burn_in = extras.burn_in;
+    if burn_in {
+        // Hard subtitles are pixels in the re-encoded picture. There is no
+        // soft track to fall back to: any path that copies compressed video
+        // or produces no picture is refused loudly instead of being ignored.
+        if content == OutputContent::AudioOnly || remux_only || copy_video {
+            let msg = "burning subtitles into the picture requires video re-encoding; it cannot be combined with audio-only, remux-only or the copy-video-stream fast path. Nothing was published".to_string();
             fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
             return;
         }
+        if extras.subtitles.len() != 1 {
+            let msg = format!("burning subtitles requires exactly one selected external subtitle file, found {}; nothing was published", extras.subtitles.len());
+            fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
+            return;
+        }
+        if !crate::p0::burn_in_supported(&extras.subtitles[0]) {
+            let msg = format!("subtitle format cannot be burned into the picture: {}", extras.subtitles[0]);
+            fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
+            return;
+        }
+    } else {
+        for sub in &extras.subtitles {
+            if !crate::p0::subtitle_supported(sub, shared.job.template.container) {
+                let msg = format!("subtitle is not supported by the target container: {sub}");
+                fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
+                return;
+            }
+        }
     }
+    // In burn mode the external subtitle becomes pixels, never a subtitle
+    // track; soft mode keeps every selected file as its own track.
+    let soft_subtitles: &[String] = if burn_in { &[] } else { &extras.subtitles };
     if copy_video {
         if extras.trim.is_some() {
             let msg = "copy video stream only handles whole files; it cannot trim compressed video without re-encoding. Turn off “copy video stream only (fast)” to trim this file.".to_string();
@@ -1138,13 +1535,40 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
 
     // ---------------------------------------------------------- audio once
     let encode_audio_here = matches!(content, OutputContent::FullVideo | OutputContent::Separate) && !audio_absent;
+    // Target-size mode turns the requested size into a video bitrate before
+    // any heavy encoder starts. A budget that cannot hold the reserved
+    // soundtrack plus a minimally useful picture fails immediately and clearly,
+    // and an unknown duration is never guessed at.
+    let target_plan: Option<TargetSizePlan> = match shared.job.target_size_mib {
+        Some(mib) => {
+            let seconds = match extras.trim { Some(t) => t.duration_sec(), None => total.unwrap_or(0.0) };
+            match plan_target_size(mib, seconds, encode_audio_here) {
+                Ok(plan) => Some(plan),
+                Err(msg) => {
+                    fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
+                    return;
+                }
+            }
+        }
+        None => None,
+    };
     if encode_audio_here {
         let (ss, dur) = match extras.trim { Some(t) => (Some(t.start_sec), Some(t.duration_sec())), None => (None, None) };
         let audio_out = audio_path.to_string_lossy().into_owned();
-        let args = if copy_video {
-            audio_command_processed_reporting(&shared.job.ffmpeg, &task.source, audio, shared.job.quality, ss, dur, loudness, source_sample_rate, &audio_out)
+        // Same-codec fidelity: when the template already asks for the source's
+        // codec and nothing processes the samples (no frame-exact trim, no
+        // loudness levelling), pass the compressed packets straight through.
+        // Any processing, or a codec mismatch, still uses the real encoder.
+        // Target-size mode always re-encodes at its budgeted bitrate so the
+        // reserved audio budget matches what is actually written.
+        let audio_copy = target_plan.is_none() && extras.trim.is_none() && !loudness && audio.matches_source_codec(source_audio_codec.as_deref());
+        let audio_quality = if target_plan.is_some() { TARGET_AUDIO_QUALITY } else { shared.job.quality };
+        let args = if audio_copy {
+            audio_copy_command(&shared.job.ffmpeg, &task.source, audio, &audio_out)
+        } else if copy_video {
+            audio_command_processed_reporting(&shared.job.ffmpeg, &task.source, audio, audio_quality, ss, dur, loudness, source_sample_rate, &audio_out)
         } else {
-            audio_command_processed(&shared.job.ffmpeg, &task.source, audio, shared.job.quality, ss, dur, loudness, source_sample_rate, &audio_out)
+            audio_command_processed(&shared.job.ffmpeg, &task.source, audio, audio_quality, ss, dur, loudness, source_sample_rate, &audio_out)
         };
         if copy_video {
             // The picture is not being encoded, so report the muxed template
@@ -1229,6 +1653,71 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
         let _ = shared.tx.send(WorkerEvent::FileFinalizing { batch_id, idx: slot });
     } else {
     // ------------------------------------------------------ video encode
+    // Probe the source's real frame colour properties before encoding. They
+    // are stated explicitly on the encoder command and checked again on the
+    // assembled deliverable per backend, instead of assuming every encoder
+    // forwards HDR/colour metadata faithfully.
+    let source_color = match probe_video_color_tracked(shared, &task.source) {
+        Ok(info) => info.unwrap_or_default(),
+        Err(_) if shared.mode.load(Ordering::SeqCst) == MODE_STOP => {
+            canceled(shared, &task);
+            return;
+        }
+        Err(_) => VideoColorInfo::default(),
+    };
+    // Target-size mode replaces the quality tier with rate control aimed at
+    // the computed video bitrate. CPU encoders really analyse the picture in
+    // pass one (including the same trim/burn/scale filters); hardware
+    // encoders are single-pass VBR with a two-second spike cap. The original
+    // shared quality arguments are never mutated or consulted in this mode.
+    let mut per_file_video_args = if let Some(plan) = target_plan {
+        let Some(backend) = backend_by_key(&shared.job.backend_key) else {
+            let msg = format!("target-size compression: unknown encoder backend {}", shared.job.backend_key);
+            fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
+            return;
+        };
+        let pass = if backend_runs_two_pass(backend.key) { Some(2) } else { None };
+        let mut a = target_video_args(backend, plan.video_kbps, pass);
+        if a.is_empty() {
+            let msg = format!("target-size compression is not available for encoder {}", backend.key);
+            fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
+            return;
+        }
+        if let Some(vf) = scale_filter(shared.job.resolution) {
+            a.push("-vf".into());
+            a.push(vf);
+        }
+        a
+    } else {
+        shared.video_args.clone()
+    };
+    per_file_video_args.extend(color_tag_args(&source_color));
+    // Hard subtitles: copy the chosen external subtitle beside the private
+    // work files under a simple ASCII name, then render it with libass as one
+    // more video filter. The relative filename keeps filter escaping out of
+    // the command entirely; the encode runs with work_dir as its cwd.
+    let burn_filter: Option<String> = if let Some(sub) = extras.burn_subtitle() {
+        // Clear typography is derived from the frame the encoder receives,
+        // after the existing shrink-only resolution preset. Authored ASS/SSA
+        // stays untouched unless Unified was explicitly selected.
+        let source_frame = info.as_ref().and_then(|m| m.display_dimensions()).unwrap_or((1920, 1080));
+        let frame = effective_burn_frame(shared.job.resolution, source_frame);
+        match prepare_burn_subtitle(Path::new(sub), &task.work_dir, "burn", frame, extras.subtitle_style) {
+            Ok(asset) => Some(asset.filter),
+            Err(err) => {
+                let msg = format!("cannot prepare subtitle for burning ({err}); nothing was published");
+                fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
+                return;
+            }
+        }
+    } else {
+        None
+    };
+    let filtered_video_args = if extras.trim.is_some() || burn_filter.is_some() {
+        with_frame_filters(&per_file_video_args, extras.trim, burn_filter.as_deref())
+    } else {
+        per_file_video_args
+    };
     let run_name = "run_000";
     let run_dir = task.work_dir.join(run_name);
     if let Err(err) = fs::create_dir_all(&run_dir) {
@@ -1245,15 +1734,58 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
         let (_, ext) = shared.job.template.video.segment_format();
         format!("trim{ext}")
     });
-    let args = if let Some(t) = extras.trim {
+    // Analysis pass for two-pass CPU rate control. It is a real tracked child
+    // in the private work folder: Pause freezes it and Stop terminates it just
+    // like the delivery pass. It maps the same frames through the same filters
+    // and writes only encoder statistics, never a deliverable or audio.
+    if let Some(plan) = target_plan {
+        if let Some(backend) = backend_by_key(&shared.job.backend_key).filter(|b| backend_runs_two_pass(b.key)) {
+            let mut first_args = target_video_args(backend, plan.video_kbps, Some(1));
+            if let Some(vf) = scale_filter(shared.job.resolution) {
+                first_args.push("-vf".into());
+                first_args.push(vf);
+            }
+            first_args.extend(color_tag_args(&source_color));
+            let first_filtered = if extras.trim.is_some() || burn_filter.is_some() {
+                with_frame_filters(&first_args, extras.trim, burn_filter.as_deref())
+            } else {
+                first_args
+            };
+            let first_cmd = target_first_pass_command(&shared.job.ffmpeg, &task.source, &first_filtered);
+            match run_simple_tracked(shared, &first_cmd, &task.work_dir, slot, video_total, ProgressSpan::TARGET_FIRST) {
+                Err(()) => { canceled(shared, &task); return; }
+                Ok(Err(detail)) => {
+                    let msg = format!("target-size analysis pass failed: {detail}");
+                    fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
+                    return;
+                }
+                Ok(Ok(())) => {}
+            }
+            if shared.mode.load(Ordering::SeqCst) == MODE_STOP {
+                canceled(shared, &task);
+                return;
+            }
+            // The delivery pass needs the statistics the analysis pass wrote.
+            // Their absence means two-pass would silently degrade or fail
+            // mid-encode, so report it now with the stage that was missing.
+            let stats_written = fs::read_dir(&task.work_dir)
+                .map(|entries| entries.flatten().any(|e| e.file_name().to_string_lossy().starts_with(PASSLOG_PREFIX)))
+                .unwrap_or(false);
+            if !stats_written {
+                let msg = "target-size analysis pass finished without writing encoder statistics; output was not published".to_string();
+                fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
+                return;
+            }
+        }
+    }
+    let args = if extras.trim.is_some() {
         let trim_path = task.work_dir.join(trim_name.as_ref().unwrap());
-        let trimmed_args = with_frame_trim(&shared.video_args, t);
-        video_trim_command_for(&shared.job.ffmpeg, &task.source, &trimmed_args, &trim_path.to_string_lossy(), shared.job.template.video)
+        video_trim_command_for(&shared.job.ffmpeg, &task.source, &filtered_video_args, &trim_path.to_string_lossy(), shared.job.template.video)
     } else {
         video_run_command_for(
             &shared.job.ffmpeg,
             &task.source,
-            &shared.video_args,
+            &filtered_video_args,
             None,
             &run_dir.to_string_lossy(),
             &list_path.to_string_lossy(),
@@ -1304,7 +1836,14 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
                         let pct = match video_total {
                             Some(t) if t > 0.0 => {
                                 let raw = (position / t * 100.0).clamp(0.0, 100.0);
-                                Some(if content == OutputContent::Separate { separate_video_span().map(raw) } else { ProgressSpan::FULL.map(raw) })
+                                let span = if target_plan.is_some() {
+                                    ProgressSpan::TARGET_SECOND
+                                } else if content == OutputContent::Separate {
+                                    separate_video_span()
+                                } else {
+                                    ProgressSpan::FULL
+                                };
+                                Some(span.map(raw))
                             }
                             _ => None,
                         };
@@ -1419,14 +1958,18 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
     }
     let _ = fs::remove_file(&task.work_path);
     let audio_for_output = if encode_audio_here { Some(audio_path.to_string_lossy().into_owned()) } else { None };
-    let args = finalize_command_with_subtitles(
+    let args = finalize_command_with_provenance(
         &shared.job.ffmpeg,
         &concat_path.to_string_lossy(),
         audio_for_output.as_deref(),
-        &extras.subtitles,
+        soft_subtitles,
         &task.work_path,
         shared.job.template.container,
+        Some(&task.source),
+        extras.trim.is_none(),
     );
+    // `soft_subtitles` is empty in burn mode (the subtitle is already pixels);
+    // in soft mode it is every selected external file, unchanged from P0.
     let mut cmd = command_with_no_window(&args[0]);
     cmd.args(&args[1..]);
     cmd.current_dir(&task.work_dir);
@@ -1459,6 +2002,23 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
         let detail = errs.join("\n").trim().to_string();
         fail_task(shared, &task, FailKind::Exit(code), detail);
         return;
+    }
+    // Target-size delivery gate: the final assembled container (video +
+    // audio + muxing overhead, not merely the video elementary stream) must
+    // fit the requested number of MiB. Rate control is an aim, not proof;
+    // an overshoot fails loudly and is never published as if it met the cap.
+    if let Some(plan) = target_plan {
+        let actual_bytes = fs::metadata(&task.work_path).map(|m| m.len()).unwrap_or(0);
+        if actual_bytes > plan.target_bytes {
+            let msg = format!(
+                "target-size check failed: assembled output is {:.2} MB, above the requested {} MB cap (video aimed at {} kbps). Output was not published; a CPU encoder with two-pass mode tracks the target more closely.",
+                actual_bytes as f64 / (1024.0 * 1024.0),
+                plan.target_mib,
+                plan.video_kbps
+            );
+            fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
+            return;
+        }
     }
     // Re-open the assembled deliverable before it can be published. Stream
     // copy assembly is normally frame-exact, but only decoding the final
@@ -1501,6 +2061,39 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
                 return;
             }
             None => return,
+        }
+    }
+    // Colour/HDR fidelity gate, per backend: the final assembled container
+    // must still declare every colour property the source declared, and an
+    // HDR transfer must not have been reduced to an 8-bit picture. A backend
+    // that cannot preserve them fails loudly instead of publishing a file
+    // that only looks like HDR.
+    if !source_color.is_empty() {
+        let output_color = match probe_video_color_tracked(shared, &task.work_path) {
+            Ok(Some(info)) => info,
+            Ok(None) => {
+                let msg = "colour fidelity check failed: the assembled output exposed no video colour information; output was not published".to_string();
+                fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
+                return;
+            }
+            Err(_) if shared.mode.load(Ordering::SeqCst) == MODE_STOP => {
+                canceled(shared, &task);
+                return;
+            }
+            Err(err) => {
+                let msg = format!("colour fidelity check failed: {err}; output was not published");
+                fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
+                return;
+            }
+        };
+        let issues = color_fidelity_issues(&source_color, &output_color);
+        if !issues.is_empty() {
+            let msg = format!(
+                "colour fidelity check failed: {}; the chosen encoder could not preserve the source HDR/colour tags and output was not published",
+                issues.join("; ")
+            );
+            fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
+            return;
         }
     }
 

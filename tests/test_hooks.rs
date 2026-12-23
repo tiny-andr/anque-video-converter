@@ -3623,3 +3623,51 @@ fn real_task_preflight_failure_does_not_block_the_next_task_and_reports_friendly
     assert_eq!(error_code(&r), "no_tasks_checked");
     assert_eq!(guard.shutdown(), 0);
 }
+
+#[test]
+#[ignore]
+fn real_merge_task_publishes_one_normalized_ordered_output() {
+    let ff = ffmpeg_path();
+    let fixture = fixture_with_ffmpeg("real_merge");
+    let src_dir = fixture.root.join("src");
+    let out_dir = fixture.output_root.join("merged-out");
+    std::fs::create_dir_all(&src_dir).unwrap();
+    let a = src_dir.join("first.mp4");
+    let b = src_dir.join("second.mp4");
+    make_av_clip(&ff, &a, 1.0, "160x90", 24, true);
+    make_av_clip(&ff, &b, 1.0, "160x90", 24, true);
+    let guard = ServerGuard::new(fixture.spawn());
+    let port = guard.port();
+    ok_json(&post_action(port, &fixture.token, json!({
+        "action": "tasks.enqueue",
+        "paths": [a.to_string_lossy(), b.to_string_lossy()],
+        "params": {"template": "h264-mp4", "backend": "h264_cpu", "quality": "medium", "output_dir": out_dir.to_string_lossy(), "merge_sequence": true, "loudness": true, "output_content": "audio_only"}
+    })));
+    let state = state_of(port, &fixture.token);
+    assert_eq!(state["tasks"][0]["kind"], json!("merge"));
+    assert_eq!(state["tasks"][0]["params"]["merge_sequence"], json!(true));
+    assert_eq!(state["tasks"][0]["params"]["output_content"], json!("full_video"), "merge normalizes to one full-video deliverable");
+    assert_eq!(state["tasks"][0]["params"]["loudness"], json!(false));
+    let mut after = 0u64;
+    let started = ok_json(&post_action(port, &fixture.token, json!({"action": "start"})));
+    assert_eq!(started["lifecycle"], json!("lifecycle_running"));
+    assert_eq!(state_of(port, &fixture.token)["run"]["files"].as_array().unwrap().len(), 1, "one outcome for the merged film");
+    let events = wait_for_event(port, &fixture.token, &mut after, "run_finished", Duration::from_secs(180));
+    let started_events: Vec<&Value> = events.iter().filter(|e| e["type"] == json!("task_started")).collect();
+    assert_eq!(started_events.len(), 1, "{events:?}");
+    assert_eq!(started_events[0]["kind"], json!("merge"));
+    assert_eq!(started_events[0]["total"], json!(1));
+    let finished = events.iter().filter(|e| e["type"] == json!("task_finished")).collect::<Vec<_>>();
+    assert_eq!(finished.len(), 1, "{events:?}");
+    assert_eq!(finished[0]["task_id"], json!(1));
+    let state = state_of(port, &fixture.token);
+    let files: Vec<_> = std::fs::read_dir(&out_dir).unwrap().flatten().filter(|e| e.path().is_file()).collect();
+    assert_eq!(files.len(), 1, "exactly one merged deliverable: {files:?}");
+    let out = files[0].path();
+    let frames = anque_video_converter::ffmpeg::count_video_frames(&ff, &out.to_string_lossy()).unwrap();
+    assert_eq!(frames, 48, "two 1 s @24 fps clips merge to 48 normalized frames");
+    let samples = anque_video_converter::ffmpeg::count_audio_samples(&ff, &out.to_string_lossy()).unwrap();
+    assert!(samples.abs_diff(96_000) <= 4096, "about two seconds of audio, got {samples}");
+    assert_work_cleaned(&out_dir);
+    assert_eq!(guard.shutdown(), 0);
+}

@@ -139,6 +139,8 @@ struct SessionStash {
     output_dir: String,
     template: &'static OutputTemplate,
     quality: Quality,
+    target_size_mb: Option<u32>,
+    merge_sequence: bool,
     prores_profile: ProResProfile,
     resolution: Resolution,
     file_name_mode: FileNameMode,
@@ -382,6 +384,8 @@ fn extras_json(extras: &TaskExtras) -> Value {
         "trim": trim,
         "subtitles": extras.subtitles,
         "removed_subtitles": extras.removed_subtitles,
+        "burn_in": extras.burn_in,
+        "subtitle_style": extras.subtitle_style.key(),
     })
 }
 
@@ -498,6 +502,8 @@ pub struct HeadlessSession {
     output_dir: String,
     template: &'static OutputTemplate,
     quality: Quality,
+    target_size_mb: Option<u32>,
+    merge_sequence: bool,
     prores_profile: ProResProfile,
     resolution: Resolution,
     file_name_mode: FileNameMode,
@@ -549,6 +555,8 @@ impl HeadlessSession {
             // A fresh process starts a fresh default task draft; only
             // long-lived preferences come from the saved settings file.
             quality: Quality::DEFAULT,
+            target_size_mb: None,
+            merge_sequence: false,
             prores_profile: ProResProfile::DEFAULT,
             resolution: Resolution::DEFAULT,
             file_name_mode: FileNameMode::DEFAULT,
@@ -723,9 +731,14 @@ impl HeadlessSession {
             template,
             backend_key,
             quality: self.quality,
+            target_size_mib: self.target_size_mb.map(|m| m as u64),
+            merge_sequence: self.merge_sequence,
             prores_profile: self.prores_profile,
             resolution: self.resolution,
             file_name_mode: self.file_name_mode,
+            // The headless surface does not expose the draft's custom text
+            // yet; Custom derives its default from the first source there.
+            custom_name: String::new(),
             output_dir: self.output_dir.clone(),
             output_content: self.output_content,
             audio_format: self.audio_format,
@@ -739,6 +752,8 @@ impl HeadlessSession {
     fn apply_task_params(&mut self, p: &TaskParams) {
         self.template = p.template;
         self.quality = p.quality;
+        self.target_size_mb = p.targets_size().map(|m| m.min(u32::MAX as u64) as u32);
+        self.merge_sequence = p.merge_sequence;
         self.prores_profile = p.prores_profile;
         self.resolution = p.resolution;
         self.file_name_mode = p.file_name_mode;
@@ -768,6 +783,8 @@ impl HeadlessSession {
             "remux_only": p.remux_only,
             "loudness": p.loudness,
             "copy_video_stream": p.copy_video_stream,
+            "target_size_mib": p.targets_size(),
+            "merge_sequence": p.merge_sequence,
             "video_stream_copied": p.copies_video_stream(),
             "video_encoding_active": p.uses_video_encoder(),
         })
@@ -894,6 +911,8 @@ impl HeadlessSession {
             "video_codec": self.template.video.key(),
             "backend": self.selected_backend,
             "quality": self.quality.key(),
+            "target_size_mib": self.target_size_mb,
+            "merge_sequence": self.merge_sequence,
             "prores_profile": self.prores_profile.key(),
             "resolution": self.resolution.key(),
             "file_name_mode": self.file_name_mode.key(),
@@ -1186,6 +1205,8 @@ impl HeadlessSession {
             backend_key: backend_key.to_string(),
             template,
             quality,
+            target_size_mib: self.target_size_mb.map(|m| m as u64).filter(|_| matches!(output_content, OutputContent::FullVideo | OutputContent::VideoOnly) && !remux_only && backend_by_key(backend_key).map(|b| b.video != crate::formats::VideoCodec::ProRes).unwrap_or(false)),
+            merge: false,
             prores_profile,
             resolution,
             file_name_mode: plan.file_name_mode,
@@ -1453,6 +1474,8 @@ impl HeadlessSession {
             output_dir: self.output_dir.clone(),
             template: self.template,
             quality: self.quality,
+            target_size_mb: self.target_size_mb,
+            merge_sequence: self.merge_sequence,
             prores_profile: self.prores_profile,
             resolution: self.resolution,
             file_name_mode: self.file_name_mode,
@@ -1471,6 +1494,8 @@ impl HeadlessSession {
         self.output_dir = stash.output_dir;
         self.template = stash.template;
         self.quality = stash.quality;
+        self.target_size_mb = stash.target_size_mb;
+        self.merge_sequence = stash.merge_sequence;
         self.prores_profile = stash.prores_profile;
         self.resolution = stash.resolution;
         self.file_name_mode = stash.file_name_mode;
@@ -1492,6 +1517,8 @@ impl HeadlessSession {
                 "template",
                 "backend",
                 "quality",
+                "target_size_mib",
+                "merge_sequence",
                 "prores_profile",
                 "resolution",
                 "file_name_mode",
@@ -1522,6 +1549,20 @@ impl HeadlessSession {
         if let Some(v) = obj.get("quality") {
             let key = v.as_str().ok_or_else(|| ApiError::invalid_argument("quality must be a string"))?;
             p.quality = Quality::from_key(key).ok_or_else(|| ApiError::invalid_argument("unknown quality"))?;
+        }
+        if let Some(v) = obj.get("target_size_mib") {
+            if v.is_null() {
+                p.target_size_mib = None;
+            } else {
+                let mib = v
+                    .as_u64()
+                    .filter(|m| *m > 0)
+                    .ok_or_else(|| ApiError::invalid_argument("target_size_mib must be a positive integer or null"))?;
+                p.target_size_mib = Some(mib);
+            }
+        }
+        if let Some(v) = obj.get("merge_sequence") {
+            p.merge_sequence = v.as_bool().ok_or_else(|| ApiError::invalid_argument("merge_sequence must be a boolean"))?;
         }
         if let Some(v) = obj.get("prores_profile") {
             let key = v.as_str().ok_or_else(|| ApiError::invalid_argument("prores_profile must be a string"))?;
@@ -1556,14 +1597,21 @@ impl HeadlessSession {
         if let Some(v) = obj.get("copy_video_stream") {
             p.copy_video_stream = v.as_bool().ok_or_else(|| ApiError::invalid_argument("copy_video_stream must be a boolean"))?;
         }
-        Ok(p.normalized())
+        let requested_target = p.target_size_mib;
+        let normalized = p.normalized();
+        if requested_target.is_some() && normalized.target_size_mib.is_none() {
+            return Err(ApiError::invalid_argument(
+                "target_size_mib is only supported for full-video or video-only lossy video re-encoding (not remux, audio-only, Separate or ProRes)",
+            ));
+        }
+        Ok(normalized)
     }
 
     fn apply_extras_json(&self, path: &str, extras: &mut TaskExtras, value: &Value) -> Result<(), ApiError> {
         let obj = value
             .as_object()
             .ok_or_else(|| ApiError::invalid_argument("extras entry must be an object"))?;
-        check_keys(obj, &["trim", "subtitles", "removed_subtitles"])?;
+        check_keys(obj, &["trim", "subtitles", "removed_subtitles", "burn_in", "subtitle_style"])?;
         if let Some(v) = obj.get("trim") {
             if v.is_null() {
                 extras.trim = None;
@@ -1656,6 +1704,18 @@ impl HeadlessSession {
             ordinals.sort_unstable();
             ordinals.dedup();
             extras.removed_subtitles = ordinals;
+        }
+        if let Some(v) = obj.get("burn_in") {
+            extras.burn_in = v
+                .as_bool()
+                .ok_or_else(|| ApiError::invalid_argument("burn_in must be a boolean"))?;
+        }
+        if let Some(v) = obj.get("subtitle_style") {
+            let key = v
+                .as_str()
+                .ok_or_else(|| ApiError::invalid_argument("subtitle_style must be \"auto\" or \"unified\""))?;
+            extras.subtitle_style = crate::subtitle_style::SubtitleStyle::from_key(key)
+                .ok_or_else(|| ApiError::invalid_argument("subtitle_style must be \"auto\" or \"unified\""))?;
         }
         let _ = path;
         Ok(())
@@ -1958,6 +2018,26 @@ impl HeadlessSession {
                 FailureReason::SubtitleUnsupported,
                 format!("subtitle is not supported by the target container: {file} / {subtitle} -> {target}"),
             ),
+            PrepareError::BurnNeedsVideoReencode(file) => (
+                FailureReason::InvalidCombination,
+                format!("burning subtitles into the picture requires video re-encoding; audio-only, remux-only and the copy-video-stream fast path cannot burn subtitles: {file}"),
+            ),
+            PrepareError::BurnNeedsSingleSubtitle(file) => (
+                FailureReason::InvalidCombination,
+                format!("burning subtitles requires exactly one selected external subtitle file: {file}"),
+            ),
+            PrepareError::BurnSubtitleUnsupported { file, subtitle } => (
+                FailureReason::SubtitleUnsupported,
+                format!("subtitle format cannot be burned into the picture: {file} / {subtitle}"),
+            ),
+            PrepareError::MergeNeedsTwoSegments => (
+                FailureReason::InvalidCombination,
+                "a merge needs at least two clips in playback order".to_string(),
+            ),
+            PrepareError::MergeSoftSubtitlesUnsupported { file } => (
+                FailureReason::SubtitleUnsupported,
+                format!("soft subtitle tracks cannot be included in a merge: {file}. Burn them into the picture or remove them before merging."),
+            ),
         }
     }
 
@@ -2207,6 +2287,13 @@ impl HeadlessSession {
                 if family_changed {
                     self.selected_backend = None;
                 }
+                // Target-size mode exists only for lossy video re-encoding;
+                // switching to ProRes drops it exactly like the GUI does.
+                let mut probe = self.current_task_params();
+                probe.target_size_mib = self.target_size_mb.map(|m| m as u64);
+                if probe.normalized().targets_size().is_none() {
+                    self.target_size_mb = None;
+                }
                 self.refresh_planned();
                 self.persist();
                 self.log_event(format!("Template: {}", template.id), "accent");
@@ -2269,6 +2356,7 @@ impl HeadlessSession {
                 check_keys(obj, &["quality"])?;
                 let quality = Quality::from_key(req_str(obj, "quality")?).ok_or_else(|| ApiError::invalid_argument("unknown quality"))?;
                 self.quality = quality;
+                self.target_size_mb = None;
                 self.persist();
                 self.log_event(format!("Quality: {}", quality.key()), "normal");
                 json!({"quality": quality.key()})
@@ -2380,6 +2468,9 @@ impl HeadlessSession {
                 let content = OutputContent::from_key(req_str(obj, "content")?)
                     .ok_or_else(|| ApiError::invalid_argument("unknown output content"))?;
                 self.output_content = content;
+                if !matches!(content, OutputContent::FullVideo | OutputContent::VideoOnly) {
+                    self.target_size_mb = None;
+                }
                 if content != OutputContent::FullVideo {
                     self.remux_only = false;
                 }
@@ -2407,6 +2498,7 @@ impl HeadlessSession {
                     self.output_content = OutputContent::FullVideo;
                     self.loudness = false;
                     self.remux_only = true;
+                    self.target_size_mb = None;
                     let line = tf(self.language, "log_remux_on", &[]);
                     self.log_event(line, "accent");
                 } else {
@@ -2446,6 +2538,38 @@ impl HeadlessSession {
                     "video_stream_copied": self.output_content == OutputContent::Separate && self.copy_video_stream,
                     "video_encoding_active": !(self.output_content == OutputContent::Separate && self.copy_video_stream) && !self.remux_only && self.output_content != OutputContent::AudioOnly,
                 })
+            }
+            "set_target_size" => {
+                check_keys(obj, &["size_mib"])?;
+                let value = obj
+                    .get("size_mib")
+                    .ok_or_else(|| ApiError::invalid_argument("size_mib is required (positive integer or null)"))?;
+                if value.is_null() {
+                    self.target_size_mb = None;
+                    self.persist();
+                    json!({"target_size_mib": null, "target_mode": false})
+                } else {
+                    let mib = value
+                        .as_u64()
+                        .filter(|m| *m > 0 && *m <= u32::MAX as u64)
+                        .ok_or_else(|| ApiError::invalid_argument("size_mib must be a positive integer or null"))?;
+                    let mut probe = self.current_task_params();
+                    probe.target_size_mib = Some(mib);
+                    if !probe.normalized().targets_size().is_some() {
+                        return Err(ApiError::conflict(
+                            "target_size_unsupported",
+                            "target-size mode only applies to full-video or video-only lossy video re-encoding (not remux, audio-only, Separate or ProRes)",
+                        ));
+                    }
+                    let entered = self.target_size_mb.is_none();
+                    self.target_size_mb = Some(mib as u32);
+                    self.persist();
+                    if entered {
+                        let line = tf(self.language, "target_size_on_log", &[("size", &mib.to_string())]);
+                        self.log_event(line, "accent");
+                    }
+                    json!({"target_size_mib": mib, "target_mode": true})
+                }
             }
             "set_loudness" => {
                 check_keys(obj, &["enabled"])?;
@@ -2684,6 +2808,41 @@ impl HeadlessSession {
                 ordinals.dedup();
                 self.extras.entry(id).or_default().removed_subtitles = ordinals.clone();
                 json!({"id": id, "removed_subtitles": ordinals})
+            }
+            "set_subtitle_burn" => {
+                if self.draft_locked() {
+                    return Err(ApiError::conflict("batch_busy", "a batch is currently active"));
+                }
+                check_keys(obj, &["id", "enabled"])?;
+                let id = req_u64(obj, "id")?;
+                let enabled = obj
+                    .get("enabled")
+                    .and_then(|v| v.as_bool())
+                    .ok_or_else(|| ApiError::invalid_argument("enabled must be a boolean"))?;
+                self.require_pending_id(id)?;
+                if enabled {
+                    let draft_encodes_video = !self.remux_only
+                        && self.output_content != OutputContent::AudioOnly
+                        && !(self.output_content == OutputContent::Separate && self.copy_video_stream);
+                    if !draft_encodes_video {
+                        return Err(ApiError::conflict(
+                            "burn_needs_video_reencode",
+                            "burning subtitles requires video re-encoding; audio-only, remux-only and the copy-video-stream fast path cannot burn subtitles",
+                        ));
+                    }
+                    let one = self
+                        .extras
+                        .get(&id)
+                        .map(|e| e.subtitles.len() == 1 && crate::p0::burn_in_supported(&e.subtitles[0]))
+                        .unwrap_or(false);
+                    if !one {
+                        return Err(ApiError::invalid_argument(
+                            "burning subtitles requires exactly one selected external subtitle file (srt, ass, ssa or vtt)",
+                        ));
+                    }
+                }
+                self.extras.entry(id).or_default().burn_in = enabled;
+                json!({"id": id, "burn_in": enabled})
             }
             "probe_clip" => {
                 if self.draft_locked() {

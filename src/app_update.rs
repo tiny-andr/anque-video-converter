@@ -188,16 +188,20 @@ impl ConverterApp {
 
     fn poll_update(&mut self, ctx: &egui::Context) {
         let mut events = Vec::new();
+        let mut disconnected = false;
         if let Some(rx) = &self.update_rx {
             loop {
                 match rx.try_recv() {
                     Ok(ev) => events.push(ev),
                     Err(mpsc::TryRecvError::Empty) => break,
-                    Err(mpsc::TryRecvError::Disconnected) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        disconnected = true;
+                        break;
+                    }
                 }
             }
         }
-        if events.is_empty() {
+        if events.is_empty() && !disconnected {
             return;
         }
         for ev in events {
@@ -247,6 +251,23 @@ impl ConverterApp {
                     self.update_failure = Some(UpdateFailure { stage, version: version.map(|v| v.to_string()), detail: error.to_string() });
                     self.update_phase = if self.update_manifest.is_some() { UpdatePhase::Available } else { UpdatePhase::Idle };
                 }
+            }
+        }
+        // A worker can vanish without sending a terminal event (for example a
+        // panic while resolving a network path). If no queued event settled
+        // the phase, never leave it latched to Checking/Downloading forever.
+        if disconnected && self.update_rx.is_some() {
+            self.update_rx = None;
+            if matches!(self.update_phase, UpdatePhase::Checking) {
+                self.update_check_error = Some("update check stopped unexpectedly".to_string());
+                self.update_phase = UpdatePhase::Idle;
+            } else if self.is_updating() {
+                self.update_failure = Some(UpdateFailure {
+                    stage: UpdateStage::Download,
+                    version: None,
+                    detail: "update worker stopped unexpectedly".to_string(),
+                });
+                self.update_phase = if self.update_manifest.is_some() { UpdatePhase::Available } else { UpdatePhase::Idle };
             }
         }
         ctx.request_repaint();

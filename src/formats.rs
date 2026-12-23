@@ -53,16 +53,21 @@ impl Quality {
 pub enum FileNameMode {
     Original,
     RandomSuffix,
+    /// One literal, user-edited main name for this task draft. Empty means
+    /// "derive from the first input"; the value is snapshotted with the task
+    /// but is never written to remembered settings.
+    Custom,
 }
 
 impl FileNameMode {
-    pub const ALL: [FileNameMode; 2] = [FileNameMode::Original, FileNameMode::RandomSuffix];
+    pub const ALL: [FileNameMode; 3] = [FileNameMode::Original, FileNameMode::RandomSuffix, FileNameMode::Custom];
     pub const DEFAULT: FileNameMode = FileNameMode::Original;
 
     pub fn key(self) -> &'static str {
         match self {
             FileNameMode::Original => "original",
             FileNameMode::RandomSuffix => "random_suffix",
+            FileNameMode::Custom => "custom",
         }
     }
 
@@ -70,6 +75,7 @@ impl FileNameMode {
         match key {
             "original" => Some(FileNameMode::Original),
             "random_suffix" => Some(FileNameMode::RandomSuffix),
+            "custom" => Some(FileNameMode::Custom),
             _ => None,
         }
     }
@@ -78,6 +84,7 @@ impl FileNameMode {
         match self {
             FileNameMode::Original => "file_name_original",
             FileNameMode::RandomSuffix => "file_name_random_suffix",
+            FileNameMode::Custom => "file_name_custom",
         }
     }
 }
@@ -313,6 +320,18 @@ impl AudioCodec {
             AudioCodec::Aac => "AAC",
             AudioCodec::Opus => "Opus",
             AudioCodec::PcmS24le => "PCM 24-bit",
+        }
+    }
+
+    /// Whether the template's soundtrack codec is already exactly what the
+    /// source's first audio stream carries, so the packets can be stream-copied
+    /// instead of decoded and encoded a second time.
+    pub fn matches_source_codec(self, source_codec: Option<&str>) -> bool {
+        match (self, source_codec.map(|s| s.to_ascii_lowercase()).as_deref()) {
+            (AudioCodec::Aac, Some("aac")) => true,
+            (AudioCodec::Opus, Some("opus")) => true,
+            (AudioCodec::PcmS24le, Some("pcm_s24le")) => true,
+            _ => false,
         }
     }
 

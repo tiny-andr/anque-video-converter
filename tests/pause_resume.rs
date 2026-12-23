@@ -42,6 +42,8 @@ fn job(batch_id: u64, ff: &str, source: &Path, out_dir: &Path, final_path: &Path
         backend_key: "cpu_aom".into(),
         template: template_by_id("av1-mp4").expect("AV1→MP4 template"),
         quality: Quality::Medium,
+        target_size_mib: None,
+        merge: false,
         prores_profile: ProResProfile::DEFAULT,
         resolution: Resolution::Source,
         file_name_mode: FileNameMode::Original,

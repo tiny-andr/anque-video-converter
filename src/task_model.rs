@@ -17,19 +17,21 @@ pub enum TaskKind {
     AudioOnly,
     VideoOnly,
     Separate,
-    /// Reserved for the later merge milestone. Never produced by the current
-    /// single-input settings and not offered as an active template yet.
+    /// Ordered same-template merge: all inputs are segments of one output.
+    /// Selected through the merge window, which loads/reorders the segments
+    /// and enqueues one task; it is not derived from single-file settings.
     Merge,
 }
 
 impl TaskKind {
-    /// Kinds implemented by today's worker. Order is the template-menu order.
-    pub const AVAILABLE: [TaskKind; 5] = [
+    /// Kinds offered by the task-kind picker. Order is the menu order.
+    pub const AVAILABLE: [TaskKind; 6] = [
         TaskKind::Convert,
         TaskKind::Remux,
         TaskKind::AudioOnly,
         TaskKind::VideoOnly,
         TaskKind::Separate,
+        TaskKind::Merge,
     ];
     pub const ALL: [TaskKind; 6] = [
         TaskKind::Convert,
@@ -64,7 +66,7 @@ impl TaskKind {
 
     /// Whether this kind can be chosen in the template menu right now.
     pub fn is_available_now(self) -> bool {
-        self != TaskKind::Merge
+        Self::AVAILABLE.contains(&self)
     }
 
     /// Derive the kind from the legacy switches. Remux wins because the worker
@@ -89,9 +91,23 @@ pub struct TaskParams {
     pub template: &'static OutputTemplate,
     pub backend_key: String,
     pub quality: Quality,
+    /// Target-size compression mode: fit the main output under this many MiB
+    /// (1 MiB = 1024 × 1024 bytes). `None` uses the video quality tier above.
+    /// When `Some`, the video encoder runs bitrate-targeted instead of the
+    /// tier's CRF/CQ/QP; the tier is remembered but not used for video.
+    pub target_size_mib: Option<u64>,
+    /// Ordered same-template merge. `inputs` are segments in playback order
+    /// and the task publishes exactly one output instead of one per input.
+    /// Normalisation forces whole-picture full-video encoding with no
+    /// stream-copy, remux or loudness shortcut.
+    pub merge_sequence: bool,
     pub prores_profile: ProResProfile,
     pub resolution: Resolution,
     pub file_name_mode: FileNameMode,
+    /// Literal main name for `FileNameMode::Custom`. Sanitized and frozen in
+    /// this snapshot only; never persisted in app settings or carried into a
+    /// fresh draft.
+    pub custom_name: String,
     pub output_dir: String,
     pub output_content: OutputContent,
     pub audio_format: AudioFormat,
@@ -109,6 +125,19 @@ impl TaskParams {
     /// Apply the same mutual-exclusion rules the legacy sidebar enforced, so
     /// a sealed task can never carry an impossible combination.
     pub fn normalized(mut self) -> Self {
+        if self.file_name_mode == FileNameMode::Custom {
+            self.custom_name = crate::naming::sanitize_custom_base(&self.custom_name);
+        } else {
+            self.custom_name.clear();
+        }
+        if self.merge_sequence {
+            // A merge always encodes one full-video deliverable from every
+            // segment. The remembered single-file switches stay harmless.
+            self.output_content = OutputContent::FullVideo;
+            self.remux_only = false;
+            self.copy_video_stream = false;
+            self.loudness = false;
+        }
         if self.remux_only || self.output_content != OutputContent::FullVideo {
             self.remux_only = self.remux_only && self.output_content == OutputContent::FullVideo;
         }
@@ -118,15 +147,42 @@ impl TaskParams {
         if self.output_content == OutputContent::AudioOnly {
             // Audio-only has no video encoder/loudness dependency beyond the
             // audio encoder, and remux is already excluded above.
+            self.target_size_mib = None;
             return self;
         }
         if self.output_content == OutputContent::VideoOnly {
             self.loudness = false;
         }
+        if !self.supports_target_size() {
+            self.target_size_mib = None;
+        }
+        if self.target_size_mib == Some(0) {
+            self.target_size_mib = None;
+        }
         self
     }
 
+    /// Target-size compression only makes sense where a lossy video encoder
+    /// produces the single main picture: full-video convert and video-only,
+    /// actually re-encoding (not remux, not the Separate fast copy, and not
+    /// ProRes which is profile-driven and intra-only).
+    pub fn supports_target_size(&self) -> bool {
+        matches!(self.output_content, OutputContent::FullVideo | OutputContent::VideoOnly)
+            && !self.remux_only
+            && self.uses_video_encoder()
+            && matches!(self.template.video, crate::formats::VideoCodec::H264 | crate::formats::VideoCodec::Hevc | crate::formats::VideoCodec::Av1 | crate::formats::VideoCodec::Vp9)
+    }
+
+    /// Effective target in MiB for encoding/summary; `None` means the normal
+    /// quality tier drives the video encoder.
+    pub fn targets_size(&self) -> Option<u64> {
+        self.target_size_mib.filter(|m| *m > 0).filter(|_| self.supports_target_size())
+    }
+
     pub fn kind(&self) -> TaskKind {
+        if self.merge_sequence {
+            return TaskKind::Merge;
+        }
         TaskKind::from_settings(self.remux_only, self.output_content).unwrap_or(match self.output_content {
             OutputContent::FullVideo => TaskKind::Convert,
             OutputContent::AudioOnly => TaskKind::AudioOnly,
@@ -137,7 +193,7 @@ impl TaskParams {
 
     /// Whether the fast picture path applies: Separate with the switch on.
     pub fn copies_video_stream(&self) -> bool {
-        self.output_content == OutputContent::Separate && self.copy_video_stream && !self.remux_only
+        !self.merge_sequence && self.output_content == OutputContent::Separate && self.copy_video_stream && !self.remux_only
     }
 
     /// Whether the video encoder / quality / ProRes / resolution controls
@@ -154,7 +210,7 @@ impl TaskParams {
 
     /// Loudness levelling only exists where audio is actually encoded.
     pub fn allows_loudness(&self) -> bool {
-        !self.remux_only && !matches!(self.output_content, OutputContent::VideoOnly)
+        !self.remux_only && !self.merge_sequence && !matches!(self.output_content, OutputContent::VideoOnly)
     }
 
     /// Standalone audio format is meaningful for audio-only output and the
@@ -175,7 +231,7 @@ impl TaskParams {
             resolution: encodes_video,
             audio_format: matches!(kind, TaskKind::AudioOnly | TaskKind::Separate),
             loudness: matches!(kind, TaskKind::Convert | TaskKind::AudioOnly | TaskKind::Separate),
-            output_content: kind != TaskKind::Remux,
+            output_content: !matches!(kind, TaskKind::Remux | TaskKind::Merge),
             remux_switch: kind == TaskKind::Convert,
             copy_video_switch: kind == TaskKind::Separate,
             file_name_mode: kind != TaskKind::AudioOnly,
@@ -436,7 +492,14 @@ impl TaskQueue {
     /// already published so a plain Resume/Start can continue the remainder.
     pub fn mark_interrupted(&mut self, id: u64, completed_inputs: Vec<u64>) -> bool {
         let Some(task) = self.get_mut(id) else { return false };
-        let valid: Vec<u64> = task.inputs.iter().map(|i| i.id).filter(|i| completed_inputs.contains(i)).collect();
+        // A merge is atomic: its segments are private intermediates and only
+        // the joined film is published. Stopping discards all partial work, so
+        // no segment is ever marked as a finished input to skip on resume.
+        let valid: Vec<u64> = if task.params.merge_sequence {
+            Vec::new()
+        } else {
+            task.inputs.iter().map(|i| i.id).filter(|i| completed_inputs.contains(i)).collect()
+        };
         task.state = TaskState::Interrupted { completed_inputs: valid };
         true
     }
@@ -624,9 +687,12 @@ mod tests {
             template: default_template(),
             backend_key: "h264_cpu".into(),
             quality: Quality::Medium,
+            target_size_mib: None,
+            merge_sequence: false,
             prores_profile: ProResProfile::DEFAULT,
             resolution: Resolution::Source,
             file_name_mode: FileNameMode::Original,
+            custom_name: String::new(),
             output_dir: "C:/out".into(),
             output_content: OutputContent::FullVideo,
             audio_format: AudioFormat::M4a,
@@ -649,8 +715,9 @@ mod tests {
         p.remux_only = true;
         assert_eq!(p.kind(), TaskKind::Separate, "remux only applies to whole full video; worker normalizes before enqueue");
         assert_eq!(TaskKind::from_settings(true, OutputContent::FullVideo), Some(TaskKind::Remux));
-        assert!(!TaskKind::Merge.is_available_now());
-        assert_eq!(TaskKind::AVAILABLE.len(), 5);
+        assert!(TaskKind::Merge.is_available_now(), "the merge window is now reachable from the task-kind picker");
+        assert_eq!(TaskKind::AVAILABLE.len(), 6);
+        assert_eq!(TaskKind::AVAILABLE[5], TaskKind::Merge);
     }
 
     #[test]
@@ -841,4 +908,103 @@ mod tests {
         assert_eq!(classify_worker_failure(&crate::worker::FailKind::SpawnMissing, ""), FailureReason::FfmpegMissing);
         assert_eq!(classify_worker_failure(&crate::worker::FailKind::Replace("exists".into()), "x"), FailureReason::OutputPublishFailed);
     }
+
+    #[test]
+    fn target_size_is_mutually_exclusive_with_modes_that_do_not_encode_a_lossy_main_picture() {
+        use crate::formats::{template_by_id, VideoCodec};
+
+        let mut p = params();
+        p.target_size_mib = Some(100);
+        let n = p.clone().normalized();
+        assert_eq!(n.targets_size(), Some(100));
+        assert_eq!(n.quality, Quality::Medium, "the remembered tier survives as the fallback when target mode is left");
+        assert_eq!(n.kind(), TaskKind::Convert);
+
+        p.output_content = OutputContent::VideoOnly;
+        assert_eq!(p.clone().normalized().targets_size(), Some(100), "video-only still has a targetable lossy encoder and drops audio from the budget");
+
+        for (content, remux) in [
+            (OutputContent::FullVideo, true),
+            (OutputContent::AudioOnly, false),
+            (OutputContent::Separate, false),
+        ] {
+            let mut q = params();
+            q.target_size_mib = Some(100);
+            q.output_content = content;
+            q.remux_only = remux;
+            let normalized = q.normalized();
+            assert_eq!(normalized.targets_size(), None, "{content:?} remux={remux} must not keep target mode");
+            assert_eq!(normalized.target_size_mib, None);
+        }
+        // Separate's stream-copy preference is irrelevant: Separate as a kind
+        // is not offered target mode even when it re-encodes.
+        let mut sep = params();
+        sep.target_size_mib = Some(100);
+        sep.output_content = OutputContent::Separate;
+        sep.copy_video_stream = false;
+        assert!(!sep.supports_target_size());
+        assert_eq!(sep.normalized().target_size_mib, None);
+
+        let prores = template_by_id("prores-mov").unwrap();
+        assert_eq!(prores.video, VideoCodec::ProRes);
+        assert_eq!(prores.audio.bitrate_kbps(TARGET_QUALITY_FOR_TEST), None, "ProRes's PCM soundtrack has no nominal bitrate to budget");
+        let mut pr = params();
+        pr.target_size_mib = Some(100);
+        pr.template = prores;
+        pr.backend_key = "prores_cpu".into();
+        let normalized = pr.normalized();
+        assert_eq!(normalized.target_size_mib, None);
+        assert_eq!(normalized.targets_size(), None);
+
+        // Zero is not a size cap; non-normalized helper never reports it.
+        let mut zero = params();
+        zero.target_size_mib = Some(0);
+        assert_eq!(zero.targets_size(), None);
+        assert_eq!(zero.normalized().target_size_mib, None);
+
+        // Every lossy video family keeps target mode for full-video convert.
+        for id in ["h264-mp4", "h264-mkv", "hevc-mp4", "hevc-mkv", "av1-mp4", "av1-mkv", "av1-webm", "vp9-webm", "vp9-mkv"] {
+            let mut q = params();
+            q.target_size_mib = Some(50);
+            q.template = template_by_id(id).unwrap();
+            assert_eq!(q.normalized().targets_size(), Some(50), "{id}");
+        }
+    }
+    const TARGET_QUALITY_FOR_TEST: Quality = Quality::Medium;
+
+
+    #[test]
+    fn merge_is_its_own_kind_and_normalizes_to_one_full_video_targetable_encode() {
+        let mut p = params();
+        p.merge_sequence = true;
+        p.output_content = OutputContent::AudioOnly;
+        p.remux_only = true;
+        p.loudness = true;
+        p.copy_video_stream = true;
+        p.target_size_mib = Some(25);
+        let n = p.normalized();
+        assert_eq!(n.kind(), TaskKind::Merge);
+        assert_eq!(n.output_content, OutputContent::FullVideo);
+        assert!(!n.remux_only && !n.loudness && !n.copies_video_stream());
+        assert!(n.uses_video_encoder());
+        assert_eq!(n.targets_size(), Some(25), "the one merged film can be capped as a whole");
+        let cs = n.control_state();
+        assert!(cs.quality && cs.video_encoder && cs.video_template && cs.resolution);
+        assert!(!cs.output_content && !cs.remux_switch && !cs.copy_video_switch && !cs.loudness, "single-file kind switches do not apply while editing a merge snapshot");
+        assert!(!cs.audio_format, "merge uses the template soundtrack");
+
+        // ProRes has no nominal bitrate budget, so target mode is dropped with it.
+        let mut prores = params();
+        prores.merge_sequence = true;
+        prores.template = crate::formats::template_by_id("prores-mov").unwrap();
+        prores.backend_key = "prores_cpu".into();
+        prores.target_size_mib = Some(25);
+        let normalized = prores.normalized();
+        assert_eq!(normalized.kind(), TaskKind::Merge);
+        assert_eq!(normalized.target_size_mib, None);
+        // An ordinary task is never mistaken for a merge.
+        assert_ne!(params().kind(), TaskKind::Merge);
+        assert!(!params().merge_sequence);
+    }
+
 }

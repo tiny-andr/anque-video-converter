@@ -3,6 +3,7 @@
 //! builders live here so the worker and the UI share one definition.
 
 use crate::formats::{AudioCodec, Container, OutputTemplate, Quality, VideoCodec};
+use crate::subtitle_style::SubtitleStyle;
 
 /// What the batch produces. Batch-level, latched when the batch starts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -210,6 +211,36 @@ pub struct TaskExtras {
     /// output. Only whole-file remux carries source subtitle tracks; the file
     /// on disk is never touched. Re-encoding already omits embedded streams.
     pub removed_subtitles: Vec<usize>,
+    /// How the external subtitle is delivered. `false` (default) soft-embeds
+    /// every selected file as its own subtitle track; `true` burns exactly one
+    /// selected text subtitle into the picture, which requires video
+    /// re-encoding and never also adds a subtitle track. The two are mutually
+    /// exclusive modes chosen at the top of the subtitle window.
+    pub burn_in: bool,
+    /// Typography for burn-in. `Auto` emits the frame-relative Clear style for
+    /// SRT/VTT and preserves authored ASS/SSA; `Unified` also replaces authored
+    /// ASS/SSA styling with Clear. Ignored by soft embedding.
+    pub subtitle_style: SubtitleStyle,
+}
+
+impl TaskExtras {
+    /// The single external subtitle to render into the picture, if this input
+    /// is in burn-in mode with a usable selection.
+    pub fn burn_subtitle(&self) -> Option<&str> {
+        if self.burn_in && self.subtitles.len() == 1 && burn_in_supported(&self.subtitles[0]) {
+            Some(&self.subtitles[0])
+        } else {
+            None
+        }
+    }
+}
+
+/// Text subtitle types libass can render directly into the picture. Container
+/// soft-embedding rules do not apply: burning outputs pixels, so any of these
+/// sources works with every video template, including ASS/SSA into MP4/MOV.
+pub fn burn_in_supported(path: &str) -> bool {
+    let ext = std::path::Path::new(path).extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+    matches!(ext.as_str(), "srt" | "ass" | "ssa" | "vtt")
 }
 
 /// Timing facts of a source used by the 剪辑 window to turn frame handles into
@@ -351,6 +382,33 @@ pub fn audio_filter_with_rate(
 /// trim filter drops exactly the frames outside `[start_frame, end_frame]`
 /// and resets PTS so the first kept frame starts at zero for the encoder.
 pub fn with_frame_trim(args: &[String], trim: FrameRange) -> Vec<String> {
+    with_frame_filters(args, Some(trim), None)
+}
+
+/// The libass render filter for one external subtitle copied beside the work
+/// files. A simple relative filename keeps FFmpeg filter escaping out of the
+/// picture entirely (the encode already runs with the work folder as cwd).
+pub fn burn_filter_for_work_name(work_name: &str) -> String {
+    format!("subtitles={work_name}")
+}
+
+/// Apply the optional frame-exact trim and/or a hard-subtitle render filter
+/// to an argument list that may already carry the template's `-vf scale=…`.
+///
+/// Order is deliberate:
+/// * burn only: existing scale first, then subtitles → subtitles are rasterised
+///   at the output resolution and use the source timeline unchanged;
+/// * trim + burn: subtitles first on the original untouched timeline, then
+///   `trim`/`setpts` keep frames `[start, end]` (the inclusive end becomes the
+///   exclusive `end_frame + 1` used by FFmpeg), then the existing scale;
+/// * trim only: trim, then existing scale — exactly the original behaviour.
+///
+/// Every branch is a single `-vf` chain with one video frame in and one out,
+/// so frame-level integrity checks still compare equal frame counts.
+pub fn with_frame_filters(args: &[String], trim: Option<FrameRange>, burn_filter: Option<&str>) -> Vec<String> {
+    if trim.is_none() && burn_filter.is_none() {
+        return args.to_vec();
+    }
     let mut out: Vec<String> = Vec::new();
     let mut existing_vf: Option<String> = None;
     let mut i = 0;
@@ -363,17 +421,31 @@ pub fn with_frame_trim(args: &[String], trim: FrameRange) -> Vec<String> {
         out.push(args[i].clone());
         i += 1;
     }
-    let trim_chain = format!(
-        "trim=start_frame={}:end_frame={},setpts=PTS-STARTPTS",
-        trim.start_frame,
-        trim.end_frame.saturating_add(1)
-    );
-    let filter = match existing_vf {
-        Some(vf) => format!("{trim_chain},{vf}"),
-        None => trim_chain,
-    };
+    let mut parts: Vec<String> = Vec::new();
+    if trim.is_none() {
+        // No timeline reset: keep the template's own filters first (scale at
+        // the target size), then render the subtitle over the resized frame.
+        if let Some(vf) = &existing_vf {
+            parts.push(vf.clone());
+        }
+        if let Some(burn) = burn_filter {
+            parts.push(burn.to_string());
+        }
+    } else {
+        // Subtitle timestamps refer to the source timeline, so render before
+        // trim/setpts resets PTS to zero. Then trim, then the template filters.
+        if let Some(burn) = burn_filter {
+            parts.push(burn.to_string());
+        }
+        if let Some(t) = trim {
+            parts.push(format!("trim=start_frame={}:end_frame={},setpts=PTS-STARTPTS", t.start_frame, t.end_frame.saturating_add(1)));
+        }
+        if let Some(vf) = &existing_vf {
+            parts.push(vf.clone());
+        }
+    }
     out.push("-vf".into());
-    out.push(filter);
+    out.push(parts.join(","));
     out
 }
 
@@ -449,6 +521,60 @@ mod tests {
         assert_eq!(out.iter().filter(|a| *a == "-vf").count(), 1);
         let bare = with_frame_trim(&["-c:v".into(), "libx264".into()], r);
         assert!(bare.contains(&"trim=start_frame=157:end_frame=1285,setpts=PTS-STARTPTS".to_string()));
+    }
+
+    #[test]
+    fn hard_subtitle_burn_filter_orders_scale_trim_and_subtitles_deliberately() {
+        let args: Vec<String> = ["-c:v", "libx264", "-crf", "23", "-vf", "scale=w=1280:h=720", "-g", "240"].iter().map(|s| s.to_string()).collect();
+        let r = FrameRange::from_times(50, 99, 2.0, 4.0).unwrap();
+        // Burn only: the template's scale runs first, then libass paints at output size.
+        let burn = with_frame_filters(&args, None, Some("subtitles=burn.ass"));
+        assert_eq!(burn.iter().filter(|a| *a == "-vf").count(), 1);
+        assert_eq!(burn.iter().position(|a| a == "-vf").map(|i| burn[i + 1].as_str()), Some("scale=w=1280:h=720,subtitles=burn.ass"));
+        assert!(burn.windows(2).any(|w| w == ["-c:v", "libx264"]), "other arguments stay untouched: {burn:?}");
+        // Trim + burn: the subtitle is rendered on the original source timeline
+        // BEFORE trim resets PTS; the scale filter stays last as before.
+        let both = with_frame_filters(&args, Some(r), Some("subtitles=burn.ass"));
+        assert_eq!(both.iter().filter(|a| *a == "-vf").count(), 1);
+        assert_eq!(
+            both.iter().position(|a| a == "-vf").map(|i| both[i + 1].as_str()),
+            Some("subtitles=burn.ass,trim=start_frame=50:end_frame=100,setpts=PTS-STARTPTS,scale=w=1280:h=720")
+        );
+        // No burn and no trim leaves the original argument list byte-for-byte.
+        assert_eq!(with_frame_filters(&args, None, None), args);
+        // Trim only keeps the original order.
+        let trim_only = with_frame_filters(&args, Some(r), None);
+        assert_eq!(trim_only.iter().position(|a| a == "-vf").map(|i| trim_only[i + 1].as_str()), Some("trim=start_frame=50:end_frame=100,setpts=PTS-STARTPTS,scale=w=1280:h=720"));
+        assert_eq!(burn_filter_for_work_name("burn.srt"), "subtitles=burn.srt");
+    }
+
+    #[test]
+    fn task_extras_burn_mode_is_exclusive_single_text_subtitle() {
+        let mut e = TaskExtras::default();
+        assert!(!e.burn_in && e.burn_subtitle().is_none(), "soft embed is the default");
+        e.subtitles = vec!["a.srt".into()];
+        assert_eq!(e.burn_subtitle(), None, "selected files stay soft until burn mode is chosen");
+        e.burn_in = true;
+        assert_eq!(e.burn_subtitle(), Some("a.srt"));
+        e.subtitles.push("b.srt".into());
+        assert_eq!(e.burn_subtitle(), None, "more than one file is never silently burned");
+        e.subtitles = vec!["a.ASS".into()];
+        assert_eq!(e.burn_subtitle(), Some("a.ASS"), "ASS styling is burnable even into MP4");
+        e.subtitles = vec!["a.vtt".into()];
+        assert_eq!(e.burn_subtitle(), Some("a.vtt"));
+        e.subtitles = vec!["a.sup".into()];
+        assert_eq!(e.burn_subtitle(), None);
+        assert!(burn_in_supported("movie.zh.SRT") && !burn_in_supported("movie.sup") && !burn_in_supported("movie.txt"));
+        for (codec, source, expected) in [
+            (crate::formats::AudioCodec::Aac, Some("aac"), true),
+            (crate::formats::AudioCodec::Aac, Some(" mp4a"), false),
+            (crate::formats::AudioCodec::Opus, Some("opus"), true),
+            (crate::formats::AudioCodec::PcmS24le, Some("pcm_s24le"), true),
+            (crate::formats::AudioCodec::PcmS24le, Some("pcm_s16le"), false),
+            (crate::formats::AudioCodec::Aac, None, false),
+        ] {
+            assert_eq!(codec.matches_source_codec(source), expected, "{codec:?} vs {source:?}");
+        }
     }
 
     #[test]

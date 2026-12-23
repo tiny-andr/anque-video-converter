@@ -28,12 +28,19 @@ const ROW_CHIP_H: f32 = 26.0;
 const ROW_CHIP_PAD_X: f32 = 11.0;
 const ROW_CHIP_GAP: f32 = 8.0;
 
+/// Vertical top of a draft-row pill. Pills are centred on the whole row, not
+/// on the first text line, so they stay inside the selected/hover card and
+/// share the row's optical midline with its badge and reorder controls.
+fn draft_chip_top(row_top: f32, row_h: f32, chip_h: f32) -> f32 {
+    row_top + (row_h - chip_h) / 2.0
+}
+
 fn had_modal_overlay(app: &ConverterApp) -> bool {
     app.trim_dialog.is_some()
         || app.subtitle_dialog.is_some()
         || app.close_dialog
         || app.discard_edit_dialog
-        || app.update_needs_poll()
+        || app.is_updating()
 }
 
 /// Width available to a draft row's name and path. The old completed-ledger
@@ -144,13 +151,22 @@ impl ConverterApp {
     /// snapshot reads like `Intel iGPU (QSV) · H.264 MP4 · 质量中 ·
     /// 分辨率跟随源文件 · 保持原文件名` without needing to remember what a
     /// bare “中” or “原文件名” refers to.
+    #[cfg(test)]
     fn task_summary(&self, params: &TaskParams) -> String {
+        self.task_summary_with_inputs(params, 1)
+    }
+
+    fn task_summary_with_inputs(&self, params: &TaskParams, inputs_count: usize) -> String {
         let lang = self.lang;
         let p = params.clone().normalized();
         let kind = p.kind();
         let file_name = match p.file_name_mode {
             FileNameMode::Original => tr(lang, "task_sum_name_keep").to_string(),
             FileNameMode::RandomSuffix => tr(lang, "task_sum_name_random").to_string(),
+            FileNameMode::Custom => {
+                let shown = if p.custom_name.is_empty() { tr(lang, "file_name_custom") } else { p.custom_name.as_str() };
+                tf(lang, "task_sum_name_custom", &[("name", shown)])
+            }
         };
         let resolution = if p.resolution == Resolution::Source {
             tr(lang, "task_sum_resolution_source").to_string()
@@ -179,6 +195,8 @@ impl ConverterApp {
                 let backend = backend_by_key(&p.backend_key).map(|b| b.label).unwrap_or("?");
                 let quality = if p.template.video == VideoCodec::ProRes {
                     tf(lang, "task_sum_profile", &[("profile", p.prores_profile.display())])
+                } else if let Some(size) = p.targets_size() {
+                    tf(lang, "task_sum_target", &[("size", &size.to_string())])
                 } else {
                     tf(lang, "task_sum_quality", &[("grade", tr(lang, p.quality.label_key()))])
                 };
@@ -189,7 +207,14 @@ impl ConverterApp {
                 };
                 format!("{} · {}{} · {} · {} · {}", backend, p.template.label(), mode, quality, resolution, file_name)
             }
-            TaskKind::Merge => tr(lang, "task_kind_merge").to_string(),
+            TaskKind::Merge => {
+                let quality = if let Some(size) = p.targets_size() {
+                    tf(lang, "task_sum_target", &[("size", &size.to_string())])
+                } else {
+                    tf(lang, "task_sum_quality", &[("grade", tr(lang, p.quality.label_key()))])
+                };
+                tf(lang, "task_sum_merge", &[("n", &inputs_count.to_string()), ("template", &p.template.label()), ("quality", &quality)])
+            }
         }
     }
 
@@ -239,14 +264,27 @@ impl ConverterApp {
         if task.params.loudness && !task.params.remux_only {
             chips.push(tr(lang, "task_chip_loudness").to_string());
         }
+        if let Some(size) = task.params.targets_size() {
+            chips.push(tf(lang, "task_chip_target", &[("size", &size.to_string())]));
+        }
+        if task.params.merge_sequence {
+            chips.push(tf(lang, "task_chip_merge", &[("n", &task.inputs.len().to_string())]));
+        }
         let mut trim_count = 0usize;
         let mut sub_count = 0usize;
+        let mut burn_count = 0usize;
         for input in &task.inputs {
             if input.extras.trim.is_some() {
                 trim_count += 1;
             }
             if task.params.output_content != OutputContent::AudioOnly {
-                sub_count += input.extras.subtitles.len();
+                if input.extras.burn_in {
+                    if input.extras.burn_subtitle().is_some() {
+                        burn_count += 1;
+                    }
+                } else {
+                    sub_count += input.extras.subtitles.len();
+                }
             }
         }
         if trim_count > 0 {
@@ -254,6 +292,9 @@ impl ConverterApp {
         }
         if sub_count > 0 {
             chips.push(tf(lang, "task_chip_subs", &[("n", &sub_count.to_string())]));
+        }
+        if burn_count > 0 {
+            chips.push(tf(lang, "task_chip_burn", &[("n", &burn_count.to_string())]));
         }
         chips
     }
@@ -418,6 +459,8 @@ impl ConverterApp {
         let header_mid = y + SECTION_HEADER_H / 2.0;
         let raw_title = if self.editing.is_some() {
             tr(lang, "editing_inputs_title")
+        } else if self.draft_merge {
+            tr(lang, "merge_draft_title")
         } else {
             tr(lang, "step_2_add_files")
         };
@@ -841,7 +884,7 @@ impl ConverterApp {
         let lang = self.lang;
         let inner = list_rect.shrink2(vec2(1.0, 2.0));
         let inner_w = inner.width();
-        let input_allowed = self.trim_dialog.is_none() && self.subtitle_dialog.is_none() && !self.close_dialog && !self.update_needs_poll() && !self.discard_edit_dialog;
+        let input_allowed = self.trim_dialog.is_none() && self.subtitle_dialog.is_none() && !self.close_dialog && !self.is_updating() && !self.discard_edit_dialog;
         let scroll_to = self.scroll_task_to.take();
         let mut card_rects: Vec<(u64, Rect)> = Vec::new();
         let dragging = self.drag_task;
@@ -1051,7 +1094,7 @@ impl ConverterApp {
                             chip_boxes.push((label, cw));
                         }
                     }
-                    let summary = self.task_summary(&task.params);
+                    let summary = self.task_summary_with_inputs(&task.params, task.inputs.len());
                     let sum_w = name_w - if chip_total > 0.0 { chip_total + 10.0 } else { 0.0 };
                     let shown_sum = self.elide(&painter, &summary, &summary_font, sum_w);
                     painter.text(pos2(head_x, rect.top() + 37.0), Align2::LEFT_CENTER, shown_sum, summary_font, p.faint);
@@ -1297,12 +1340,14 @@ impl ConverterApp {
         let l_add = tr(lang, "add_files");
         let l_folder = tr(lang, "add_folder");
         let l_list = tr(lang, "load_list");
+        let empty_title = if self.draft_merge { tr(lang, "merge_draft_empty_title") } else { tr(lang, "empty_title") };
+        let empty_body = if self.draft_merge { tr(lang, "merge_empty") } else { tr(lang, "empty_body") };
 
         // Short troughs (small window or a short upper half) keep the whole
         // call to action but drop the illustration.
         if list_rect.height() < 248.0 {
-            painter.text(pos2(center.x, center.y - 27.0), Align2::CENTER_CENTER, tr(lang, "empty_title"), theme::font_semibold(15.5), p.text);
-            painter.text(pos2(center.x, center.y - 4.0), Align2::CENTER_CENTER, tr(lang, "empty_body"), theme::font(12.5), p.muted);
+            painter.text(pos2(center.x, center.y - 27.0), Align2::CENTER_CENTER, empty_title, theme::font_semibold(15.5), p.text);
+            painter.text(pos2(center.x, center.y - 4.0), Align2::CENTER_CENTER, empty_body, theme::font(12.5), p.muted);
             let f_primary = theme::font(12.5);
             let f_secondary = theme::font(12.0);
             let f_ghost = theme::font(12.0);
@@ -1336,8 +1381,8 @@ impl ConverterApp {
         let shift = if compact { 14.0 } else { 0.0 };
         icons::drop_plate(&painter, pos2(center.x, center.y - 84.0 + shift), scale, &p, time);
 
-        painter.text(pos2(center.x, center.y - 6.0 + shift), Align2::CENTER_CENTER, tr(lang, "empty_title"), theme::font_semibold(18.0), p.text);
-        painter.text(pos2(center.x, center.y + 20.0 + shift), Align2::CENTER_CENTER, tr(lang, "empty_body"), theme::font(13.0), p.muted);
+        painter.text(pos2(center.x, center.y - 6.0 + shift), Align2::CENTER_CENTER, empty_title, theme::font_semibold(18.0), p.text);
+        painter.text(pos2(center.x, center.y + 20.0 + shift), Align2::CENTER_CENTER, empty_body, theme::font(13.0), p.muted);
 
         // Call to action row. The three utility labels stay regular weight;
         // only the tonal fill marks the primary action.
@@ -1391,10 +1436,11 @@ impl ConverterApp {
         let list_focus_id = Id::new("queue_list_focus");
         // Focus may still point at the list when a per-file dialog opens. Raw
         // keyboard handlers below must ignore it until the dialog closes.
-        let input_allowed = self.trim_dialog.is_none() && self.subtitle_dialog.is_none() && !self.close_dialog && !self.update_needs_poll();
+        let input_allowed = self.trim_dialog.is_none() && self.subtitle_dialog.is_none() && !self.close_dialog && !self.is_updating();
         let bg_resp = ui.interact(Rect::from_min_max(inner.min, inner.max), list_focus_id, Sense::click());
 
         let scroll_to = self.scroll_to_idx.take();
+        let mut row_rects: Vec<(ItemId, Rect)> = Vec::new();
 
         ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
             ScrollArea::vertical().id_salt("queue_rows_scroll").auto_shrink([false, false]).show(ui, |ui| {
@@ -1410,7 +1456,8 @@ impl ConverterApp {
 
                     // Draft rows are plain, compact input rows. Their lifecycle
                     // badge belongs to the sealed task card below, never here.
-                    let (rect, row_resp) = ui.allocate_exact_size(vec2(width, ROW_H), Sense::click());
+                    let row_sense = if self.draft_merge { Sense::click_and_drag() } else { Sense::click() };
+                    let (rect, row_resp) = ui.allocate_exact_size(vec2(width, ROW_H), row_sense);
                     if scroll_to == Some(idx) {
                         ui.scroll_to_rect(rect, None);
                     }
@@ -1446,17 +1493,35 @@ impl ConverterApp {
                         RowStatus::Failed { .. } => (p.danger_tint, p.danger_border, p.danger),
                     };
                     let badge = Rect::from_min_size(pos2(rect.left() + 16.0, cy - ROW_BADGE / 2.0), Vec2::splat(ROW_BADGE));
+                    // In ordered-merge mode the badge becomes the clip's
+                    // playback ordinal: 01 is always cut first, 02 next.
+                    let (badge_fill, badge_border, badge_fg) = if self.draft_merge {
+                        (p.accent_tint, p.accent_border, p.accent_text)
+                    } else {
+                        (badge_fill, badge_border, badge_fg)
+                    };
                     painter.rect_filled(badge, CornerRadius::same(9), badge_fill);
                     painter.rect_stroke(badge, CornerRadius::same(9), Stroke::new(1.0, badge_border), StrokeKind::Inside);
-                    let ext: String = self.queue[idx].ext.chars().take(4).collect();
-                    let ext_font = theme::font_display(if ext.len() >= 4 { 9.5 } else { 10.5 });
+                    let ext: String = if self.draft_merge {
+                        format!("{:02}", idx + 1)
+                    } else {
+                        self.queue[idx].ext.chars().take(4).collect()
+                    };
+                    let ext_font = if self.draft_merge { theme::font_semibold(11.5) } else { theme::font_display(if ext.len() >= 4 { 9.5 } else { 10.5 }) };
                     painter.text(badge.center(), Align2::CENTER_CENTER, ext, ext_font, badge_fg);
 
                     // File name and source path use the full compact row width;
                     // no status column is reserved in the draft.
                     let item_id = self.queue[idx].id;
+                    if self.draft_merge {
+                        row_rects.push((item_id, rect));
+                    }
                     let name_font = theme::font(13.0);
                     let text_w_full = (width - text_x_off - right_pad - 4.0).max(80.0);
+                    // Merge mode reserves room at the far right for explicit
+                    // reorder buttons; drag reorder works on the row itself.
+                    let reorder_w = if self.draft_merge { 60.0 } else { 0.0 };
+                    let content_w_full = (text_w_full - reorder_w).max(80.0);
                     // Per-file processing chips ride at the right end of the first line
                     // in accent ink on a tinted pill: they are operational settings,
                     // not faint metadata. The name keeps a usable minimum before
@@ -1470,22 +1535,48 @@ impl ConverterApp {
                     for label in self.p0_row_chips(item_id) {
                         let cw = painter.layout_no_wrap(label.clone(), chip_font.clone(), Color32::WHITE).size().x + chip_pad * 2.0;
                         let next_total = chip_total + if chip_boxes.is_empty() { 0.0 } else { chip_gap } + cw;
-                        if next_total <= (text_w_full - 96.0).max(0.0) {
+                        if next_total <= (content_w_full - 96.0).max(0.0) {
                             chip_total = next_total;
                             chip_boxes.push((label, cw));
                         }
                     }
-                    let text_w = text_w_full - if chip_total > 0.0 { chip_total + 12.0 } else { 0.0 };
+                    let text_w = content_w_full - if chip_total > 0.0 { chip_total + 12.0 } else { 0.0 };
                     let shown_name = self.elide(&painter, &self.queue[idx].name, &name_font, text_w);
                     let name_truncated = shown_name.ends_with('…') && shown_name != self.queue[idx].name;
                     painter.text(pos2(rect.left() + text_x_off, rect.top() + ROW_NAME_Y), Align2::LEFT_CENTER, shown_name, name_font, p.text);
-                    let mut chip_x = rect.left() + text_x_off + text_w_full - chip_total;
+                    let mut chip_x = rect.left() + text_x_off + content_w_full - chip_total;
+                    let chip_top = draft_chip_top(rect.top(), ROW_H, chip_h);
                     for (label, cw) in &chip_boxes {
-                        let chip = Rect::from_min_size(pos2(chip_x, rect.top() + ROW_NAME_Y - chip_h / 2.0), vec2(*cw, chip_h));
+                        let chip = Rect::from_min_size(pos2(chip_x, chip_top), vec2(*cw, chip_h));
                         painter.rect_filled(chip, CornerRadius::same(13), p.accent_tint);
                         painter.rect_stroke(chip, CornerRadius::same(13), Stroke::new(1.0, p.accent_border), StrokeKind::Inside);
                         painter.text(chip.center(), Align2::CENTER_CENTER, label, chip_font.clone(), p.accent_text);
                         chip_x += *cw + chip_gap;
+                    }
+                    if self.draft_merge {
+                        let gap = 4.0;
+                        let arrow_w = 24.0;
+                        let arrow_h = 24.0;
+                        let controls_left = rect.right() - right_pad - arrow_w * 2.0 - gap;
+                        let arrow_font = theme::font_semibold(12.5);
+                        for (dir, enabled) in [(false, idx > 0), (true, idx + 1 < n)] {
+                            let ar = Rect::from_center_size(
+                                pos2(controls_left + arrow_w / 2.0 + if dir { arrow_w + gap } else { 0.0 }, cy),
+                                vec2(arrow_w, arrow_h),
+                            );
+                            let resp = ui
+                                .interact(ar, Id::new(("draft_reorder", item_id, dir)), if enabled { Sense::click() } else { Sense::hover() })
+                                .on_hover_cursor(if enabled { CursorIcon::PointingHand } else { CursorIcon::Default });
+                            let fill = if !enabled { p.well } else if resp.hovered() { p.raised_hover } else { p.raised };
+                            let fg = if enabled { p.text } else { p.disabled };
+                            painter.rect_filled(ar, CornerRadius::same(7), fill);
+                            painter.rect_stroke(ar, CornerRadius::same(7), Stroke::new(1.0, if resp.hovered() && enabled { p.accent_border } else { p.line }), StrokeKind::Inside);
+                            painter.text(ar.center(), Align2::CENTER_CENTER, if dir { "↓" } else { "↑" }, arrow_font.clone(), fg);
+                            let resp = resp.on_hover_text(tr(lang, if dir { "merge_move_down" } else { "merge_move_up" }));
+                            if enabled && resp.clicked() {
+                                actions.push(Action::MoveDraftItem(item_id, if dir { idx + 1 } else { idx - 1 }));
+                            }
+                        }
                     }
 
                     // Second line: the source file path itself, plain and direct.
@@ -1500,6 +1591,12 @@ impl ConverterApp {
 
                     // Interaction: selection and reveal. Reveal carries the stable id so a
                     // popup opened while rows are still finishing cannot drift.
+                    // In merge mode a drag on the row itself starts reordering;
+                    // the list order is the eventual hard-cut playback order.
+                    if self.draft_merge && row_resp.drag_started() {
+                        self.drag_draft = Some(item_id);
+                        self.drag_draft_insert = None;
+                    }
                     if row_resp.double_clicked() {
                         actions.push(Action::RevealSource(item_id));
                     } else if row_resp.clicked() {
@@ -1581,6 +1678,50 @@ impl ConverterApp {
                 ui.add_space(6.0);
             });
         });
+
+        // Draft drag reorder (merge mode only): commit once on release, with an
+        // amber insertion line between rows while dragging.
+        if self.draft_merge {
+            if let Some(drag_id) = self.drag_draft {
+                if let Some(pointer) = ctx.input(|i| i.pointer.interact_pos()) {
+                    let mut insert = row_rects.len();
+                    for (i, (_, r)) in row_rects.iter().enumerate() {
+                        if pointer.y < r.center().y {
+                            insert = i;
+                            break;
+                        }
+                    }
+                    self.drag_draft_insert = Some(insert);
+                    let overlay = ui.painter();
+                    overlay.rect_filled(inner, CornerRadius::same(9), with_alpha(p.accent, 0.035));
+                    let line_y = if insert < row_rects.len() {
+                        row_rects[insert].1.top() - 0.5
+                    } else {
+                        row_rects.last().map(|(_, r)| r.bottom() + 0.5).unwrap_or(inner.top())
+                    };
+                    let ins = Rect::from_min_max(pos2(inner.left() + 12.0, line_y - 1.0), pos2(inner.right() - 12.0, line_y + 1.0));
+                    overlay.rect_filled(ins, CornerRadius::same(1), p.accent);
+                    overlay.circle_filled(pos2(inner.left() + 12.0, line_y), 3.0, p.accent);
+                    overlay.circle_filled(pos2(inner.right() - 12.0, line_y), 3.0, p.accent);
+                }
+                if ctx.input(|i| i.pointer.any_released()) {
+                    if let Some(insert) = self.drag_draft_insert.take() {
+                        let len = row_rects.len();
+                        let from = row_rects.iter().position(|(id, _)| *id == drag_id).unwrap_or(0);
+                        let mut to = insert.min(len.saturating_sub(1));
+                        if to > from {
+                            to = to.saturating_sub(1);
+                        }
+                        if to != from {
+                            actions.push(Action::MoveDraftItem(drag_id, to));
+                        }
+                    }
+                    self.drag_draft = None;
+                }
+            } else {
+                self.drag_draft_insert = None;
+            }
+        }
 
         // The queue trough's own background senses clicks underneath the
         // rows. A click that reaches it landed on blank space inside the list
@@ -1768,7 +1909,7 @@ impl ConverterApp {
 #[cfg(test)]
 mod row_layout_tests {
     use super::{
-        row_text_width, workspace_heights, workspace_heights_with_error, ROW_CHIP_FONT, ROW_CHIP_H, ROW_H, ROW_RIGHT_PAD, ROW_STATUS_W, ROW_TEXT_X,
+        draft_chip_top, row_text_width, workspace_heights, workspace_heights_with_error, ROW_CHIP_FONT, ROW_CHIP_H, ROW_H, ROW_NAME_Y, ROW_RIGHT_PAD, ROW_STATUS_W, ROW_TEXT_X,
         SECTION_HEADER_H, TASK_CARD_H, TASKS_EMPTY_H, TASKS_HEADER_H, TASK_TROUGH_PAD,
     };
 
@@ -1796,6 +1937,18 @@ mod row_layout_tests {
     fn draft_rows_and_chips_stay_compact_and_readable() {
         assert!(ROW_H <= 46.0);
         assert!(ROW_CHIP_FONT >= 12.0 && ROW_CHIP_H >= 26.0, "chip readability must not regress to tiny metadata");
+        // Selected/hover cards span [top+2, bottom-2] and the badge/grip centre
+        // is the whole-row midline. Chips must share that midline and sit
+        // fully inside the card, rather than hanging above its top border.
+        let top = 100.0f32;
+        let chip_top = draft_chip_top(top, ROW_H, ROW_CHIP_H);
+        let chip_center = chip_top + ROW_CHIP_H / 2.0;
+        let row_center = top + ROW_H / 2.0;
+        let card_top = top + 2.0;
+        let card_bottom = top + ROW_H - 2.0;
+        assert!((chip_center - row_center).abs() < 1e-4, "chips share the row optical midline: chip {chip_center}, row {row_center}");
+        assert!(chip_top >= card_top && chip_top + ROW_CHIP_H <= card_bottom, "chips [{chip_top}, {}] stay inside selected card [{card_top}, {card_bottom}]", chip_top + ROW_CHIP_H);
+        assert!(chip_top > top + ROW_NAME_Y - ROW_CHIP_H / 2.0, "regression guard: the old first-line anchor sat above the card");
     }
 
     /// The upper half belongs to adding files. Its trough fills that half

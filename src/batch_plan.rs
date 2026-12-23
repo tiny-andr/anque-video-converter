@@ -22,9 +22,23 @@ pub fn plan_batch(
     content: OutputContent,
     audio: AudioFormat,
 ) -> BatchPlan {
+    plan_batch_named(sources, output_dir, requested_mode, "", template, content, audio)
+}
+
+/// Planning with the draft's optional custom main name. Ignored unless the
+/// effective mode is `FileNameMode::Custom`.
+pub fn plan_batch_named(
+    sources: &[String],
+    output_dir: &str,
+    requested_mode: FileNameMode,
+    custom_name: &str,
+    template: &OutputTemplate,
+    content: OutputContent,
+    audio: AudioFormat,
+) -> BatchPlan {
     let mode = naming::effective_file_name_mode(requested_mode, output_dir, sources);
     let ext = p0::output_extension(template, content, audio);
-    let finals: Vec<String> = naming::plan_outputs_for(sources, output_dir, mode, ext)
+    let finals: Vec<String> = naming::plan_outputs_named(sources, output_dir, mode, ext, custom_name)
         .into_iter()
         .map(|(_, dst)| dst)
         .collect();

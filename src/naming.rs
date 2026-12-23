@@ -1,11 +1,14 @@
 //! Output naming rules. A source file is never a destination, and an existing
 //! finished file is never overwritten.
 //!
-//! Two user-facing modes live here, both taking the extension from the chosen
+//! Three user-facing modes live here, all taking the extension from the chosen
 //! output template:
 //! - `Original`: `<source base><template extension>` (the extension changes to
 //!   the target container, but the main name is kept; no codec tag is inserted).
 //! - `RandomSuffix`: `<source base>-<four lowercase ASCII letters><ext>`.
+//! - `Custom`: one sanitized, user-edited main name. The first result uses it
+//!   verbatim when free; later/colliding results get ` (2)`, ` (3)`, … so
+//!   nothing is ever overwritten.
 //!
 //! The extension-less wrappers (`original_output_name`, `plan_outputs`, ...)
 //! default to `.mp4` and preserve the 1.0.4 AV1→MP4 behaviour.
@@ -69,6 +72,60 @@ pub fn output_base_name(source: &str) -> String {
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_default();
     split_ext(&name).0.to_string()
+}
+
+/// Make arbitrary text safe as the main component of a Windows file name.
+/// Explorer-sourced names are normally already legal; this is the hard gate
+/// for typed text too: path separators/reserved punctuation and control
+/// characters become `_`, trailing dots/spaces are dropped, reserved DOS
+/// device names are prefixed, and overlong names are bounded. An all-invalid
+/// input yields an empty string so callers can fall back to the first source.
+pub fn sanitize_custom_base(input: &str) -> String {
+    let mut out = String::with_capacity(input.len().min(512));
+    for ch in input.chars() {
+        let unsafe_char = ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*');
+        out.push(if unsafe_char { '_' } else { ch });
+        if out.chars().count() >= 180 {
+            break;
+        }
+    }
+    let mut cleaned = out.trim().trim_end_matches(['.', ' ']).to_string();
+    if cleaned.is_empty() || cleaned.chars().all(|c| c == '.') {
+        return String::new();
+    }
+    // CON, PRN, NUL… are device names even with an extension on Windows.
+    let stem = cleaned.split('.').next().unwrap_or("").trim_end_matches(' ');
+    let upper = stem.to_ascii_uppercase();
+    let reserved = matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ((upper.starts_with("COM") || upper.starts_with("LPT"))
+            && upper.len() == 4
+            && matches!(upper.as_bytes()[3], b'1'..=b'9'));
+    if reserved {
+        cleaned.insert(0, '_');
+    }
+    cleaned
+}
+
+/// Default text offered for the custom-name field: the first source's main
+/// name, already safe. Empty when there is no file yet.
+pub fn default_custom_base(source: Option<&str>) -> String {
+    source.map(|p| sanitize_custom_base(&output_base_name(p))).unwrap_or_default()
+}
+
+/// The concrete main name a task will use. User text wins after sanitizing;
+/// blank/all-invalid input falls back to the first source, then to `output`.
+pub fn resolved_custom_base(custom: &str, sources: &[String]) -> String {
+    let typed = sanitize_custom_base(custom);
+    if !typed.is_empty() {
+        return typed;
+    }
+    sources
+        .iter()
+        .find_map(|s| {
+            let name = sanitize_custom_base(&output_base_name(s));
+            (!name.is_empty()).then_some(name)
+        })
+        .unwrap_or_else(|| "output".to_string())
 }
 
 /// Mode 1 with an explicit template extension:
@@ -207,14 +264,27 @@ pub fn effective_file_name_mode(requested: FileNameMode, output_dir: &str, unfin
     }
 }
 
+#[cfg(test)]
 fn plan_outputs_with_ext<F: FnMut() -> String>(
     sources: &[String],
     output_dir: &str,
     requested: FileNameMode,
     ext: &str,
+    next_suffix: F,
+) -> Vec<(String, String)> {
+    plan_outputs_with_ext_custom(sources, output_dir, requested, ext, "", next_suffix)
+}
+
+fn plan_outputs_with_ext_custom<F: FnMut() -> String>(
+    sources: &[String],
+    output_dir: &str,
+    requested: FileNameMode,
+    ext: &str,
+    custom: &str,
     mut next_suffix: F,
 ) -> Vec<(String, String)> {
     let mode = effective_file_name_mode(requested, output_dir, sources);
+    let custom_base = (mode == FileNameMode::Custom).then(|| resolved_custom_base(custom, sources));
     let mut folder_for: HashMap<String, HashSet<String>> = HashMap::new();
     for source in sources {
         let folder = if output_dir.is_empty() { parent_string(source) } else { output_dir.to_string() };
@@ -254,6 +324,16 @@ fn plan_outputs_with_ext<F: FnMut() -> String>(
                     break candidate;
                 }
             },
+            FileNameMode::Custom => {
+                let base = custom_base.as_deref().unwrap_or("output");
+                let mut candidate = format!("{base}{ext}");
+                let mut index = 2;
+                while is_taken(&candidate) {
+                    candidate = format!("{base} ({index}){ext}");
+                    index += 1;
+                }
+                candidate
+            }
         };
         used.insert(candidate.to_lowercase());
         planned.push((source.clone(), join_string(&folder, &candidate)));
@@ -277,7 +357,21 @@ fn plan_outputs_with<F: FnMut() -> String>(
 /// mode: if ANY source shares the output folder, Original is disabled for
 /// every task in that plan. Existing files are never replaced.
 pub fn plan_outputs_for(sources: &[String], output_dir: &str, requested: FileNameMode, ext: &str) -> Vec<(String, String)> {
-    plan_outputs_with_ext(sources, output_dir, requested, ext, random_suffix)
+    plan_outputs_named(sources, output_dir, requested, ext, "")
+}
+
+/// Full planner including the draft's custom main name. Only `Custom` reads
+/// `custom`; other modes ignore it. Custom names still honour in-batch and
+/// on-disk collisions with ` (2)`, ` (3)`, … while keeping the template's
+/// extension, so a custom name can never overwrite a source or existing file.
+pub fn plan_outputs_named(
+    sources: &[String],
+    output_dir: &str,
+    requested: FileNameMode,
+    ext: &str,
+    custom: &str,
+) -> Vec<(String, String)> {
+    plan_outputs_with_ext_custom(sources, output_dir, requested, ext, custom, random_suffix)
 }
 
 /// Default `.mp4` planner kept for existing callers and tests.
@@ -305,6 +399,9 @@ pub fn next_free_output_path_for(
                 return (final_path, work);
             }
         },
+        // The planned custom name is already sanitized. If someone creates
+        // that file mid-encode, number it exactly like an original collision.
+        FileNameMode::Custom => unique_output_path(output_dir, planned_name),
     }
 }
 
@@ -366,5 +463,56 @@ mod tests {
     fn windows_folder_keys_ignore_case_slash_direction_and_trailing_separator() {
         assert_eq!(folder_key(r"C:\Users\Me\Videos\\"), folder_key("c:/users/me/videos/"));
         assert_ne!(folder_key(r"C:\Videos"), folder_key(r"C:\Videos\Sub"));
+    }
+
+    #[test]
+    fn custom_names_are_sanitized_for_windows_without_hurting_unicode() {
+        assert_eq!(sanitize_custom_base("旅行 纪录片.final"), "旅行 纪录片.final");
+        assert_eq!(sanitize_custom_base(r#"a<b>c:d"e/f\g|h?i*j"#), "a_b_c_d_e_f_g_h_i_j");
+        assert_eq!(sanitize_custom_base("line\nbreak\0nul\tend"), "line_break_nul_end");
+        assert_eq!(sanitize_custom_base("  trailing dots and spaces...  "), "trailing dots and spaces");
+        assert_eq!(sanitize_custom_base("..."), "", "all-dot names are not valid Windows basenames");
+        assert_eq!(sanitize_custom_base("CON"), "_CON");
+        assert_eq!(sanitize_custom_base("com1.anything"), "_com1.anything");
+        assert_eq!(sanitize_custom_base("NUL.txt"), "_NUL.txt");
+        assert_eq!(sanitize_custom_base("console"), "console", "only real device names are reserved");
+        assert_eq!(sanitize_custom_base("COM10"), "COM10");
+        assert_eq!(sanitize_custom_base("   "), "");
+        let bounded = sanitize_custom_base(&"长".repeat(240));
+        assert_eq!(bounded.chars().count(), 180);
+        assert_eq!(default_custom_base(Some(r"D:\片库\旅行.final.MKV")), "旅行.final");
+        assert_eq!(default_custom_base(None), "");
+    }
+
+    #[test]
+    fn custom_output_uses_the_literal_base_numbers_collisions_and_never_overwrites() {
+        let out = std::env::temp_dir().join(format!("anque-naming-custom-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&out);
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join("成片.mp4"), b"already mine").unwrap();
+        let sources = vec![r"D:\src\first.mkv".to_string(), r"D:\src\second.mov".to_string()];
+        let out_text = out.to_string_lossy().into_owned();
+        let plan = plan_outputs_named(&sources, &out_text, FileNameMode::Custom, ".mp4", "成片");
+        assert_eq!(Path::new(&plan[0].1), out.join("成片 (2).mp4"), "an existing file is never overwritten");
+        assert_eq!(Path::new(&plan[1].1), out.join("成片 (3).mp4"), "a batch shares one custom name without clobbering its first output");
+        assert!(out.join("成片.mp4").is_file());
+        assert_eq!(fs::read(out.join("成片.mp4")).unwrap(), b"already mine");
+
+        // Blank or entirely invalid text falls back to the first source's
+        // sanitized main name, not a path separator or unnamed output.
+        let fallback = plan_outputs_named(&sources[..1], &out_text, FileNameMode::Custom, ".mkv", "   ");
+        assert_eq!(Path::new(&fallback[0].1), out.join("first.mkv"));
+        let explicit = plan_outputs_named(&sources, &out_text, FileNameMode::Custom, ".mkv", r"..\..\evil:name?");
+        assert_eq!(Path::new(&explicit[0].1).parent(), Some(out.as_path()));
+        assert_eq!(Path::new(&explicit[0].1).file_name().unwrap().to_string_lossy(), ".._.._evil_name_.mkv");
+        let reserved = plan_outputs_named(&sources[..1], &out_text, FileNameMode::Custom, ".mp4", "CON");
+        assert_eq!(Path::new(&reserved[0].1), out.join("_CON.mp4"));
+
+        // Late publication: if the custom destination appears mid-encode,
+        // number it instead of replacing that file.
+        let (retry, work) = next_free_output_path_for(&out, "成片.mp4", &sources[0], FileNameMode::Custom, ".mp4");
+        assert_eq!(retry, out.join("成片 (2).mp4"));
+        assert_eq!(work, out.join("成片 (2).mp4.part"));
+        let _ = fs::remove_dir_all(&out);
     }
 }

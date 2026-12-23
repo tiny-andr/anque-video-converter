@@ -93,6 +93,8 @@ fn run_template(
         backend_key: backend_key.to_string(),
         template,
         quality,
+        target_size_mib: None,
+        merge: false,
         prores_profile: profile,
         resolution: Resolution::Source,
         file_name_mode: FileNameMode::Original,
@@ -358,5 +360,70 @@ fn hevc_cpu_multisegment_encode_keeps_every_source_frame() {
     validate(&output, &ff, template, true);
     let actual = anque_video_converter::ffmpeg::count_video_frames(&ff, &output.to_string_lossy()).expect("count output frames");
     assert_eq!(actual, expected, "libx265 CPU output must keep every decoded source frame");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[ignore = "one real short H.264 publish plus a late-collision retry; roughly 1-3 s"]
+fn custom_filename_publishes_literally_then_numbers_a_late_collision_without_overwriting() {
+    let ff = ffmpeg();
+    let dir = scratch("custom-name");
+    let source = make_source(&ff, &dir, true, 2);
+    let out_dir = dir.join("成片输出");
+    fs::create_dir_all(&out_dir).unwrap();
+    let template = template_by_id("h264-mp4").unwrap();
+    let planned = out_dir.join("旅行成片_精选_.mp4");
+    let job = |batch_id: u64| BatchJob {
+        batch_id,
+        ffmpeg: ff.clone(),
+        backend_key: "h264_cpu".into(),
+        template,
+        quality: Quality::Low,
+        target_size_mib: None,
+        merge: false,
+        prores_profile: ProResProfile::DEFAULT,
+        resolution: Resolution::Source,
+        file_name_mode: FileNameMode::Custom,
+        concurrency: 1,
+        output_dir: out_dir.to_string_lossy().into_owned(),
+        sources: vec![source.to_string_lossy().into_owned()],
+        finals: vec![planned.to_string_lossy().into_owned()],
+        output_content: anque_video_converter::p0::OutputContent::FullVideo,
+        audio_format: anque_video_converter::p0::AudioFormat::M4a,
+        remux_only: false,
+        loudness: false,
+        copy_video_stream: true,
+        extras: Vec::new(),
+    };
+    let run = |job: BatchJob| -> String {
+        let (control, rx) = worker::spawn_batch(job);
+        let mut result = None;
+        loop {
+            match rx.recv_timeout(Duration::from_secs(120)).expect("worker reports") {
+                WorkerEvent::FileFinished { outcome: FileOutcome::Done { final_path }, .. } => result = Some(final_path),
+                WorkerEvent::FileFinished { outcome, .. } => panic!("custom-name job failed: {outcome:?}"),
+                WorkerEvent::AllFinished { stopped, .. } => {
+                    assert!(!stopped);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        drop(control);
+        result.expect("a finished custom-name output")
+    };
+    let first = PathBuf::from(run(job(1)));
+    assert_eq!(first, planned);
+    assert!(first.is_file());
+    validate(&first, &ff, template, true);
+    let original_bytes = fs::read(&first).unwrap();
+
+    // The originally planned file now belongs to the first result. The second
+    // task must still publish a playable result, numbered rather than replaced.
+    let second = PathBuf::from(run(job(2)));
+    assert_eq!(second, out_dir.join("旅行成片_精选_ (2).mp4"));
+    assert!(second.is_file());
+    assert_eq!(fs::read(&planned).unwrap(), original_bytes, "the first result occupying the planned custom name is untouched");
+    validate(&second, &ff, template, true);
     let _ = fs::remove_dir_all(&dir);
 }

@@ -77,6 +77,11 @@ impl ConverterApp {
                 y += 18.0 + 6.0 + 61.0 + 6.0 + 16.0 + 14.0; // two-row ProRes profile grid
             } else {
                 y += 18.0 + 6.0 + 32.0 + 6.0 + 16.0 + 14.0; // quality
+                if self.target_size_supported_now() {
+                    // Extra top gap, cap field, gap and caption. The bottom
+                    // gap after the caption is already in the quality row.
+                    y += 10.0 + 32.0 + 6.0 + 16.0;
+                }
             }
         }
         y += 18.0 + 6.0 + 32.0 + 12.0; // resolution
@@ -90,7 +95,10 @@ impl ConverterApp {
             y += 34.0 + 12.0; // loudness switch row
         }
         y += 18.0 + 6.0 + 32.0; // file name
-        y += if self.original_file_name_blocked() { 6.0 + 16.0 + 14.0 } else { 12.0 };
+        if self.file_name_mode == FileNameMode::Custom {
+            y += 6.0 + 34.0; // editable custom main name
+        }
+        y += if self.original_file_name_blocked() && self.file_name_mode != FileNameMode::Custom { 6.0 + 16.0 + 14.0 } else { 12.0 };
         y += 18.0 + 6.0 + 34.0; // save-to header + path well
         y += if self.output_path_valid() { 6.0 } else { 6.0 + 16.0 };
         y += 28.0 + 7.0 + 15.0 + 2.0; // buttons + naming note
@@ -126,6 +134,11 @@ impl ConverterApp {
         let show_grade = !audio_only;
         let is_prores = video == VideoCodec::ProRes && !audio_only && !self.remux_only;
         let backends: Vec<&'static Backend> = backends_for(video).collect();
+        // Until typed into, the custom field previews the first draft file's
+        // safe main name. Adding/removing/reordering the first file updates it.
+        if self.file_name_mode == FileNameMode::Custom && !self.custom_name_dirty {
+            self.custom_name = self.default_custom_name();
+        }
         let cs = self.now_params().control_state();
         // The Separate fast path is active only while that content mode is
         // selected. Its latched preference survives other kinds silently.
@@ -140,6 +153,7 @@ impl ConverterApp {
                 b.prores_profile,
                 b.resolution,
                 b.file_name_mode,
+                b.target_size_mib,
             )
         });
         // The popup is rendered after the scroll area from the card's actual
@@ -664,10 +678,14 @@ impl ConverterApp {
                 let grade_title = if is_prores { tr(lang, "prores_profile_section") } else { tr(lang, "quality") };
                 painter.text(pos2(x, y + 9.0), Align2::LEFT_CENTER, grade_title, sec_font.clone(), p.muted);
                 let mut knob_right = x + w;
+                let target_active = !is_prores && self.target_size_mb.is_some();
+                let target_supported = !is_prores && self.target_size_supported_now();
                 let grade_changed = match active {
-                    Some((_, _, aq, ap, _, _)) => {
+                    Some((_, _, aq, ap, _, _, at)) => {
                         if is_prores {
                             ap != self.prores_profile
+                        } else if target_active || at.is_some() {
+                            at != self.target_size_mb.map(|m| m as u64)
                         } else {
                             aq != self.quality
                         }
@@ -681,9 +699,14 @@ impl ConverterApp {
                     knob_right -= bw + 10.0;
                 }
                 if show_video_encoder {
-                    let knob_key = self.backend().map(|b| b.key).unwrap_or_else(|| first_backend_for(video).key);
-                    let knob = knob_summary_for(knob_key, self.quality, self.prores_profile);
-                    painter.text(pos2(knob_right, y + 9.0), Align2::RIGHT_CENTER, knob, theme::font_mono(10.5), p.faint);
+                    let knob = if target_active {
+                        tf(lang, "target_knob", &[("size", &self.target_size_mb.unwrap_or(0).to_string())])
+                    } else {
+                        let knob_key = self.backend().map(|b| b.key).unwrap_or_else(|| first_backend_for(video).key);
+                        knob_summary_for(knob_key, self.quality, self.prores_profile)
+                    };
+                    let knob_col = if target_active { p.accent_text } else { p.faint };
+                    painter.text(pos2(knob_right, y + 9.0), Align2::RIGHT_CENTER, knob, theme::font_mono(10.5), knob_col);
                 }
                 y += 18.0 + 6.0;
                 if is_prores {
@@ -746,9 +769,17 @@ impl ConverterApp {
                     // Sliding tonal thumb follows the selected quality tier.
                     let quality_idx = Quality::ALL.iter().position(|q| *q == self.quality).unwrap_or(1) as f32;
                     self.seg_anim.quality.approach([3.0 + quality_idx * cell_w, 3.0, cell_w, 26.0], dt);
-                    let thumb = self.seg_anim.quality.rect_in(seg);
-                    painter.rect_filled(thumb, CornerRadius::same(7), p.accent_tint);
-                    painter.rect_stroke(thumb, CornerRadius::same(7), Stroke::new(1.0, p.accent_border), StrokeKind::Inside);
+                    // Target-size mode replaces the tier: no tier is shown as
+                    // selected while the size cap is on. The cells stay
+                    // clickable and choosing one explicitly exits target mode.
+                    let thumb = if target_active {
+                        Rect::NOTHING
+                    } else {
+                        let thumb = self.seg_anim.quality.rect_in(seg);
+                        painter.rect_filled(thumb, CornerRadius::same(7), p.accent_tint);
+                        painter.rect_stroke(thumb, CornerRadius::same(7), Stroke::new(1.0, p.accent_border), StrokeKind::Inside);
+                        thumb
+                    };
                     for (i, q) in Quality::ALL.iter().enumerate() {
                         let cell = Rect::from_min_size(pos2(x + 3.0 + i as f32 * cell_w, y + 3.0), vec2(cell_w, 26.0));
                         let content = tr(lang, q.label_key());
@@ -756,7 +787,7 @@ impl ConverterApp {
                         let hit_r = Rect::from_center_size(cell.center(), vec2((tw + 24.0).max(cell_w), 26.0));
                         let r = ui.interact(hit_r, Id::new(("seg_quality", q.key())), if cs.quality { Sense::click() } else { Sense::hover() });
                         let r = if cs.quality { r.on_hover_cursor(CursorIcon::PointingHand) } else { r };
-                        let active_cell = *q == self.quality;
+                        let active_cell = !target_active && *q == self.quality;
                         if active_cell {
                             painter.text(cell.center(), Align2::CENTER_CENTER, content, qf.clone(), p.accent_text);
                         } else {
@@ -773,13 +804,149 @@ impl ConverterApp {
                         }
                     }
                     y += 32.0 + 6.0;
-                    let qdesc_key = match self.quality {
-                        Quality::High => "quality_desc_high",
-                        Quality::Medium => "quality_desc_medium",
-                        Quality::Low => "quality_desc_low",
-                    };
-                    painter.text(pos2(x + 2.0, y + 8.0), Align2::LEFT_CENTER, tr(lang, qdesc_key), theme::font(12.0), p.muted);
-                    y += 16.0 + 14.0;
+                    if target_active {
+                        let qdesc_key = match self.quality {
+                            Quality::High => "quality_desc_high",
+                            Quality::Medium => "quality_desc_medium",
+                            Quality::Low => "quality_desc_low",
+                        };
+                        // Remembered fallback tier stays readable but dimmed:
+                        // it is not what this task will use until target mode
+                        // is exited.
+                        let qdesc = tr(lang, qdesc_key);
+                        painter.text(pos2(x + 2.0, y + 8.0), Align2::LEFT_CENTER, qdesc, theme::font(12.0), p.faint);
+                    } else {
+                        let qdesc_key = match self.quality {
+                            Quality::High => "quality_desc_high",
+                            Quality::Medium => "quality_desc_medium",
+                            Quality::Low => "quality_desc_low",
+                        };
+                        painter.text(pos2(x + 2.0, y + 8.0), Align2::LEFT_CENTER, tr(lang, qdesc_key), theme::font(12.0), p.muted);
+                    }
+                    y += 16.0 + (if target_supported { 10.0 } else { 14.0 });
+                    if target_supported {
+                        // Target size belongs to this draft/task, not to a
+                        // global preset. While inactive it previews a muted
+                        // editable estimate; the moment the number changes
+                        // to a valid whole MB value the task enters target
+                        // mode and the original quality tier is no longer
+                        // active (it reappears only when the cap is cleared).
+                        let estimate_request = if target_active || self.draft_merge { None } else { self.draft_estimate_request() };
+                        let estimate_status = estimate_request
+                            .as_ref()
+                            .map(|r| self.estimator.status_for(&r.key))
+                            .unwrap_or(crate::estimate::EstimateStatus::Idle);
+                        // A finished real sample wins. While it is pending or if
+                        // it could not run, show the clearly-labelled rough
+                        // fallback so the field stays usable and never claims
+                        // a measurement it does not have.
+                        let estimate = if self.draft_merge && !target_active {
+                            // No grey suggestion in ordered-merge mode: the cap
+                            // is for the whole joined film, not the first clip.
+                            None
+                        } else {
+                            match estimate_status {
+                                crate::estimate::EstimateStatus::Ready { estimated_mib } => Some(estimated_mib),
+                                _ => self.target_size_estimate_mb(),
+                            }
+                        };
+                        let can_edit = cs.quality && (target_active || estimate.is_some() || self.draft_merge);
+                        let field = Rect::from_min_size(pos2(x, y), vec2(w, 32.0));
+                        let active_now = self.target_size_mb.is_some();
+                        painter.rect_filled(field, CornerRadius::same(9), if active_now { p.accent_tint } else { p.well });
+                        painter.rect_stroke(
+                            field,
+                            CornerRadius::same(9),
+                            Stroke::new(1.0, if active_now { p.accent_border } else { p.line }),
+                            StrokeKind::Inside,
+                        );
+                        let label = tr(lang, "target_size_label");
+                        let label_font = theme::font_semibold(12.0);
+                        let label_col = if active_now { p.accent_text } else if can_edit { p.muted } else { p.disabled };
+                        let label_galley = painter.layout_no_wrap(label.to_string(), label_font.clone(), label_col);
+                        let label_w = label_galley.size().x;
+                        painter.galley(pos2(field.left() + 12.0, field.center().y - label_galley.size().y * 0.5), label_galley, label_col);
+                        let unit = "MB";
+                        let unit_font = theme::font_mono(10.5);
+                        let unit_w = painter.layout_no_wrap(unit.to_string(), unit_font.clone(), p.faint).size().x;
+                        painter.text(pos2(field.right() - 12.0, field.center().y), Align2::RIGHT_CENTER, unit, unit_font, if can_edit { p.muted } else { p.disabled });
+                        let edit_rect = Rect::from_min_max(
+                            pos2(field.left() + 12.0 + label_w + 10.0, field.top() + 4.0),
+                            pos2(field.right() - 12.0 - unit_w - 8.0, field.bottom() - 4.0),
+                        );
+                        let mut number_buf = if active_now {
+                            self.target_size_text.clone()
+                        } else {
+                            estimate.map(|v| v.to_string()).unwrap_or_default()
+                        };
+                        let number_col = if active_now { p.accent_text } else if can_edit { p.muted } else { p.disabled };
+                        let er = ui.put(
+                            edit_rect,
+                            TextEdit::singleline(&mut number_buf)
+                                .id(Id::new("target_size_edit"))
+                                .frame(egui::Frame::NONE)
+                                .desired_width(f32::INFINITY)
+                                .font(theme::font_mono(13.0))
+                                .text_color(number_col)
+                                .hint_text(RichText::new("—").color(p.disabled))
+                                .margin(egui::Margin::ZERO)
+                                .interactive(can_edit),
+                        );
+                        if er.has_focus() && can_edit {
+                            painter.rect_stroke(field, CornerRadius::same(9), Stroke::new(1.5, p.accent), StrokeKind::Inside);
+                        }
+                        if er.changed() {
+                            self.target_size_text = number_buf.clone();
+                            let valid = number_buf.trim().parse::<u32>().ok().filter(|v| *v >= 1);
+                            if let Some(v) = valid {
+                                let entered_now = self.target_size_mb.is_none();
+                                self.target_size_mb = Some(v);
+                                self.preview_dirty = true;
+                                self.notice = None;
+                                if entered_now {
+                                    let line = tf(lang, "target_size_on_log", &[("size", &v.to_string())]);
+                                    self.log_normal(line);
+                                }
+                            }
+                            // Invalid intermediate text (empty, zero,
+                            // letters) never becomes a parameter. The last
+                            // valid cap stays in force and the caption below
+                            // says so instead of silently changing the task.
+                        }
+                        let active_now = self.target_size_mb.is_some();
+                        let invalid_text = active_now
+                            && self.target_size_text.trim().parse::<u32>().ok().filter(|v| *v >= 1).is_none();
+                        if er.lost_focus() && active_now && invalid_text {
+                            // Restore the still-active valid cap on blur so
+                            // the field never disagrees with the snapshot.
+                            self.target_size_text = self.target_size_mb.unwrap_or(0).to_string();
+                        }
+                        y += 32.0 + 6.0;
+                        let (hint_key, hint_col) = if active_now && invalid_text {
+                            ("target_size_invalid_hint", p.accent_text)
+                        } else if active_now && self.draft_merge {
+                            ("target_size_merge_active_hint", p.accent_text)
+                        } else if active_now {
+                            ("target_size_active_hint", p.accent_text)
+                        } else if self.draft_merge {
+                            ("target_size_merge_hint", p.muted)
+                        } else if estimate.is_none() {
+                            ("target_size_waiting_hint", p.muted)
+                        } else {
+                            match estimate_status {
+                                crate::estimate::EstimateStatus::Ready { .. } => ("target_size_inactive_hint", p.muted),
+                                crate::estimate::EstimateStatus::Sampling => ("target_size_sampling_hint", p.muted),
+                                crate::estimate::EstimateStatus::Unavailable | crate::estimate::EstimateStatus::Idle => {
+                                    ("target_size_rough_hint", p.muted)
+                                }
+                            }
+                        };
+                        let hint_font = theme::font(12.0);
+                        let hint = self.elide(&painter, tr(lang, hint_key), &hint_font, w - 4.0);
+                        painter.text(pos2(x + 2.0, y + 8.0), Align2::LEFT_CENTER, hint, hint_font, hint_col);
+                        let _ = er.on_hover_text(tr(lang, if self.draft_merge { "target_size_merge_tip" } else { "target_size_tip" }));
+                        y += 16.0 + 14.0;
+                    }
                 }
                 dim_groups.push((Rect::from_min_max(pos2(x, quality_group_y0), pos2(x + w, y - 14.0)), self.control_anim.quality));
                 } // show_grade
@@ -789,7 +956,7 @@ impl ConverterApp {
                 let res_group_y0 = y;
                 painter.text(pos2(x, y + 9.0), Align2::LEFT_CENTER, tr(lang, "resolution"), sec_font.clone(), p.muted);
                 let mut res_right = x + w;
-                if let Some((_, _, _, _, ar, _)) = active {
+                if let Some((_, _, _, _, ar, _, _)) = active {
                     if ar != self.resolution {
                         let badge = tr(lang, "next_batch_badge");
                         let bw = painter.layout_no_wrap(badge.to_string(), theme::font_semibold(11.0), Color32::WHITE).size().x;
@@ -852,7 +1019,7 @@ impl ConverterApp {
                 let name_blocked = self.original_file_name_blocked();
                 let effective_name_mode = self.effective_file_name_mode();
                 painter.text(pos2(x, y + 9.0), Align2::LEFT_CENTER, tr(lang, "file_name_section"), sec_font.clone(), p.muted);
-                if let Some((_, _, _, _, _, am)) = active {
+                if let Some((_, _, _, _, _, am, _)) = active {
                     if am != effective_name_mode {
                         let badge = tr(lang, "next_batch_badge");
                         painter.text(pos2(x + w, y + 9.0), Align2::RIGHT_CENTER, badge, theme::font_semibold(11.0), p.accent_text);
@@ -862,7 +1029,7 @@ impl ConverterApp {
                 let seg = Rect::from_min_size(pos2(x, y), vec2(w, 32.0));
                 painter.rect_filled(seg, CornerRadius::same(9), p.well);
                 painter.rect_stroke(seg, CornerRadius::same(9), Stroke::new(1.0, p.line), StrokeKind::Inside);
-                let name_cell_w = (w - 6.0) / 2.0;
+                let name_cell_w = (w - 6.0) / FileNameMode::ALL.len() as f32;
                 let name_idx = FileNameMode::ALL.iter().position(|m| *m == effective_name_mode).unwrap_or(0) as f32;
                 self.seg_anim.file_name.approach([3.0 + name_idx * name_cell_w, 3.0, name_cell_w, 26.0], dt);
                 let name_thumb = self.seg_anim.file_name.rect_in(seg);
@@ -901,24 +1068,65 @@ impl ConverterApp {
                         painter.rect_stroke(cell.expand(1.0), CornerRadius::same(8), Stroke::new(1.5, p.accent), StrokeKind::Inside);
                     }
                     let clicked = !disabled && r.clicked();
-                    if disabled {
-                        let _ = r.on_hover_text(tr(lang, "file_name_original_blocked_tip"));
-                    } else if clicked {
+                    if *mode == FileNameMode::Original {
+                        let tip = if name_blocked {
+                            format!("{}\n{}", tr(lang, "tip_file_name_original"), tr(lang, "file_name_original_blocked_tip"))
+                        } else {
+                            tr(lang, "tip_file_name_original").to_string()
+                        };
+                        let _ = r.on_hover_text(tip);
+                    }
+                    if clicked {
                         actions.push(Action::SetFileNameMode(*mode));
                     }
                 }
-                if name_blocked {
-                    // The only caption kept under either track: a real conflict
-                    // that changed the mode and needs to stay visible.
-                    y += 32.0 + 6.0;
+                y += 32.0;
+                if self.file_name_mode == FileNameMode::Custom {
+                    // Editable main name; the container extension is fixed by
+                    // the output template and shown read-only on the right.
+                    y += 6.0;
+                    let field = Rect::from_min_size(pos2(x, y), vec2(w, 34.0));
+                    painter.rect_filled(field, CornerRadius::same(9), p.well);
+                    painter.rect_stroke(field, CornerRadius::same(9), Stroke::new(1.0, p.line), StrokeKind::Inside);
+                    let ext = p0::output_extension(self.template, self.output_content, self.audio_format);
+                    let ext_font = theme::font_mono(11.5);
+                    let ext_w = painter.layout_no_wrap(ext.to_string(), ext_font.clone(), p.muted).size().x;
+                    let ext_pos = pos2(field.right() - 11.0, field.center().y);
+                    painter.text(ext_pos, Align2::RIGHT_CENTER, ext, ext_font, p.muted);
+                    let edit_inner = Rect::from_min_max(pos2(field.left() + 11.0, field.top() + 6.0), pos2(field.right() - ext_w - 18.0, field.bottom() - 6.0));
+                    let mut buf = self.custom_name.clone();
+                    let er = ui.put(
+                        edit_inner,
+                        TextEdit::singleline(&mut buf)
+                            .id(Id::new("custom_output_name_edit"))
+                            .frame(egui::Frame::NONE)
+                            .desired_width(f32::INFINITY)
+                            .font(theme::font(12.5))
+                            .text_color(if !cs.file_name_mode { p.disabled } else { p.text })
+                            .hint_text(RichText::new(tr(lang, "file_name_custom_hint")).color(p.disabled))
+                            .margin(egui::Margin::ZERO)
+                            .interactive(cs.file_name_mode),
+                    );
+                    if er.has_focus() {
+                        painter.rect_stroke(field, CornerRadius::same(9), Stroke::new(1.5, p.accent), StrokeKind::Inside);
+                    }
+                    if er.changed() {
+                        self.custom_name = buf;
+                        self.custom_name_dirty = true;
+                        self.preview_dirty = true;
+                    }
+                    y += 34.0;
+                }
+                let forced_suffix_warning = name_blocked && self.file_name_mode != FileNameMode::Custom;
+                if forced_suffix_warning {
+                    // A real conflict that changed the mode and must stay visible.
+                    y += 6.0;
                     let warn_font = theme::font(12.0);
                     let warn = self.elide(&painter, tr(lang, "file_name_desc_blocked"), &warn_font, w - 4.0);
                     painter.text(pos2(x + 2.0, y + 8.0), Align2::LEFT_CENTER, warn, warn_font, p.accent_text);
                     y += 16.0 + 14.0;
                 } else {
-                    // No helper caption for Original or Random suffix: the
-                    // extension readout above and the mode names are enough.
-                    y += 32.0 + 12.0;
+                    y += 12.0;
                 }
                 dim_groups.push((Rect::from_min_max(pos2(x, name_y0), pos2(x + w, y - 12.0)), self.control_anim.file_name_mode));
 
@@ -1050,6 +1258,13 @@ impl ConverterApp {
                     theme::font(10.5),
                     p.faint,
                 );
+            } else if let Some(problem) = self.merge_draft_problem() {
+                // Show the concrete merge precondition right above the same
+                // Add to Queue button used by every other draft kind.
+                let hint = tr(lang, problem);
+                let font = theme::font(10.5);
+                let shown = self.elide(&painter, hint, &font, fw);
+                painter.text(pos2(fx + fw / 2.0, fixed_top - 2.0), Align2::CENTER_CENTER, shown, font, p.accent_text);
             }
         }
 
@@ -1184,7 +1399,7 @@ impl ConverterApp {
         // This picker is its own foreground Area with raw keyboard/pointer
         // handling, so a disabled main Ui does not silence it. Dismiss it as
         // soon as a modal dialog takes ownership of input.
-        if self.trim_dialog.is_some() || self.subtitle_dialog.is_some() || self.close_dialog || self.update_needs_poll() {
+        if self.trim_dialog.is_some() || self.subtitle_dialog.is_some() || self.close_dialog || self.is_updating() {
             self.template_menu_open = false;
             return;
         }

@@ -30,6 +30,10 @@ struct TrimDialog {
     playhead: f64,
     playing: bool,
     drag: Option<TrimDrag>,
+    /// Set when a progress-bar scrub interrupts active playback: releasing
+    /// the bar seeks to the chosen frame and continues playing from there.
+    /// Boundary-handle drags still stop on release.
+    resume_after_scrub: bool,
 }
 
 impl TrimDialog {
@@ -60,6 +64,9 @@ struct SubtitleDialog {
     embedded: Option<Vec<EmbeddedSubtitle>>,
     embedded_error: Option<String>,
     error: Option<String>,
+    /// Transient panel guidance for multi-file loading (for example: several
+    /// candidates were added while burn-in can paint only one).
+    hint: Option<String>,
 }
 
 fn probe_clip_meta(ffmpeg: &str, path: &str) -> Result<p0::ClipMeta, String> {
@@ -122,8 +129,40 @@ fn trim_seek_preview(dlg: &TrimDialog) {
 }
 
 fn trim_set_playhead(dlg: &mut TrimDialog, meta: &p0::ClipMeta, sec: f64) {
+    dlg.resume_after_scrub = false;
     trim_move_playhead(dlg, meta, sec);
     trim_seek_preview(dlg);
+}
+
+/// A timeline gesture starts. Active playback freezes while the pointer owns
+/// the playhead so frames cannot fight the drag. Only a plain playhead scrub
+/// remembers to resume; dragging a trim boundary is a deliberate pause.
+fn trim_begin_drag(dlg: &mut TrimDialog, kind: TrimDrag) {
+    let was_playing = dlg.playing;
+    if was_playing {
+        if let Some(engine) = &dlg.engine {
+            let _ = engine.pause();
+        }
+    }
+    dlg.playing = false;
+    dlg.resume_after_scrub = was_playing && kind == TrimDrag::Playhead;
+    dlg.drag = Some(kind);
+}
+
+/// Commit the gesture's single exact seek on release. A scrub that started
+/// during playback resumes from the clicked frame; a paused preview (or a
+/// boundary drag) stays paused on the frame under the pointer.
+fn trim_finish_drag(dlg: &mut TrimDialog) {
+    dlg.drag = None;
+    let resume = std::mem::take(&mut dlg.resume_after_scrub);
+    dlg.playing = resume;
+    if let Some(engine) = &dlg.engine {
+        let _ = engine.pause();
+        let _ = engine.seek_exact(dlg.playhead);
+        if resume {
+            let _ = engine.play();
+        }
+    }
 }
 
 fn trim_apply_drag(dlg: &mut TrimDialog, meta: &p0::ClipMeta, track: Rect, kind: TrimDrag, x: f32) {
@@ -213,7 +252,11 @@ impl ConverterApp {
         }
         // Audio-only output has no picture or subtitle muxing; keep the
         // attachment for a later video batch but do not promise it on screen.
-        if self.output_content != OutputContent::AudioOnly && !ex.subtitles.is_empty() {
+        if self.output_content != OutputContent::AudioOnly && ex.burn_in {
+            if let Some(one) = ex.burn_subtitle() {
+                chips.push(tf(self.lang, "chip_subtitles_burn", &[("detail", &subtitle_summary(&[one.to_string()]))]));
+            }
+        } else if self.output_content != OutputContent::AudioOnly && !ex.subtitles.is_empty() {
             chips.push(tf(self.lang, "chip_subtitles", &[("detail", &subtitle_summary(&ex.subtitles))]));
         }
         // Re-encoding omits every embedded track already; only remux carries
@@ -273,6 +316,7 @@ impl ConverterApp {
             playhead: 0.0,
             playing: false,
             drag: None,
+            resume_after_scrub: false,
         });
     }
 
@@ -298,7 +342,7 @@ impl ConverterApp {
         if !self.extras.contains_key(&id) {
             let found = subtitles::discover_external(&path);
             if !found.is_empty() {
-                self.extras.insert(id, TaskExtras { trim: None, subtitles: found, removed_subtitles: Vec::new() });
+                self.extras.insert(id, TaskExtras { subtitles: found, ..Default::default() });
             }
         }
         let selected = self.extras.get(&id).map(|e| e.subtitles.clone()).unwrap_or_default();
@@ -323,30 +367,95 @@ impl ConverterApp {
             embedded: None,
             embedded_error: None,
             error: None,
+            hint: None,
         });
     }
 
     // ------------------------------------------------------------ batch-level setters
+    fn has_draft_trim(&self) -> bool {
+        self.queue.iter().any(|f| self.extras.get(&f.id).and_then(|e| e.trim).is_some())
+    }
+
+    fn has_draft_burn(&self) -> bool {
+        self.queue.iter().any(|f| self.extras.get(&f.id).map(|e| e.burn_in && !e.subtitles.is_empty()).unwrap_or(false))
+    }
+
+    /// Whether the current draft kind/params can use target-size compression:
+    /// only lossy video re-encoding of the single main picture (Convert or
+    /// Video only). Remux, audio extraction, ProRes and Separate are excluded.
+    fn target_size_supported_now(&self) -> bool {
+        matches!(self.output_content, OutputContent::FullVideo | OutputContent::VideoOnly)
+            && !self.remux_only
+            && matches!(self.template.video, VideoCodec::H264 | VideoCodec::Hevc | VideoCodec::Av1 | VideoCodec::Vp9)
+    }
+
+    /// Leave target-size mode and fall back to the remembered quality tier.
+    fn clear_target_size_mode(&mut self) -> bool {
+        let was_active = self.target_size_mb.take().is_some();
+        self.target_size_text.clear();
+        was_active
+    }
+
+    /// Fast fallback shown only while the real sample is pending or when a
+    /// trial encode is unavailable (missing backend, unreadable media, encoder
+    /// refused the sample). It is a rough heuristic from the first draft
+    /// file's byte size, codec and quality tier — never presented as a
+    /// measured result. Ready samples come from `estimator.latest()`.
+    fn target_size_estimate_mb(&self) -> Option<u32> {
+        let first = self.queue.first()?;
+        let bytes = std::fs::metadata(&first.path).ok()?.len();
+        if bytes == 0 {
+            return None;
+        }
+        let quality_factor = match self.quality {
+            Quality::High => 0.72,
+            Quality::Medium => 0.50,
+            Quality::Low => 0.32,
+        };
+        let codec_factor = match self.template.video {
+            VideoCodec::Av1 => 0.80,
+            VideoCodec::Hevc => 0.88,
+            VideoCodec::Vp9 => 0.80,
+            _ => 1.0,
+        };
+        let mb = (bytes as f64 / (1024.0 * 1024.0) * quality_factor * codec_factor).round();
+        Some(mb.clamp(1.0, u32::MAX as f64) as u32)
+    }
+
     fn set_output_content(&mut self, next: OutputContent) {
         if self.output_content == next {
             return;
         }
+        // Hard-subtitle burn-in paints pixels during a video re-encode.
+        // Audio-only produces no picture at all, so refuse the switch until
+        // the draft is returned to soft subtitle embedding.
+        if next == OutputContent::AudioOnly && self.has_draft_burn() {
+            self.set_notice(
+                NoticeKind::Warn,
+                self.t("subs_burn_blocked_title").into(),
+                self.t("audio_only_blocked_burn_body").into(),
+            );
+            return;
+        }
         self.output_content = next;
+        // Target-size compression only exists for full-video / video-only
+        // re-encoding of the main picture.
+        if !matches!(next, OutputContent::FullVideo | OutputContent::VideoOnly) && self.clear_target_size_mode() {
+            self.log_normal(tr(self.lang, "log_target_size_cleared"));
+        }
         // Remux-only is defined exclusively for whole full-video files.
         if next != OutputContent::FullVideo {
             self.remux_only = false;
         }
         // Same rule whether Separate was chosen from the task picker or from
         // this in-sidebar Output content segmented control: an existing trim
-        // range needs the encoder path, so the incompatible fast-copy default
-        // turns off explicitly (with a notice) instead of carrying into a
-        // snapshot that could only fail preflight.
-        if next == OutputContent::Separate
-            && self.copy_video_stream
-            && self.queue.iter().any(|f| self.extras.get(&f.id).and_then(|e| e.trim).is_some())
-        {
+        // range or burned subtitle needs the encoder path, so the incompatible
+        // fast-copy default turns off explicitly (with a notice) instead of
+        // carrying into a snapshot that could only fail preflight.
+        if next == OutputContent::Separate && self.copy_video_stream && (self.has_draft_trim() || self.has_draft_burn()) {
             self.copy_video_stream = false;
-            self.set_notice(NoticeKind::Warn, self.t("copy_video_blocked_title").into(), self.t("copy_video_auto_off_trim").into());
+            let body = if self.has_draft_trim() { self.t("copy_video_auto_off_trim") } else { self.t("copy_video_auto_off_burn") };
+            self.set_notice(NoticeKind::Warn, self.t("copy_video_blocked_title").into(), body.into());
         }
         self.preview_dirty = true;
         let line = tf(self.lang, "log_output_content_switched", &[("label", tr(self.lang, output_content_label_key(next)))]);
@@ -368,8 +477,12 @@ impl ConverterApp {
             return;
         }
         if enabled {
-            if self.queue.iter().any(|f| self.extras.get(&f.id).and_then(|e| e.trim).is_some()) {
+            if self.has_draft_trim() {
                 self.set_notice(NoticeKind::Warn, self.t("remux_blocked_title").into(), self.t("remux_blocked_body").into());
+                return;
+            }
+            if self.has_draft_burn() {
+                self.set_notice(NoticeKind::Warn, self.t("remux_blocked_title").into(), self.t("remux_blocked_burn_body").into());
                 return;
             }
             // Only whole full-video files can be remuxed. Choosing it is an
@@ -378,6 +491,9 @@ impl ConverterApp {
             self.output_content = OutputContent::FullVideo;
             self.loudness = false;
             self.remux_only = true;
+            if self.clear_target_size_mode() {
+                self.log_normal(tr(self.lang, "log_target_size_cleared"));
+            }
             self.log(tf(self.lang, "log_remux_on", &[]), LogTone::Accent);
         } else {
             self.remux_only = false;
@@ -395,11 +511,19 @@ impl ConverterApp {
         if self.output_content != OutputContent::Separate || self.copy_video_stream == enabled {
             return;
         }
-        if enabled && self.queue.iter().any(|f| self.extras.get(&f.id).and_then(|e| e.trim).is_some()) {
+        if enabled && self.has_draft_trim() {
             self.set_notice(
                 NoticeKind::Warn,
                 self.t("copy_video_blocked_title").into(),
                 self.t("copy_video_blocked_body").into(),
+            );
+            return;
+        }
+        if enabled && self.has_draft_burn() {
+            self.set_notice(
+                NoticeKind::Warn,
+                self.t("copy_video_blocked_title").into(),
+                self.t("copy_video_blocked_burn_body").into(),
             );
             return;
         }
@@ -507,17 +631,12 @@ impl ConverterApp {
                 } else {
                     TrimDrag::Playhead
                 };
-                // Stop active playback immediately, but do not decode while
-                // the pointer moves. The handle and readouts update from pure
-                // frame arithmetic on every move; libmpv gets one exact seek
-                // when the gesture ends.
-                if dlg.playing {
-                    if let Some(engine) = &dlg.engine {
-                        let _ = engine.pause();
-                    }
-                    dlg.playing = false;
-                }
-                dlg.drag = Some(kind);
+                // Freeze active playback while the pointer moves, but do not
+                // decode intermediates. The handle and readouts update from
+                // pure frame arithmetic; libmpv gets one exact seek on release
+                // and resumes automatically if this was a playhead scrub that
+                // interrupted playing preview.
+                trim_begin_drag(dlg, kind);
                 trim_apply_drag(dlg, meta, track, kind, pos.x);
                 ctx.request_repaint();
             }
@@ -528,9 +647,10 @@ impl ConverterApp {
                     ctx.request_repaint();
                 }
             } else {
-                dlg.drag = None;
                 // Lazy decode: only the resting frame after release is fetched.
-                trim_seek_preview(dlg);
+                // If playback was active when the progress bar was pressed,
+                // resume from the clicked frame instead of leaving it paused.
+                trim_finish_drag(dlg);
                 ctx.request_repaint();
             }
         }
@@ -884,6 +1004,78 @@ impl ConverterApp {
         }
     }
 
+    /// Accept a multi-file selection or an OS drop inside the subtitle panel.
+    /// Unsupported entries are ignored with a visible count; soft mode selects
+    /// every accepted subtitle. Burn mode renders one, so one dropped file is
+    /// adopted while several files become candidates and wait for an explicit
+    /// radio choice instead of silently keeping only the last one.
+    fn add_subtitle_files_to_dialog(&mut self, dlg: &mut SubtitleDialog, raw_paths: Vec<String>, ctx: &egui::Context) {
+        let lang = self.lang;
+        let mut valid: Vec<String> = Vec::new();
+        let mut ignored = 0usize;
+        for raw in raw_paths {
+            let trimmed = raw.trim().trim_matches('"');
+            if trimmed.is_empty() {
+                continue;
+            }
+            let path = clean_path(trimmed);
+            let p = Path::new(&path);
+            let is_sub = p
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| matches!(e.to_ascii_lowercase().as_str(), "srt" | "ass" | "ssa" | "vtt"))
+                .unwrap_or(false);
+            if !p.is_file() || !is_sub {
+                ignored += 1;
+                continue;
+            }
+            if !valid.iter().any(|v| v.eq_ignore_ascii_case(&path)) {
+                valid.push(path);
+            }
+        }
+        if valid.is_empty() {
+            if ignored > 0 {
+                dlg.hint = Some(tf(lang, "subs_ignored_hint", &[("n", &ignored.to_string())]));
+            }
+            return;
+        }
+        let incoming = valid.len();
+        for path in &valid {
+            if !dlg.available.iter().any(|a| a.eq_ignore_ascii_case(path)) {
+                dlg.available.push(path.clone());
+            }
+        }
+        let burn_mode = self.extras.get(&dlg.item_id).map(|e| e.burn_in).unwrap_or(false);
+        let mut hint = String::new();
+        if burn_mode {
+            if incoming == 1 {
+                let entry = self.extras.entry(dlg.item_id).or_default();
+                entry.burn_in = true;
+                entry.subtitles = vec![valid[0].clone()];
+            } else {
+                hint = tf(lang, "subs_multi_burn_hint", &[("n", &incoming.to_string())]);
+            }
+        } else {
+            let entry = self.extras.entry(dlg.item_id).or_default();
+            for path in &valid {
+                if !entry.subtitles.iter().any(|s| s.eq_ignore_ascii_case(path)) {
+                    entry.subtitles.push(path.clone());
+                }
+            }
+            hint = tf(lang, "subs_loaded_hint", &[("n", &incoming.to_string())]);
+        }
+        if ignored > 0 {
+            let more = tf(lang, "subs_ignored_hint", &[("n", &ignored.to_string())]);
+            if !hint.is_empty() {
+                hint.push(' ');
+            }
+            hint.push_str(&more);
+        }
+        dlg.hint = (!hint.is_empty()).then_some(hint);
+        dlg.error = None;
+        ctx.request_repaint();
+    }
+
     fn draw_subtitle_dialog(&mut self, ui: &mut Ui, ctx: &egui::Context) {
         let Some(mut dlg) = self.subtitle_dialog.take() else { return };
         let p = self.pal.clone();
@@ -892,6 +1084,7 @@ impl ConverterApp {
         let mut close = false;
         let mut apply = false;
         let mut add_files = false;
+        let files_hovered = ctx.input(|i| !i.raw.hovered_files.is_empty());
 
         // Non-blocking embedded stream listing.
         let list_event = dlg.embedded_rx.as_ref().map(|rx| rx.try_recv());
@@ -913,11 +1106,27 @@ impl ConverterApp {
 
         let selected = self.extras.get(&dlg.item_id).map(|e| e.subtitles.clone()).unwrap_or_default();
         let mut removed: Vec<usize> = self.extras.get(&dlg.item_id).map(|e| e.removed_subtitles.clone()).unwrap_or_default();
+        // Delivery mode is exclusive per file: soft-embed tracks (default)
+        // or burn exactly one subtitle into the re-encoded picture.
+        let mut burn_in = self.extras.get(&dlg.item_id).map(|e| e.burn_in).unwrap_or(false);
+        let mut style_unified = self.extras.get(&dlg.item_id).map(|e| e.subtitle_style == SubtitleStyle::Unified).unwrap_or(false);
+        let selected_is_authored_ass = selected.len() == 1
+            && Path::new(&selected[0])
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| matches!(e.to_ascii_lowercase().as_str(), "ass" | "ssa"))
+                .unwrap_or(false);
+        let burn_capable = !self.remux_only
+            && self.output_content != OutputContent::AudioOnly
+            && !(self.output_content == OutputContent::Separate && self.copy_video_stream);
+        let has_burnable_file = dlg.available.iter().any(|p| p0::burn_in_supported(p) && Path::new(p).is_file());
         let mut unsupported: Option<String> = None;
-        for path in &selected {
-            if !p0::subtitle_supported(path, container) {
-                unsupported = Some(path.clone());
-                break;
+        if !burn_in {
+            for path in &selected {
+                if !p0::subtitle_supported(path, container) {
+                    unsupported = Some(path.clone());
+                    break;
+                }
             }
         }
 
@@ -961,6 +1170,105 @@ impl ConverterApp {
                 }
                 ui.add_space(6.0);
 
+                // Delivery mode, chosen first: embed as subtitle track(s) or
+                // burn into the picture. The two are mutually exclusive; the
+                // burn choice is unavailable whenever the current task would
+                // copy compressed video instead of re-encoding it.
+                let mode_font = theme::font_semibold(12.0);
+                let soft_label = tr(lang, "subs_mode_soft");
+                let burn_label = tr(lang, "subs_mode_burn");
+                let soft_w = self.measure_button(ui, soft_label, None, mode_font.clone(), 10.0).max(126.0);
+                let burn_w = self.measure_button(ui, burn_label, None, mode_font.clone(), 10.0).max(112.0);
+                let (mode_row, _) = ui.allocate_exact_size(vec2(inner_w, 32.0), Sense::hover());
+                let soft_rect = Rect::from_min_size(pos2(mode_row.left(), mode_row.top() + 1.0), vec2(soft_w, 30.0));
+                let burn_rect = Rect::from_min_size(pos2(soft_rect.right() + 8.0, mode_row.top() + 1.0), vec2(burn_w, 30.0));
+                let soft_kind = if burn_in { BtnKind::Secondary } else { BtnKind::Primary };
+                if self.button(ui, soft_rect, Id::new("p0_subs_mode_soft"), soft_label, None, soft_kind, true, mode_font.clone(), 10).1 && burn_in {
+                    if let Some(entry) = self.extras.get_mut(&dlg.item_id) {
+                        entry.burn_in = false;
+                    }
+                    burn_in = false;
+                    unsupported = None;
+                    dlg.hint = None;
+                    ctx.request_repaint();
+                }
+                let burn_enabled = burn_capable && has_burnable_file;
+                let burn_kind = if burn_in { BtnKind::Primary } else { BtnKind::Secondary };
+                if self.button(ui, burn_rect, Id::new("p0_subs_mode_burn"), burn_label, None, burn_kind, burn_enabled, mode_font.clone(), 10).1 && !burn_in && burn_enabled {
+                    let first_supported = dlg.available.iter().find(|p| p0::burn_in_supported(p) && Path::new(p).is_file()).cloned();
+                    let entry = self.extras.entry(dlg.item_id).or_default();
+                    entry.burn_in = true;
+                    // Burn-in renders one file: keep the first current choice
+                    // if it is burnable, otherwise adopt the first available.
+                    if entry.subtitles.first().map(|p| !p0::burn_in_supported(p)).unwrap_or(true) {
+                        entry.subtitles.clear();
+                    }
+                    if entry.subtitles.len() > 1 {
+                        entry.subtitles.truncate(1);
+                    }
+                    if entry.subtitles.is_empty() {
+                        if let Some(first) = first_supported {
+                            entry.subtitles.push(first);
+                        }
+                    }
+                    burn_in = true;
+                    unsupported = None;
+                    dlg.hint = None;
+                    ctx.request_repaint();
+                }
+                let mode_note = if !burn_capable {
+                    "subs_burn_unavailable_short"
+                } else if !has_burnable_file {
+                    "subs_burn_needs_file_short"
+                } else {
+                    ""
+                };
+                if !mode_note.is_empty() {
+                    let note_font = theme::font(11.0);
+                    let note_x = burn_rect.right() + 12.0;
+                    let note = self.elide(&painter, tr(lang, mode_note), &note_font, (mode_row.right() - note_x).max(0.0));
+                    painter.text(pos2(note_x, mode_row.center().y), Align2::LEFT_CENTER, note, note_font, p.faint);
+                }
+                ui.add_space(8.0);
+
+                // Burn-in typography. Plain text always receives the adaptive
+                // Clear style; authored ASS/SSA can keep its own design or be
+                // explicitly unified, never changed behind the user's back.
+                if burn_in {
+                    let (style_row, _) = ui.allocate_exact_size(vec2(inner_w, 30.0), Sense::hover());
+                    let sf = theme::font(11.5);
+                    let label = tr(lang, "subs_style_label");
+                    let label_rect = painter.text(pos2(style_row.left() + 2.0, style_row.center().y), Align2::LEFT_CENTER, label, theme::font_semibold(11.5), p.muted);
+                    if selected_is_authored_ass {
+                        let mut x = label_rect.right() + 12.0;
+                        let keep_label = tr(lang, "subs_style_keep");
+                        let unified_label = tr(lang, "subs_style_unified");
+                        let kw = self.measure_button(ui, keep_label, None, theme::font_semibold(11.5), 9.0).max(104.0);
+                        let keep_rect = Rect::from_min_size(pos2(x, style_row.top() + 2.0), vec2(kw, 26.0));
+                        x += kw + 6.0;
+                        let uw = self.measure_button(ui, unified_label, None, theme::font_semibold(11.5), 9.0).max(122.0);
+                        let unified_rect = Rect::from_min_size(pos2(x, style_row.top() + 2.0), vec2(uw, 26.0));
+                        if self.button(ui, keep_rect, Id::new("p0_subs_style_keep"), keep_label, None, if style_unified { BtnKind::Secondary } else { BtnKind::Primary }, true, theme::font_semibold(11.5), 8).1 && style_unified {
+                            if let Some(entry) = self.extras.get_mut(&dlg.item_id) {
+                                entry.subtitle_style = SubtitleStyle::Auto;
+                            }
+                            style_unified = false;
+                            ctx.request_repaint();
+                        }
+                        if self.button(ui, unified_rect, Id::new("p0_subs_style_unified"), unified_label, None, if style_unified { BtnKind::Primary } else { BtnKind::Secondary }, true, theme::font_semibold(11.5), 8).1 && !style_unified {
+                            self.extras.entry(dlg.item_id).or_default().subtitle_style = SubtitleStyle::Unified;
+                            style_unified = true;
+                            ctx.request_repaint();
+                        }
+                    } else {
+                        let note = tr(lang, "subs_style_auto_note");
+                        let max = (style_row.right() - label_rect.right() - 14.0).max(40.0);
+                        let note_show = self.elide(&painter, note, &sf, max);
+                        painter.text(pos2(label_rect.right() + 12.0, style_row.center().y), Align2::LEFT_CENTER, note_show, sf, p.faint);
+                    }
+                    ui.add_space(6.0);
+                }
+
                 // External subtitles section heading.
                 let (sec_head, _) = ui.allocate_exact_size(vec2(inner_w, 24.0), Sense::hover());
                 painter.text(pos2(sec_head.left(), sec_head.center().y), Align2::LEFT_CENTER, tr(lang, "subs_external_section"), theme::font_semibold(12.5), p.muted);
@@ -968,6 +1276,16 @@ impl ConverterApp {
                 let add_font = theme::font_semibold(12.0);
                 let add_w = self.measure_button(ui, add_label, Some(Icon::Plus), add_font.clone(), 10.0);
                 let add_rect = Rect::from_min_size(pos2(sec_head.right() - add_w, sec_head.top()), vec2(add_w, 24.0));
+                // Quiet affordance: multi-file drops work anywhere on the panel,
+                // and the list below paints an explicit accept state on hover.
+                let drop_hint = tr(lang, "subs_drop_hint_short");
+                let drop_font = theme::font(11.0);
+                let hint_right = add_rect.left() - 10.0;
+                let hint_left = sec_head.left() + 132.0;
+                if hint_right - hint_left > 48.0 {
+                    let shown_hint = self.elide(&painter, drop_hint, &drop_font, hint_right - hint_left);
+                    painter.text(pos2(hint_right, sec_head.center().y), Align2::RIGHT_CENTER, shown_hint, drop_font, p.faint);
+                }
                 if self.button(ui, add_rect, Id::new("p0_subs_add"), add_label, Some(Icon::Plus), BtnKind::Secondary, true, add_font, 6).1 {
                     add_files = true;
                 }
@@ -1003,7 +1321,11 @@ impl ConverterApp {
                             let row_w = inner_w - 12.0;
                             for path in dlg.available.clone() {
                                 let checked = selected.iter().any(|s| s.eq_ignore_ascii_case(&path));
-                                let supported = p0::subtitle_supported(&path, container);
+                                // Burn mode renders pixels and therefore accepts
+                                // any libass-readable text subtitle regardless
+                                // of the output container; soft mode keeps the
+                                // container's track-codec rules.
+                                let supported = if burn_in { p0::burn_in_supported(&path) } else { p0::subtitle_supported(&path, container) };
                                 let (row, resp) = ui.allocate_exact_size(vec2(row_w, 40.0), Sense::click());
                                 let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
                                 if resp.hovered() {
@@ -1029,19 +1351,36 @@ impl ConverterApp {
                                 let bf = theme::font_mono(10.0);
                                 painter.text(pos2(row.right() - 10.0, row.center().y), Align2::RIGHT_CENTER, badge, bf, if supported { p.muted } else { p.accent_text });
                                 if resp.clicked() && supported {
-                                    if let Some(entry) = self.extras.get_mut(&dlg.item_id) {
+                                    if burn_in {
+                                        // Single-choice radio: burning
+                                        // renders exactly one subtitle file.
+                                        if !checked {
+                                            let entry = self.extras.entry(dlg.item_id).or_default();
+                                            entry.burn_in = true;
+                                            entry.subtitles = vec![path.clone()];
+                                            dlg.hint = None;
+                                            ctx.request_repaint();
+                                        }
+                                    } else if let Some(entry) = self.extras.get_mut(&dlg.item_id) {
                                         if checked {
                                             entry.subtitles.retain(|s| !s.eq_ignore_ascii_case(&path));
                                         } else if !entry.subtitles.iter().any(|s| s.eq_ignore_ascii_case(&path)) {
                                             entry.subtitles.push(path.clone());
                                         }
                                     } else if !checked {
-                                        self.extras.insert(dlg.item_id, TaskExtras { trim: None, subtitles: vec![path.clone()], removed_subtitles: Vec::new() });
+                                        self.extras.insert(dlg.item_id, TaskExtras { subtitles: vec![path.clone()], ..Default::default() });
                                     }
                                 }
                             }
                         });
                     });
+                }
+                if files_hovered {
+                    // OS drop target state: clearly inside the subtitle panel,
+                    // above the candidate rows, with multi-file copy.
+                    painter.rect_filled(list_area, CornerRadius::same(10), with_alpha(p.accent_tint, 0.97));
+                    painter.rect_stroke(list_area.shrink(1.0), CornerRadius::same(9), Stroke::new(2.0, p.accent), StrokeKind::Inside);
+                    painter.text(list_area.center(), Align2::CENTER_CENTER, tr(lang, "subs_drop_active"), theme::font_semibold(14.0), p.accent_text);
                 }
                 ui.add_space(10.0);
 
@@ -1154,7 +1493,18 @@ impl ConverterApp {
                 let apply_rect = Rect::from_min_size(pos2(footer.right() - apply_w, footer.top()), vec2(apply_w, 40.0));
                 let cancel_w = 88.0;
                 let cancel_rect = Rect::from_min_size(pos2(apply_rect.left() - 8.0 - cancel_w, footer.top()), vec2(cancel_w, 40.0));
-                if let Some(bad) = &unsupported {
+                if burn_in && !burn_capable {
+                    let g = painter.layout(tr(lang, "subs_burn_unavailable").to_string(), theme::font(12.0), p.accent_text, footer.width() - 240.0);
+                    painter.galley(pos2(footer.left() + 2.0, footer.center().y - g.size().y / 2.0), g, p.accent_text);
+                } else if let Some(hint) = &dlg.hint {
+                    // Multi-file guidance is the most specific feedback right
+                    // after a drop/pick; show it before generic one-track rules.
+                    let g = painter.layout(hint.clone(), theme::font(12.0), p.accent_text, footer.width() - 240.0);
+                    painter.galley(pos2(footer.left() + 2.0, footer.center().y - g.size().y / 2.0), g, p.accent_text);
+                } else if burn_in && (selected.len() != 1 || !p0::burn_in_supported(selected.first().map(String::as_str).unwrap_or(""))) {
+                    let g = painter.layout(tr(lang, "subs_burn_one_only").to_string(), theme::font(12.0), p.accent_text, footer.width() - 240.0);
+                    painter.galley(pos2(footer.left() + 2.0, footer.center().y - g.size().y / 2.0), g, p.accent_text);
+                } else if let Some(bad) = &unsupported {
                     let msg = tf(lang, "subs_incompatible", &[("file", &Path::new(bad).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()), ("target", container.display())]);
                     let g = painter.layout(msg, theme::font(12.0), p.accent_text, footer.width() - 240.0);
                     painter.galley(pos2(footer.left() + 2.0, footer.center().y - g.size().y / 2.0), g, p.accent_text);
@@ -1162,31 +1512,32 @@ impl ConverterApp {
                     let msg = dlg.error.clone().unwrap_or_default();
                     let g = painter.layout(msg, theme::font(12.0), p.danger, footer.width() - 240.0);
                     painter.galley(pos2(footer.left() + 2.0, footer.center().y - g.size().y / 2.0), g, p.danger);
+                } else if burn_in {
+                    let g = painter.layout(tr(lang, "subs_burn_hint").to_string(), theme::font(12.0), p.muted, footer.width() - 240.0);
+                    painter.galley(pos2(footer.left() + 2.0, footer.center().y - g.size().y / 2.0), g, p.muted);
                 }
                 if self.button(ui, cancel_rect, Id::new("p0_subs_cancel"), tr(lang, "trim_cancel"), None, BtnKind::Secondary, true, theme::font_semibold(13.0), 10).1 {
                     close = true;
                 }
-                let can_apply = unsupported.is_none();
+                let burn_ready = !burn_in
+                    || (burn_capable
+                        && selected.len() == 1
+                        && p0::burn_in_supported(selected.first().map(String::as_str).unwrap_or("")));
+                let can_apply = unsupported.is_none() && burn_ready;
                 if self.button(ui, apply_rect, Id::new("p0_subs_apply"), tr(lang, "subs_apply"), None, BtnKind::Primary, can_apply, theme::font_semibold(13.5), 10).1 && can_apply {
                     apply = true;
                 }
             });
 
         if add_files {
-            if let Some(picked) = rfd::FileDialog::new()
-                .set_title(tr(lang, "subs_add_files"))
-                .add_filter("Subtitle", &["srt", "ass", "ssa", "vtt"])
-                .pick_files()
-            {
-                for path in picked {
-                    let s = clean_path(&path.to_string_lossy());
-                    if !dlg.available.iter().any(|a| a.eq_ignore_ascii_case(&s)) {
-                        dlg.available.push(s.clone());
-                    }
-                    let entry = self.extras.entry(dlg.item_id).or_default();
-                    if !entry.subtitles.iter().any(|a| a.eq_ignore_ascii_case(&s)) {
-                        entry.subtitles.push(s);
-                    }
+            if ctx.input(|i| i.raw.dropped_files.is_empty()) {
+                if let Some(picked) = rfd::FileDialog::new()
+                    .set_title(tr(lang, "subs_add_files"))
+                    .add_filter("Subtitle", &["srt", "ass", "ssa", "vtt"])
+                    .pick_files()
+                {
+                    let paths: Vec<String> = picked.into_iter().map(|p| p.to_string_lossy().into_owned()).collect();
+                    self.add_subtitle_files_to_dialog(&mut dlg, paths, ctx);
                 }
             }
         }
@@ -1195,7 +1546,10 @@ impl ConverterApp {
             let entry = self.extras.entry(dlg.item_id).or_default();
             entry.subtitles = chosen.clone();
             let removed_n = entry.removed_subtitles.len();
-            if chosen.is_empty() && removed_n == 0 {
+            if entry.burn_in {
+                let file = chosen.first().map(|p| Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.clone())).unwrap_or_default();
+                self.log(tf(lang, "log_subs_burned", &[("name", &dlg.name), ("file", &file)]), LogTone::Accent);
+            } else if chosen.is_empty() && removed_n == 0 {
                 self.log(tf(lang, "log_subs_cleared", &[("name", &dlg.name)]), LogTone::Normal);
             } else if chosen.is_empty() {
                 self.log(tf(lang, "log_subs_marked_removed", &[("name", &dlg.name), ("n", &removed_n.to_string())]), LogTone::Accent);
@@ -1256,5 +1610,56 @@ mod p0_ui_tests {
         assert_eq!(subtitle_badge(r"D:\a\episode.en.forced.ass"), "English");
         assert_eq!(subtitle_badge(r"D:\a\episode.ass"), "ASS");
         assert_eq!(subtitle_summary(&[r"a.zh.srt".into(), r"a.eng.srt".into(), r"a.ja.srt".into()]), "中文 / English / +1");
+    }
+
+    fn scrub_dialog(playing: bool) -> TrimDialog {
+        TrimDialog {
+            item_id: 1,
+            path: "D:/video/a.mp4".into(),
+            name: "a.mp4".into(),
+            rx: None,
+            meta: None,
+            restore: None,
+            engine: None,
+            engine_error: None,
+            meta_error: None,
+            start_frame: 0,
+            end_frame: 99,
+            playhead: 1.0,
+            playing,
+            drag: None,
+            resume_after_scrub: false,
+        }
+    }
+
+    #[test]
+    fn clicking_or_scrubbing_the_progress_bar_during_playback_resumes_on_release() {
+        let mut dlg = scrub_dialog(true);
+        trim_begin_drag(&mut dlg, TrimDrag::Playhead);
+        assert!(!dlg.playing, "playback is frozen while the pointer owns the playhead");
+        assert_eq!(dlg.drag, Some(TrimDrag::Playhead));
+        assert!(dlg.resume_after_scrub, "the active-playback state is remembered across the gesture");
+        dlg.playhead = 2.25;
+        trim_finish_drag(&mut dlg);
+        assert!(dlg.playing, "releasing a playhead scrub resumes instead of leaving preview paused");
+        assert_eq!(dlg.playhead, 2.25);
+        assert!(dlg.drag.is_none() && !dlg.resume_after_scrub);
+    }
+
+    #[test]
+    fn paused_preview_and_trim_boundary_drags_never_start_playback() {
+        let mut paused = scrub_dialog(false);
+        trim_begin_drag(&mut paused, TrimDrag::Playhead);
+        assert!(!paused.resume_after_scrub);
+        trim_finish_drag(&mut paused);
+        assert!(!paused.playing, "clicking while paused still seeks to a resting frame");
+
+        for boundary in [TrimDrag::Start, TrimDrag::End] {
+            let mut dlg = scrub_dialog(true);
+            trim_begin_drag(&mut dlg, boundary);
+            assert!(!dlg.resume_after_scrub, "changing trim boundaries is a deliberate pause");
+            trim_finish_drag(&mut dlg);
+            assert!(!dlg.playing);
+        }
     }
 }
