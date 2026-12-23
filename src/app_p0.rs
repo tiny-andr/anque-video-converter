@@ -670,7 +670,7 @@ impl ConverterApp {
         painter.vline(xe, egui::Rangef::new(track.top() + 2.0, track.bottom() - 2.0), Stroke::new(1.5, p.accent_border));
 
         // Five timecode labels below the track.
-        let label_font = theme::font_mono(9.5);
+        let label_font = theme::font_mono(theme::scale::MICRO);
         for i in 0..=4u64 {
             let frac = i as f32 / 4.0;
             let x = track.left() + track.width() * frac;
@@ -789,7 +789,7 @@ impl ConverterApp {
 
                 // ------------------------------------------------------ header
                 let (header, _) = ui.allocate_exact_size(vec2(inner_w, 38.0), Sense::hover());
-                let title_font = theme::font_semibold(17.0);
+                let title_font = theme::font_semibold(theme::scale::TITLE);
                 let title = format!("{} · {}", tr(lang, "trim_title"), dlg.name);
                 let title = self.elide(&painter, &title, &title_font, (header.width() - 44.0).max(80.0));
                 painter.text(pos2(header.left(), header.center().y), Align2::LEFT_CENTER, title, title_font, p.text);
@@ -825,7 +825,7 @@ impl ConverterApp {
                             .clone()
                             .unwrap_or_else(|| tr(lang, "preview_starting").to_string());
                         let color = if dlg.engine_error.is_some() { p.danger } else { p.muted };
-                        let galley = painter.layout(msg, theme::font(12.5), color, well.width() - 64.0);
+                        let galley = theme::layout_wrapped(&painter, msg, theme::font(theme::scale::BODY), color, well.width() - 64.0, theme::scale::LINE_BODY);
                         let pos = well.center() - galley.size() / 2.0;
                         painter.galley(pos, galley, color);
                     }
@@ -834,7 +834,7 @@ impl ConverterApp {
                         Some(err) => (err.clone(), p.danger),
                         None => (tr(lang, "preview_probing").to_string(), p.muted),
                     };
-                    let galley = painter.layout(msg, theme::font(12.5), color, well.width() - 64.0);
+                    let galley = theme::layout_wrapped(&painter, msg, theme::font(theme::scale::BODY), color, well.width() - 64.0, theme::scale::LINE_BODY);
                     let pos = well.center() - galley.size() / 2.0;
                     painter.galley(pos, galley, color);
                 }
@@ -847,7 +847,7 @@ impl ConverterApp {
                     let can_play = dlg.engine.is_some();
                     let label = if dlg.playing { tr(lang, "trim_pause") } else { tr(lang, "trim_play") };
                     let icon = if dlg.playing { Icon::Pause } else { Icon::Play };
-                    if self.button(ui, play_rect, Id::new("p0_trim_play"), label, Some(icon), BtnKind::Secondary, can_play, theme::font_semibold(12.5), 10).1 && can_play {
+                    if self.button(ui, play_rect, Id::new("p0_trim_play"), label, Some(icon), BtnKind::Secondary, can_play, theme::font(theme::scale::BODY), 10).1 && can_play {
                         if let Some(engine) = &dlg.engine {
                             if dlg.playing {
                                 if let Some(pos) = engine.time_pos() {
@@ -867,7 +867,7 @@ impl ConverterApp {
                             }
                         }
                     }
-                    let tc_font = theme::font_mono(14.0);
+                    let tc_font = theme::font_mono(theme::scale::BODY);
                     let cur_tc = p0::format_timecode(dlg.playhead);
                     let cur_frame = ((dlg.playhead * meta.fps).floor() as u64).min(meta.total_frames.saturating_sub(1)) + 1;
                     let tr_cur = painter.text(pos2(play_rect.right() + 14.0, row.center().y), Align2::LEFT_CENTER, cur_tc, tc_font, if dlg.playing { p.accent_text } else { p.text });
@@ -875,7 +875,7 @@ impl ConverterApp {
                         pos2(tr_cur.right() + 12.0, row.center().y),
                         Align2::LEFT_CENTER,
                         tf(lang, "trim_current_frame", &[("frame", &cur_frame.to_string())]),
-                        theme::font_mono(11.5),
+                        theme::font(theme::scale::CAPTION),
                         p.muted,
                     );
                     let summary = tf(
@@ -887,7 +887,7 @@ impl ConverterApp {
                             ("count", &dlg.kept_frames().to_string()),
                         ],
                     );
-                    let sum_font = theme::font(11.5);
+                    let sum_font = theme::font(theme::scale::CAPTION);
                     let sum = self.elide(&painter, &summary, &sum_font, (row.right() - 220.0).max(40.0));
                     painter.text(pos2(row.right(), row.center().y), Align2::RIGHT_CENTER, sum, sum_font, p.muted);
                     ui.add_space(10.0);
@@ -906,20 +906,20 @@ impl ConverterApp {
                         painter.rect_filled(card, CornerRadius::same(10), p.well);
                         painter.rect_stroke(card, CornerRadius::same(10), Stroke::new(1.0, p.line), StrokeKind::Inside);
                         let label = tr(lang, if is_end { "trim_end_label" } else { "trim_start_label" });
-                        painter.text(pos2(card.left() + 14.0, card.top() + 15.0), Align2::LEFT_CENTER, label, theme::font(11.0), p.muted);
+                        painter.text(pos2(card.left() + 14.0, card.top() + 15.0), Align2::LEFT_CENTER, label, theme::font(theme::scale::MICRO), p.muted);
                         let frame = if is_end { dlg.end_frame } else { dlg.start_frame };
                         let tc = p0::format_timecode(meta.frame_start_sec(frame));
-                        painter.text(pos2(card.left() + 14.0, card.top() + 37.0), Align2::LEFT_CENTER, tc, theme::font_mono(16.0), p.text);
+                        painter.text(pos2(card.left() + 14.0, card.top() + 37.0), Align2::LEFT_CENTER, tc, theme::font_mono(theme::scale::HEADING), p.text);
                         let info = tf(lang, "trim_frame_number", &[("frame", &(frame + 1).to_string()), ("total", &meta.total_frames.to_string())]);
-                        painter.text(pos2(card.left() + 14.0, card.top() + 55.0), Align2::LEFT_CENTER, info, theme::font_mono(10.5), p.faint);
+                        painter.text(pos2(card.left() + 14.0, card.top() + 55.0), Align2::LEFT_CENTER, info, theme::font(theme::scale::CAPTION), p.faint);
                         let bw = 42.0;
                         let minus_r = Rect::from_min_size(pos2(card.right() - 14.0 - bw * 2.0 - 6.0, card.top() + 22.0), vec2(bw, 26.0));
                         let plus_r = Rect::from_min_size(pos2(card.right() - 14.0 - bw, card.top() + 22.0), vec2(bw, 26.0));
                         let idb = if is_end { "p0_trim_end" } else { "p0_trim_start" };
                         let tip = if is_end { tr(lang, "trim_end_nudge_tip") } else { tr(lang, "trim_start_nudge_tip") };
-                        let (mr, mc) = self.button(ui, minus_r, Id::new((idb, "minus")), "-1", None, BtnKind::Secondary, true, theme::font_semibold(12.0), 6);
+                        let (mr, mc) = self.button(ui, minus_r, Id::new((idb, "minus")), "-1", None, BtnKind::Secondary, true, theme::font(theme::scale::COMPACT), 6);
                         let _ = mr.on_hover_text(tip);
-                        let (pr, pc) = self.button(ui, plus_r, Id::new((idb, "plus")), "+1", None, BtnKind::Secondary, true, theme::font_semibold(12.0), 6);
+                        let (pr, pc) = self.button(ui, plus_r, Id::new((idb, "plus")), "+1", None, BtnKind::Secondary, true, theme::font(theme::scale::COMPACT), 6);
                         let _ = pr.on_hover_text(tip);
                         if mc {
                             trim_nudge(&mut dlg, &meta, is_end, -1);
@@ -936,14 +936,14 @@ impl ConverterApp {
                     let apply_rect = Rect::from_min_size(pos2(foot.right() - apply_w, foot.top()), vec2(apply_w, 40.0));
                     let cancel_w = 88.0;
                     let cancel_rect = Rect::from_min_size(pos2(apply_rect.left() - 8.0 - cancel_w, foot.top()), vec2(cancel_w, 40.0));
-                    if self.button(ui, cancel_rect, Id::new("p0_trim_cancel"), tr(lang, "trim_cancel"), None, BtnKind::Secondary, true, theme::font_semibold(13.0), 10).1 {
+                    if self.button(ui, cancel_rect, Id::new("p0_trim_cancel"), tr(lang, "trim_cancel"), None, BtnKind::Secondary, true, theme::font(theme::scale::BODY), 10).1 {
                         close = true;
                     }
                     let existing_trim = self.extras.get(&dlg.item_id).and_then(|e| e.trim).is_some();
                     if existing_trim {
                         let clear_w = 108.0;
                         let clear_rect = Rect::from_min_size(foot.min, vec2(clear_w, 40.0));
-                        if self.button(ui, clear_rect, Id::new("p0_trim_clear"), tr(lang, "trim_clear"), None, BtnKind::Ghost, true, theme::font_semibold(12.5), 10).1 {
+                        if self.button(ui, clear_rect, Id::new("p0_trim_clear"), tr(lang, "trim_clear"), None, BtnKind::Ghost, true, theme::font(theme::scale::BODY), 10).1 {
                             if let Some(entry) = self.extras.get_mut(&dlg.item_id) {
                                 entry.trim = None;
                             }
@@ -952,7 +952,7 @@ impl ConverterApp {
                         }
                     }
                     let can_apply = dlg.start_frame <= dlg.end_frame && dlg.kept_frames() > 0;
-                    if self.button(ui, apply_rect, Id::new("p0_trim_apply"), tr(lang, "trim_apply"), None, BtnKind::Primary, can_apply, theme::font_semibold(13.5), 10).1 && can_apply {
+                    if self.button(ui, apply_rect, Id::new("p0_trim_apply"), tr(lang, "trim_apply"), None, BtnKind::Primary, can_apply, theme::font(theme::scale::BODY), 10).1 && can_apply {
                         if let Some(range) = meta.range_for(dlg.start_frame, dlg.end_frame) {
                             self.extras.entry(dlg.item_id).or_default().trim = Some(range);
                             let line = tf(
@@ -975,7 +975,7 @@ impl ConverterApp {
                     ui.add_space(12.0);
                     let (foot, _) = ui.allocate_exact_size(vec2(inner_w, 40.0), Sense::hover());
                     let cancel_rect = Rect::from_min_size(pos2(foot.right() - 88.0, foot.top()), vec2(88.0, 40.0));
-                    if self.button(ui, cancel_rect, Id::new("p0_trim_cancel"), tr(lang, "trim_cancel"), None, BtnKind::Secondary, true, theme::font_semibold(13.0), 10).1 {
+                    if self.button(ui, cancel_rect, Id::new("p0_trim_cancel"), tr(lang, "trim_cancel"), None, BtnKind::Secondary, true, theme::font(theme::scale::BODY), 10).1 {
                         close = true;
                     }
                 }
@@ -1156,7 +1156,7 @@ impl ConverterApp {
                 // Header
                 let (header, _) = ui.allocate_exact_size(vec2(inner_w, 38.0), Sense::hover());
                 let title = format!("{} · {}", tr(lang, "subs_title"), dlg.name);
-                let title_font = theme::font_semibold(17.0);
+                let title_font = theme::font_semibold(theme::scale::TITLE);
                 let title = self.elide(&painter, &title, &title_font, inner_w - 44.0);
                 painter.text(pos2(header.left(), header.center().y), Align2::LEFT_CENTER, title, title_font, p.text);
                 let close_rect = Rect::from_center_size(pos2(header.right() - 12.0, header.center().y), Vec2::splat(30.0));
@@ -1174,7 +1174,7 @@ impl ConverterApp {
                 // burn into the picture. The two are mutually exclusive; the
                 // burn choice is unavailable whenever the current task would
                 // copy compressed video instead of re-encoding it.
-                let mode_font = theme::font_semibold(12.0);
+                let mode_font = theme::font(theme::scale::BODY);
                 let soft_label = tr(lang, "subs_mode_soft");
                 let burn_label = tr(lang, "subs_mode_burn");
                 let soft_w = self.measure_button(ui, soft_label, None, mode_font.clone(), 10.0).max(126.0);
@@ -1224,7 +1224,7 @@ impl ConverterApp {
                     ""
                 };
                 if !mode_note.is_empty() {
-                    let note_font = theme::font(11.0);
+                    let note_font = theme::font(theme::scale::MICRO);
                     let note_x = burn_rect.right() + 12.0;
                     let note = self.elide(&painter, tr(lang, mode_note), &note_font, (mode_row.right() - note_x).max(0.0));
                     painter.text(pos2(note_x, mode_row.center().y), Align2::LEFT_CENTER, note, note_font, p.faint);
@@ -1236,26 +1236,26 @@ impl ConverterApp {
                 // explicitly unified, never changed behind the user's back.
                 if burn_in {
                     let (style_row, _) = ui.allocate_exact_size(vec2(inner_w, 30.0), Sense::hover());
-                    let sf = theme::font(11.5);
+                    let sf = theme::font(theme::scale::CAPTION);
                     let label = tr(lang, "subs_style_label");
-                    let label_rect = painter.text(pos2(style_row.left() + 2.0, style_row.center().y), Align2::LEFT_CENTER, label, theme::font_semibold(11.5), p.muted);
+                    let label_rect = painter.text(pos2(style_row.left() + 2.0, style_row.center().y), Align2::LEFT_CENTER, label, theme::font(theme::scale::CAPTION), p.muted);
                     if selected_is_authored_ass {
                         let mut x = label_rect.right() + 12.0;
                         let keep_label = tr(lang, "subs_style_keep");
                         let unified_label = tr(lang, "subs_style_unified");
-                        let kw = self.measure_button(ui, keep_label, None, theme::font_semibold(11.5), 9.0).max(104.0);
+                        let kw = self.measure_button(ui, keep_label, None, theme::font(theme::scale::COMPACT), 9.0).max(104.0);
                         let keep_rect = Rect::from_min_size(pos2(x, style_row.top() + 2.0), vec2(kw, 26.0));
                         x += kw + 6.0;
-                        let uw = self.measure_button(ui, unified_label, None, theme::font_semibold(11.5), 9.0).max(122.0);
+                        let uw = self.measure_button(ui, unified_label, None, theme::font(theme::scale::COMPACT), 9.0).max(122.0);
                         let unified_rect = Rect::from_min_size(pos2(x, style_row.top() + 2.0), vec2(uw, 26.0));
-                        if self.button(ui, keep_rect, Id::new("p0_subs_style_keep"), keep_label, None, if style_unified { BtnKind::Secondary } else { BtnKind::Primary }, true, theme::font_semibold(11.5), 8).1 && style_unified {
+                        if self.button(ui, keep_rect, Id::new("p0_subs_style_keep"), keep_label, None, if style_unified { BtnKind::Secondary } else { BtnKind::Primary }, true, theme::font(theme::scale::COMPACT), 8).1 && style_unified {
                             if let Some(entry) = self.extras.get_mut(&dlg.item_id) {
                                 entry.subtitle_style = SubtitleStyle::Auto;
                             }
                             style_unified = false;
                             ctx.request_repaint();
                         }
-                        if self.button(ui, unified_rect, Id::new("p0_subs_style_unified"), unified_label, None, if style_unified { BtnKind::Primary } else { BtnKind::Secondary }, true, theme::font_semibold(11.5), 8).1 && !style_unified {
+                        if self.button(ui, unified_rect, Id::new("p0_subs_style_unified"), unified_label, None, if style_unified { BtnKind::Primary } else { BtnKind::Secondary }, true, theme::font(theme::scale::COMPACT), 8).1 && !style_unified {
                             self.extras.entry(dlg.item_id).or_default().subtitle_style = SubtitleStyle::Unified;
                             style_unified = true;
                             ctx.request_repaint();
@@ -1271,15 +1271,15 @@ impl ConverterApp {
 
                 // External subtitles section heading.
                 let (sec_head, _) = ui.allocate_exact_size(vec2(inner_w, 24.0), Sense::hover());
-                painter.text(pos2(sec_head.left(), sec_head.center().y), Align2::LEFT_CENTER, tr(lang, "subs_external_section"), theme::font_semibold(12.5), p.muted);
+                painter.text(pos2(sec_head.left(), sec_head.center().y), Align2::LEFT_CENTER, tr(lang, "subs_external_section"), theme::font(theme::scale::COMPACT), p.muted);
                 let add_label = tr(lang, "subs_add_files");
-                let add_font = theme::font_semibold(12.0);
+                let add_font = theme::font(theme::scale::COMPACT);
                 let add_w = self.measure_button(ui, add_label, Some(Icon::Plus), add_font.clone(), 10.0);
                 let add_rect = Rect::from_min_size(pos2(sec_head.right() - add_w, sec_head.top()), vec2(add_w, 24.0));
                 // Quiet affordance: multi-file drops work anywhere on the panel,
                 // and the list below paints an explicit accept state on hover.
                 let drop_hint = tr(lang, "subs_drop_hint_short");
-                let drop_font = theme::font(11.0);
+                let drop_font = theme::font(theme::scale::CAPTION);
                 let hint_right = add_rect.left() - 10.0;
                 let hint_left = sec_head.left() + 132.0;
                 if hint_right - hint_left > 48.0 {
@@ -1312,7 +1312,7 @@ impl ConverterApp {
                 painter.rect_filled(list_area, CornerRadius::same(10), p.well);
                 painter.rect_stroke(list_area, CornerRadius::same(10), Stroke::new(1.0, p.line), StrokeKind::Inside);
                 if dlg.available.is_empty() {
-                    let hint = painter.layout(tr(lang, "subs_none_found").to_string(), theme::font(12.0), p.faint, inner_w - 32.0);
+                    let hint = theme::layout_wrapped(&painter, tr(lang, "subs_none_found").to_string(), theme::font(theme::scale::CAPTION), p.faint, inner_w - 32.0, theme::scale::LINE_CAPTION);
                     painter.galley(pos2(list_area.left() + 16.0, list_area.top() + 16.0), hint, p.faint);
                 } else {
                     ui.scope_builder(UiBuilder::new().max_rect(list_area.shrink2(vec2(6.0, 6.0))), |ui| {
@@ -1340,15 +1340,15 @@ impl ConverterApp {
                                 }
                                 let file_name = Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone());
                                 let name_col = if supported { p.text } else { p.disabled };
-                                let nf = theme::font(12.5);
+                                let nf = theme::font(theme::scale::BODY);
                                 let shown = self.elide(&painter, &file_name, &nf, row.width() - 100.0);
                                 painter.text(pos2(row.left() + 32.0, row.top() + 13.0), Align2::LEFT_CENTER, shown, nf, name_col);
                                 let parent = Path::new(&path).parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
-                                let pf = theme::font(10.5);
+                                let pf = theme::font(theme::scale::MICRO);
                                 let shown_p = self.elide(&painter, &parent, &pf, row.width() - 44.0);
                                 painter.text(pos2(row.left() + 32.0, row.top() + 29.0), Align2::LEFT_CENTER, shown_p, pf, p.faint);
                                 let badge = subtitle_badge(&path);
-                                let bf = theme::font_mono(10.0);
+                                let bf = theme::font(theme::scale::MICRO);
                                 painter.text(pos2(row.right() - 10.0, row.center().y), Align2::RIGHT_CENTER, badge, bf, if supported { p.muted } else { p.accent_text });
                                 if resp.clicked() && supported {
                                     if burn_in {
@@ -1380,7 +1380,7 @@ impl ConverterApp {
                     // above the candidate rows, with multi-file copy.
                     painter.rect_filled(list_area, CornerRadius::same(10), with_alpha(p.accent_tint, 0.97));
                     painter.rect_stroke(list_area.shrink(1.0), CornerRadius::same(9), Stroke::new(2.0, p.accent), StrokeKind::Inside);
-                    painter.text(list_area.center(), Align2::CENTER_CENTER, tr(lang, "subs_drop_active"), theme::font_semibold(14.0), p.accent_text);
+                    painter.text(list_area.center(), Align2::CENTER_CENTER, tr(lang, "subs_drop_active"), theme::font_semibold(theme::scale::BODY), p.accent_text);
                 }
                 ui.add_space(10.0);
 
@@ -1388,14 +1388,14 @@ impl ConverterApp {
                 // opt-out markers for whole-file remux. This list owns a fixed
                 // viewport and scrolls independently for large collections.
                 let (emb_head, _) = ui.allocate_exact_size(vec2(inner_w, 24.0), Sense::hover());
-                painter.text(pos2(emb_head.left(), emb_head.center().y), Align2::LEFT_CENTER, tr(lang, "subs_embedded_section"), theme::font_semibold(12.5), p.muted);
+                painter.text(pos2(emb_head.left(), emb_head.center().y), Align2::LEFT_CENTER, tr(lang, "subs_embedded_section"), theme::font(theme::scale::COMPACT), p.muted);
                 let embedded_snapshot = dlg.embedded.clone();
                 if let Some(label) = &self.extracting_label {
-                    painter.text(pos2(emb_head.right(), emb_head.center().y), Align2::RIGHT_CENTER, tf(lang, "subs_extracting", &[("label", label)]), theme::font(11.5), p.accent_text);
+                    painter.text(pos2(emb_head.right(), emb_head.center().y), Align2::RIGHT_CENTER, tf(lang, "subs_extracting", &[("label", label)]), theme::font(theme::scale::CAPTION), p.accent_text);
                 } else if let Some(list) = embedded_snapshot.as_ref().filter(|list| !list.is_empty()) {
                     let all_removed = list.iter().all(|stream| removed.contains(&stream.ordinal));
                     let bulk_label = tr(lang, if all_removed { "subs_restore_all" } else { "subs_remove_all" });
-                    let bulk_font = theme::font_semibold(11.5);
+                    let bulk_font = theme::font(theme::scale::COMPACT);
                     let bulk_w = self.measure_button(ui, bulk_label, None, bulk_font.clone(), 9.0);
                     let bulk_rect = Rect::from_min_size(pos2(emb_head.right() - bulk_w, emb_head.center().y - 12.0), vec2(bulk_w, 24.0));
                     if self.button(ui, bulk_rect, Id::new("p0_subs_bulk_remove"), bulk_label, None, BtnKind::Ghost, true, bulk_font, 7).1 {
@@ -1411,11 +1411,11 @@ impl ConverterApp {
                 ui.add_space(4.0);
                 let (emb_area, _) = ui.allocate_exact_size(vec2(inner_w, embedded_h), Sense::hover());
                 if let Some(err) = &dlg.embedded_error {
-                    let g = painter.layout(err.clone(), theme::font(12.0), p.muted, inner_w - 8.0);
+                    let g = theme::layout_wrapped(&painter, err.clone(), theme::font(theme::scale::CAPTION), p.muted, inner_w - 8.0, theme::scale::LINE_CAPTION);
                     painter.galley(pos2(emb_area.left(), emb_area.top() + 6.0), g, p.muted);
                 } else if let Some(list) = embedded_snapshot {
                     if list.is_empty() {
-                        painter.text(pos2(emb_area.left() + 2.0, emb_area.center().y), Align2::LEFT_CENTER, tr(lang, "subs_no_embedded"), theme::font(12.0), p.faint);
+                        painter.text(pos2(emb_area.left() + 2.0, emb_area.center().y), Align2::LEFT_CENTER, tr(lang, "subs_no_embedded"), theme::font(theme::scale::CAPTION), p.faint);
                     } else {
                         let overflow = list.len() > visible_rows;
                         let row_w = inner_w - if overflow { 12.0 } else { 0.0 };
@@ -1434,7 +1434,7 @@ impl ConverterApp {
                                     let action_left = remove_rect.left();
                                     let label_max: f32;
                                     let label = stream.display_label();
-                                    let label_font = theme::font_mono(11.5);
+                                    let label_font = theme::font_mono(theme::scale::CAPTION);
                                     let label_col = if is_removed {
                                         p.disabled
                                     } else if stream.is_text {
@@ -1447,14 +1447,14 @@ impl ConverterApp {
                                         let extract_rect = Rect::from_min_size(pos2(action_left - gap - btn_w, row.center().y - 13.0), vec2(btn_w, 26.0));
                                         label_max = extract_rect.left() - 10.0 - row.left() - 2.0;
                                         let extract_label = tf(lang, "subs_extract_as", &[("ext", &stream.extraction_extension().to_uppercase())]);
-                                        if self.button(ui, extract_rect, Id::new(("p0_extract", stream.ordinal)), &extract_label, None, BtnKind::Secondary, !extracting, theme::font_semibold(11.5), 8).1 && !extracting {
+                                        if self.button(ui, extract_rect, Id::new(("p0_extract", stream.ordinal)), &extract_label, None, BtnKind::Secondary, !extracting, theme::font(theme::scale::COMPACT), 8).1 && !extracting {
                                             self.start_subtitle_extraction(dlg.path.clone(), stream.clone(), ctx);
                                         }
                                     } else {
                                         // Picture subtitles cannot become text; keep the
                                         // explanation to the left of the removal action.
                                         let status = tr(lang, "subs_bitmap_refused");
-                                        let status_font = theme::font(11.0);
+                                        let status_font = theme::font(theme::scale::MICRO);
                                         let status_w = row_painter.layout_no_wrap(status.to_string(), status_font.clone(), Color32::WHITE).size().x;
                                         let status_right = action_left - gap;
                                         row_painter.text(pos2(status_right, row.center().y), Align2::RIGHT_CENTER, status, status_font, if is_removed { p.faint } else { p.muted });
@@ -1464,7 +1464,7 @@ impl ConverterApp {
                                     row_painter.text(pos2(row.left() + 2.0, row.center().y), Align2::LEFT_CENTER, shown, label_font, label_col);
 
                                     let remove_label = tr(lang, if is_removed { "subs_restore_track" } else { "subs_remove_track" });
-                                    let (remove_resp, remove_clicked) = self.button(ui, remove_rect, Id::new(("p0_remove_subs", stream.ordinal)), remove_label, None, BtnKind::Secondary, true, theme::font_semibold(11.5), 8);
+                                    let (remove_resp, remove_clicked) = self.button(ui, remove_rect, Id::new(("p0_remove_subs", stream.ordinal)), remove_label, None, BtnKind::Secondary, true, theme::font(theme::scale::COMPACT), 8);
                                     let _ = remove_resp.on_hover_text(tr(lang, "subs_remove_tip"));
                                     if remove_clicked {
                                         if is_removed {
@@ -1481,7 +1481,7 @@ impl ConverterApp {
                         });
                     }
                 } else {
-                    painter.text(pos2(emb_area.left() + 2.0, emb_area.center().y), Align2::LEFT_CENTER, tr(lang, "subs_scanning"), theme::font(12.0), p.faint);
+                    painter.text(pos2(emb_area.left() + 2.0, emb_area.center().y), Align2::LEFT_CENTER, tr(lang, "subs_scanning"), theme::font(theme::scale::CAPTION), p.faint);
                 }
 
                 // Bottom actions are allocated in the window's normal layout flow so
@@ -1494,29 +1494,29 @@ impl ConverterApp {
                 let cancel_w = 88.0;
                 let cancel_rect = Rect::from_min_size(pos2(apply_rect.left() - 8.0 - cancel_w, footer.top()), vec2(cancel_w, 40.0));
                 if burn_in && !burn_capable {
-                    let g = painter.layout(tr(lang, "subs_burn_unavailable").to_string(), theme::font(12.0), p.accent_text, footer.width() - 240.0);
+                    let g = theme::layout_wrapped(&painter, tr(lang, "subs_burn_unavailable").to_string(), theme::font(theme::scale::CAPTION), p.accent_text, footer.width() - 240.0, theme::scale::LINE_CAPTION);
                     painter.galley(pos2(footer.left() + 2.0, footer.center().y - g.size().y / 2.0), g, p.accent_text);
                 } else if let Some(hint) = &dlg.hint {
                     // Multi-file guidance is the most specific feedback right
                     // after a drop/pick; show it before generic one-track rules.
-                    let g = painter.layout(hint.clone(), theme::font(12.0), p.accent_text, footer.width() - 240.0);
+                    let g = theme::layout_wrapped(&painter, hint.clone(), theme::font(theme::scale::CAPTION), p.accent_text, footer.width() - 240.0, theme::scale::LINE_CAPTION);
                     painter.galley(pos2(footer.left() + 2.0, footer.center().y - g.size().y / 2.0), g, p.accent_text);
                 } else if burn_in && (selected.len() != 1 || !p0::burn_in_supported(selected.first().map(String::as_str).unwrap_or(""))) {
-                    let g = painter.layout(tr(lang, "subs_burn_one_only").to_string(), theme::font(12.0), p.accent_text, footer.width() - 240.0);
+                    let g = theme::layout_wrapped(&painter, tr(lang, "subs_burn_one_only").to_string(), theme::font(theme::scale::CAPTION), p.accent_text, footer.width() - 240.0, theme::scale::LINE_CAPTION);
                     painter.galley(pos2(footer.left() + 2.0, footer.center().y - g.size().y / 2.0), g, p.accent_text);
                 } else if let Some(bad) = &unsupported {
                     let msg = tf(lang, "subs_incompatible", &[("file", &Path::new(bad).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()), ("target", container.display())]);
-                    let g = painter.layout(msg, theme::font(12.0), p.accent_text, footer.width() - 240.0);
+                    let g = theme::layout_wrapped(&painter, msg, theme::font(theme::scale::CAPTION), p.accent_text, footer.width() - 240.0, theme::scale::LINE_CAPTION);
                     painter.galley(pos2(footer.left() + 2.0, footer.center().y - g.size().y / 2.0), g, p.accent_text);
                 } else if dlg.error.is_some() {
                     let msg = dlg.error.clone().unwrap_or_default();
-                    let g = painter.layout(msg, theme::font(12.0), p.danger, footer.width() - 240.0);
+                    let g = theme::layout_wrapped(&painter, msg, theme::font(theme::scale::CAPTION), p.danger, footer.width() - 240.0, theme::scale::LINE_CAPTION);
                     painter.galley(pos2(footer.left() + 2.0, footer.center().y - g.size().y / 2.0), g, p.danger);
                 } else if burn_in {
-                    let g = painter.layout(tr(lang, "subs_burn_hint").to_string(), theme::font(12.0), p.muted, footer.width() - 240.0);
+                    let g = theme::layout_wrapped(&painter, tr(lang, "subs_burn_hint").to_string(), theme::font(theme::scale::CAPTION), p.muted, footer.width() - 240.0, theme::scale::LINE_CAPTION);
                     painter.galley(pos2(footer.left() + 2.0, footer.center().y - g.size().y / 2.0), g, p.muted);
                 }
-                if self.button(ui, cancel_rect, Id::new("p0_subs_cancel"), tr(lang, "trim_cancel"), None, BtnKind::Secondary, true, theme::font_semibold(13.0), 10).1 {
+                if self.button(ui, cancel_rect, Id::new("p0_subs_cancel"), tr(lang, "trim_cancel"), None, BtnKind::Secondary, true, theme::font(theme::scale::BODY), 10).1 {
                     close = true;
                 }
                 let burn_ready = !burn_in
@@ -1524,7 +1524,7 @@ impl ConverterApp {
                         && selected.len() == 1
                         && p0::burn_in_supported(selected.first().map(String::as_str).unwrap_or("")));
                 let can_apply = unsupported.is_none() && burn_ready;
-                if self.button(ui, apply_rect, Id::new("p0_subs_apply"), tr(lang, "subs_apply"), None, BtnKind::Primary, can_apply, theme::font_semibold(13.5), 10).1 && can_apply {
+                if self.button(ui, apply_rect, Id::new("p0_subs_apply"), tr(lang, "subs_apply"), None, BtnKind::Primary, can_apply, theme::font(theme::scale::BODY), 10).1 && can_apply {
                     apply = true;
                 }
             });

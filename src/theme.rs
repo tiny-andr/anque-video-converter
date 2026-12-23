@@ -197,9 +197,55 @@ pub fn palette(kind: ThemeKind) -> Palette {
 
 // ------------------------------------------------------------------ typography
 
-/// Named families registered with egui. Latin text uses Segoe UI / Bahnschrift
-/// / Cascadia Mono (all shipped with Windows); CJK falls through to Microsoft
-/// YaHei or Yu Gothic depending on the interface language.
+/// The interface type scale, in logical points. Every painted string picks a
+/// step from this ladder instead of inventing its own fractional size. The
+/// steps are whole numbers so text stays on whole pixels at 100% scale.
+///
+/// Hierarchy comes from a small set of sizes and two weights: regular for
+/// almost everything, semibold only for page/section titles, item names and
+/// live status headlines. Badges, chips, units, secondary actions and small
+/// section labels stay regular and are distinguished by colour, fill or size.
+pub mod scale {
+    /// Badges, chips, units, tertiary one-line annotations.
+    pub const MICRO: f32 = 11.0;
+    /// Captions, helper text, metadata lines, compact status labels.
+    pub const CAPTION: f32 = 12.0;
+    /// Compact controls: segmented options, tool buttons, menu descriptions.
+    pub const COMPACT: f32 = 13.0;
+    /// Body text, list names, dialog copy and dialog actions.
+    pub const BODY: f32 = 14.0;
+    /// Page/section titles, the main transport action, large timecodes.
+    pub const HEADING: f32 = 16.0;
+    /// Dialog titles and the full empty-state title.
+    pub const TITLE: f32 = 18.0;
+    /// Brand wordmark and the full-window drop prompt.
+    pub const DISPLAY: f32 = 21.0;
+    /// The selecting template card and the large live readouts.
+    pub const READOUT: f32 = 26.0;
+
+    /// Explicit leading for soft-wrapped paragraphs. egui otherwise derives
+    /// row height from font metrics; pinning it keeps wrapped text airy and
+    /// vertically rhythmic. Values are chosen to sit on whole logical pixels.
+    pub const LINE_CAPTION: f32 = 18.0;
+    pub const LINE_BODY: f32 = 22.0;
+    /// Logs and raw technical detail stay compact, but no longer cramped.
+    pub const LINE_CODE: f32 = 18.0;
+}
+
+/// Named families registered with egui. Latin text uses Segoe UI / Cascadia
+/// Mono (shipped with Windows); CJK falls through to Microsoft YaHei or Yu
+/// Gothic depending on the interface language.
+///
+/// Each family has one job:
+/// - `FontFamily::Proportional`: regular UI and body text.
+/// - `semibold`: true UI emphasis for titles, names and key statuses only.
+/// - `display`: Bahnschrift, reserved for the wordmark, the selecting template
+///   card, the drop prompt and other large static display copy. Never for
+///   small labels, badges or live-updating numbers.
+/// - `readout`: Segoe UI Bold, whose default figures are tabular. Used for
+///   numbers that change while the user watches so their width never jitters.
+/// - `mono`: Cascadia Mono, reserved for logs, raw tool output, timecodes and
+///   other literal machine text.
 pub fn family(name: &str) -> FontFamily {
     FontFamily::Name(Arc::from(name))
 }
@@ -216,8 +262,32 @@ pub fn font_display(size: f32) -> FontId {
     FontId::new(size, family("display"))
 }
 
+/// Tabular figures by default (Segoe UI Bold). Use only for numeric readouts
+/// that change in place: progress percentages, countdowns and elapsed time.
+pub fn font_readout(size: f32) -> FontId {
+    FontId::new(size, family("readout"))
+}
+
 pub fn font_mono(size: f32) -> FontId {
     FontId::new(size, family("mono"))
+}
+
+/// Lay out soft-wrapped text with an explicit line height from [`scale`].
+/// Both height measurement and painting must call this for the same string so
+/// dynamic panels reserve exactly the rows they draw.
+pub fn layout_wrapped(
+    painter: &egui::Painter,
+    text: impl Into<String>,
+    font: FontId,
+    color: Color32,
+    wrap_width: f32,
+    line_height: f32,
+) -> Arc<egui::Galley> {
+    let mut format = egui::text::TextFormat::simple(font, color);
+    format.line_height = Some(line_height);
+    let mut job = egui::text::LayoutJob::simple_format(text.into(), format);
+    job.wrap.max_width = wrap_width;
+    painter.layout_job(job)
 }
 
 fn fonts_dir() -> std::path::PathBuf {
@@ -281,10 +351,25 @@ pub fn install_fonts(ctx: &egui::Context, lang: crate::i18n::Lang) {
     if add_face(&mut defs, "segoe", "segoeui.ttf", 0, FontTweak::default()) {
         latin.push("segoe".to_string());
     }
+    // Emphasis is Segoe UI Semibold across the whole Latin interface. Earlier
+    // versions led this list with Bahnschrift at weight 540, which made Latin
+    // labels look lighter than the YaHei Bold used for their Chinese peers in
+    // the very same string. Bahnschrift now has a single display-only role.
     let mut latin_sb = Vec::new();
     if add_face(&mut defs, "segoe_sb", "seguisb.ttf", 0, FontTweak::default()) {
         latin_sb.push("segoe_sb".to_string());
     }
+    // Keep Latin regular behind semibold so symbols and rare glyphs fall back.
+    latin_sb.extend(latin.iter().cloned());
+    // Segoe UI Bold is the readout face: its default digits are tabular,
+    // unlike Segoe UI Semibold and Bahnschrift, which default to proportional
+    // figures. epaint does not expose an OpenType feature switch, so the face
+    // itself has to guarantee stable widths for live numbers.
+    let mut latin_readout = Vec::new();
+    if add_face(&mut defs, "segoe_bold", "segoeuib.ttf", 0, FontTweak::default()) {
+        latin_readout.push("segoe_bold".to_string());
+    }
+    latin_readout.extend(latin.iter().cloned());
     let mut display = Vec::new();
     if add_face(
         &mut defs,
@@ -295,17 +380,6 @@ pub fn install_fonts(ctx: &egui::Context, lang: crate::i18n::Lang) {
     ) {
         display.push("bahn_display".to_string());
     }
-    if add_face(
-        &mut defs,
-        "bahn_semibold",
-        "bahnschrift.ttf",
-        0,
-        with_coords(&[(b"wght", 540.0), (b"wdth", 100.0)]),
-    ) {
-        latin_sb.push("bahn_semibold".to_string());
-    }
-    // Keep a Latin regular ahead of the semibold list so symbol fallbacks work.
-    latin_sb.extend(latin.iter().cloned());
     let mut mono = Vec::new();
     if add_face(&mut defs, "cascadia", "CascadiaMono.ttf", 0, FontTweak::default()) {
         mono.push("cascadia".to_string());
@@ -363,6 +437,12 @@ pub fn install_fonts(ctx: &egui::Context, lang: crate::i18n::Lang) {
             v.extend(emoji.iter().cloned());
             v
         }),
+        ("readout", {
+            let mut v = latin_readout.clone();
+            v.extend(cjk_regular.iter().cloned());
+            v.extend(emoji.iter().cloned());
+            v
+        }),
         ("mono", {
             let mut v = mono.clone();
             v.extend(cjk_regular.iter().cloned());
@@ -399,11 +479,11 @@ pub fn install_style(ctx: &egui::Context, kind: ThemeKind) {
     ctx.set_theme(kind.egui_theme());
     let mut style = (*ctx.global_style()).clone();
     style.text_styles = BTreeMap::from([
-        (TextStyle::Small, font(11.5)),
-        (TextStyle::Body, font(13.5)),
-        (TextStyle::Button, font(13.0)),
-        (TextStyle::Heading, font_semibold(18.0)),
-        (TextStyle::Monospace, font_mono(12.0)),
+        (TextStyle::Small, font(scale::MICRO)),
+        (TextStyle::Body, font(scale::BODY)),
+        (TextStyle::Button, font(scale::BODY)),
+        (TextStyle::Heading, font_semibold(scale::TITLE)),
+        (TextStyle::Monospace, font_mono(scale::CAPTION)),
     ]);
     style.spacing.item_spacing = egui::vec2(8.0, 6.0);
     style.spacing.button_padding = egui::vec2(10.0, 5.0);
@@ -476,4 +556,69 @@ pub fn install_style(ctx: &egui::Context, kind: ThemeKind) {
     let visuals = v.clone();
     ctx.set_global_style(style);
     ctx.set_visuals_of(kind.egui_theme(), visuals);
+}
+#[cfg(test)]
+mod typography_tests {
+    use super::*;
+
+    #[test]
+    fn type_scale_is_a_short_whole_pixel_ladder() {
+        let steps = [
+            scale::MICRO,
+            scale::CAPTION,
+            scale::COMPACT,
+            scale::BODY,
+            scale::HEADING,
+            scale::TITLE,
+            scale::DISPLAY,
+            scale::READOUT,
+        ];
+        assert_eq!(steps, [11.0, 12.0, 13.0, 14.0, 16.0, 18.0, 21.0, 26.0]);
+        for step in steps {
+            assert_eq!(step.fract(), 0.0, "type sizes stay whole at 100% scale");
+        }
+        for pair in steps.windows(2) {
+            assert!(pair[1] > pair[0], "the ladder is strictly increasing: {pair:?}");
+        }
+    }
+
+    #[test]
+    fn wrapped_text_tokens_keep_generous_whole_pixel_leading() {
+        assert_eq!(scale::LINE_CAPTION, 18.0);
+        assert_eq!(scale::LINE_BODY, 22.0);
+        assert_eq!(scale::LINE_CODE, 18.0);
+        // Body copy sits around 1.5× size; compact code/log rows get the same
+        // breathing room at their smaller size.
+        assert!((scale::LINE_BODY / scale::BODY - 1.5).abs() < 150.0 / 1400.0);
+        assert_eq!(scale::LINE_CAPTION / scale::CAPTION, 1.5);
+        assert_eq!(scale::LINE_CODE / scale::CAPTION, 1.5);
+    }
+
+    #[test]
+    fn live_readout_face_has_tabular_digits_by_default() {
+        let ctx = egui::Context::default();
+        install_fonts(&ctx, crate::i18n::Lang::Zh);
+        let mut widths = Vec::new();
+        let mut exercised = false;
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ctx| {
+            let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("readout-metrics-test")));
+            for ch in '0'..='9' {
+                let galley = painter.layout_no_wrap(ch.to_string(), font_readout(scale::READOUT), Color32::WHITE);
+                let advance: f32 = galley.rows.iter().flat_map(|row| row.glyphs.iter()).map(|glyph| glyph.advance_width).sum();
+                assert!(advance > 0.0, "digit {ch} was shaped with a real glyph");
+                widths.push(advance);
+            }
+            exercised = true;
+        });
+        // Headless pass: no painter backend consumes the font-atlas upload.
+        output.textures_delta.clear();
+        assert!(exercised, "egui pass ran");
+        let first = widths[0];
+        for (digit, width) in widths.iter().enumerate() {
+            assert!(
+                (width - first).abs() < 0.001,
+                "digit {digit} advances {width}px while 0 advances {first}px; live readouts must not jitter"
+            );
+        }
+    }
 }

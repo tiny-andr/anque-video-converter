@@ -19,11 +19,14 @@ const ROW_TEXT_X: f32 = 60.0;
 #[cfg(test)]
 const ROW_STATUS_W: f32 = 184.0;
 const ROW_RIGHT_PAD: f32 = 16.0;
-const ROW_NAME_Y: f32 = 13.0;
-const ROW_SUB_Y: f32 = 29.0;
+/// Two-line optical centres: body-size filename above, caption-size path
+/// below. Eighteen points apart keeps the larger pair visibly separated while
+/// both remain inside the 42-point compact row.
+const ROW_NAME_Y: f32 = 12.0;
+const ROW_SUB_Y: f32 = 30.0;
 /// Per-file processing markers (trim, subtitles, removed tracks) must be
 /// readable without any UI scaling: at least body-text size, on an accent chip.
-const ROW_CHIP_FONT: f32 = 12.0;
+const ROW_CHIP_FONT: f32 = theme::scale::CAPTION;
 const ROW_CHIP_H: f32 = 26.0;
 const ROW_CHIP_PAD_X: f32 = 11.0;
 const ROW_CHIP_GAP: f32 = 8.0;
@@ -347,9 +350,38 @@ impl ConverterApp {
     fn task_error_panel_height(&self, painter: &egui::Painter, file: &FileItem, width: f32) -> f32 {
         let Some(report) = Self::task_error_report(file) else { return 0.0 };
         let inner_w = (width - 24.0).max(60.0);
-        let human = painter.layout(tr(self.lang, report.reason.human_key()).to_string(), theme::font_semibold(12.0), Color32::WHITE, inner_w).size().y;
-        let suggestion = painter.layout(format!("• {}", tr(self.lang, report.reason.suggestion_key())), theme::font(11.5), Color32::WHITE, inner_w).size().y;
-        let raw = painter.layout(report.raw.clone(), theme::font_mono(10.5), Color32::WHITE, inner_w).size().y;
+        // Same helper and leading as draw_task_error_panel so the reserved
+        // height always matches the rows actually painted below.
+        let human = theme::layout_wrapped(
+            painter,
+            tr(self.lang, report.reason.human_key()),
+            theme::font_semibold(theme::scale::BODY),
+            Color32::WHITE,
+            inner_w,
+            theme::scale::LINE_BODY,
+        )
+        .size()
+        .y;
+        let suggestion = theme::layout_wrapped(
+            painter,
+            format!("• {}", tr(self.lang, report.reason.suggestion_key())),
+            theme::font(theme::scale::CAPTION),
+            Color32::WHITE,
+            inner_w,
+            theme::scale::LINE_CAPTION,
+        )
+        .size()
+        .y;
+        let raw = theme::layout_wrapped(
+            painter,
+            report.raw.clone(),
+            theme::font_mono(theme::scale::CAPTION),
+            Color32::WHITE,
+            inner_w,
+            theme::scale::LINE_CODE,
+        )
+        .size()
+        .y;
         76.0 + human + suggestion + raw
     }
 
@@ -363,29 +395,29 @@ impl ConverterApp {
         let x = rect.left() + 12.0;
         let w = rect.width() - 24.0;
         let mut y = rect.top() + 8.0;
-        let reason_font = theme::font_semibold(12.0);
-        let body_font = theme::font(11.5);
-        let raw_font = theme::font_mono(10.5);
-        painter.text(pos2(x, y + 8.0), Align2::LEFT_CENTER, tr(lang, "err_reason_label"), theme::font_semibold(11.0), p.danger);
+        let reason_font = theme::font_semibold(theme::scale::BODY);
+        let body_font = theme::font(theme::scale::CAPTION);
+        let raw_font = theme::font_mono(theme::scale::CAPTION);
+        painter.text(pos2(x, y + 8.0), Align2::LEFT_CENTER, tr(lang, "err_reason_label"), theme::font(theme::scale::MICRO), p.danger);
         let human = tr(lang, report.reason.human_key());
         let suggestion = tr(lang, report.reason.suggestion_key());
         y += 18.0;
-        let g = painter.layout(human.to_string(), reason_font, p.text, w);
+        let g = theme::layout_wrapped(&painter, human, reason_font, p.text, w, theme::scale::LINE_BODY);
         painter.galley(pos2(x, y), g.clone(), p.text);
         y += g.size().y + 4.0;
-        let g = painter.layout(format!("• {suggestion}"), body_font, p.muted, w);
+        let g = theme::layout_wrapped(&painter, format!("• {suggestion}"), body_font, p.muted, w, theme::scale::LINE_CAPTION);
         painter.galley(pos2(x, y), g.clone(), p.muted);
         y += g.size().y + 8.0;
-        painter.text(pos2(x, y + 8.0), Align2::LEFT_CENTER, tr(lang, "err_raw_label"), theme::font_semibold(11.0), p.danger);
+        painter.text(pos2(x, y + 8.0), Align2::LEFT_CENTER, tr(lang, "err_raw_label"), theme::font(theme::scale::MICRO), p.danger);
         let copy_label = tr(lang, "btn_copy_raw");
-        let cf = theme::font_semibold(11.0);
+        let cf = theme::font(theme::scale::MICRO);
         let cw = self.measure_button(ui, copy_label, Some(Icon::Copy), cf.clone(), 9.0);
         let crect = Rect::from_min_size(pos2(rect.right() - 12.0 - cw, y - 2.0), vec2(cw, 22.0));
         if self.button(ui, crect, Id::new(("btn_copy_raw", file.id)), copy_label, Some(Icon::Copy), BtnKind::Ghost, true, cf, 6).1 {
             actions.push(Action::CopyPath(report.raw.clone()));
         }
         y += 20.0;
-        let raw_galley = painter.layout(report.raw.clone(), raw_font, p.danger, w);
+        let raw_galley = theme::layout_wrapped(&painter, report.raw.clone(), raw_font, p.danger, w, theme::scale::LINE_CODE);
         let raw_h = raw_galley.size().y;
         let raw_rect = Rect::from_min_size(pos2(x, y), vec2(w, raw_h + 10.0));
         painter.rect_filled(raw_rect, CornerRadius::same(6), p.well);
@@ -418,7 +450,7 @@ impl ConverterApp {
         // Both workflow steps start on the same optical indent: the Step 1
         // caption lines up with the Step 2 sentence below (x0 + 16), to the
         // right of the draft's fold chevron.
-        let step1_rect = painter.text(pos2(x0 + 16.0, step1_mid), Align2::LEFT_CENTER, step1_label, theme::font(12.5), p.muted);
+        let step1_rect = painter.text(pos2(x0 + 16.0, step1_mid), Align2::LEFT_CENTER, step1_label, theme::font(theme::scale::COMPACT), p.muted);
         let kind_btn = Rect::from_min_size(
             pos2(step1_rect.right() + 12.0, y),
             vec2(220.0f32.min((right - (step1_rect.right() + 12.0)).max(120.0)), STEP1_ROW_H),
@@ -437,7 +469,7 @@ impl ConverterApp {
             painter.rect_stroke(kind_btn.expand(1.0), CornerRadius::same(9), Stroke::new(1.5, p.accent), StrokeKind::Inside);
         }
         let kind = self.now_params().kind();
-        painter.text(pos2(kind_btn.left() + 12.0, kind_btn.center().y), Align2::LEFT_CENTER, tr(lang, kind.label_key()), theme::font(12.5), p.text);
+        painter.text(pos2(kind_btn.left() + 12.0, kind_btn.center().y), Align2::LEFT_CENTER, tr(lang, kind.label_key()), theme::font(theme::scale::COMPACT), p.text);
         let kind_chev = Rect::from_center_size(pos2(kind_btn.right() - 16.0, kind_btn.center().y), Vec2::splat(10.0));
         if self.task_menu_open {
             icons::chevron_up(&painter, kind_chev, p.accent_text, 1.6);
@@ -467,11 +499,46 @@ impl ConverterApp {
         };
         // The normal draft header is a quiet sentence, not a bold title.
         // Only the distinct snapshot-edit state keeps a semibold label.
-        let title_font = if self.editing.is_some() { theme::font_semibold(14.5) } else { theme::font(13.5) };
+        let title_font = if self.editing.is_some() { theme::font_semibold(theme::scale::BODY) } else { theme::font(theme::scale::BODY) };
         // The normal step-2 sentence uses the exact same muted tone as the
         // step-1 row. Only the distinct snapshot-edit label stays primary.
         let title_color = if self.editing.is_some() { p.text } else { p.muted };
-        let title_max_w = ((right - (x0 + 16.0)) * 0.48).max(150.0);
+        // Add / folder / list labels use regular weight: they are quiet
+        // utilities, not headings competing with the queue title.
+        let btn_font = theme::font(theme::scale::COMPACT);
+        // Measure the right-hand action row exactly as it is painted below so
+        // the quiet draft sentence elides *before* its first button in every
+        // language. A fixed percentage of the workspace broke for Japanese:
+        // its longer sentence and wider buttons both grow toward the middle.
+        let load_w = self.measure_button(ui, tr(lang, "load_list"), Some(Icon::List), btn_font.clone(), 12.0);
+        let folder_w = self.measure_button(ui, tr(lang, "add_folder"), Some(Icon::Folder), btn_font.clone(), 12.0);
+        let add_w = self.measure_button(ui, tr(lang, "add_files"), Some(Icon::Plus), btn_font.clone(), 13.0);
+        let action_row_left = if self.queue.is_empty() {
+            // Empty draft: Add Files · Add Folder · Load list.txt, from the right.
+            Some(right - (load_w + 8.0 + folder_w + 8.0 + add_w))
+        } else if self.selected.is_empty() {
+            let labelled = w >= 790.0;
+            let clear_w = if labelled {
+                self.measure_button(ui, tr(lang, "clear_queue"), Some(Icon::Trash), btn_font.clone(), 11.0)
+            } else {
+                34.0
+            };
+            Some(right - (clear_w + 6.0 + load_w + 8.0 + folder_w + 8.0 + add_w))
+        } else {
+            let mut used = self.measure_button(ui, tr(lang, "clear_selection"), Some(Icon::Close), btn_font.clone(), 11.0) + 6.0;
+            used += self.measure_button(ui, tr(lang, "remove_selected"), Some(Icon::Trash), btn_font.clone(), 12.0) + 8.0;
+            if single_selected_id.is_some() {
+                used += self.measure_button(ui, tr(lang, "action_subtitles"), None, btn_font.clone(), 12.0) + 6.0;
+                used += self.measure_button(ui, tr(lang, "action_trim"), None, btn_font.clone(), 12.0) + 10.0;
+            }
+            let sel_label = tf(lang, "status_selected", &[("n", &self.selected.len().to_string())]);
+            used += 4.0 + painter.layout_no_wrap(sel_label, theme::font(theme::scale::CAPTION), Color32::WHITE).size().x;
+            Some(right - used)
+        };
+        let title_max_w = match action_row_left {
+            Some(actions_left) => (actions_left - 10.0 - (x0 + 16.0)).max(80.0),
+            None => ((right - (x0 + 16.0)) * 0.48).max(150.0),
+        };
         let draft_title = self.elide(&painter, raw_title, &title_font, title_max_w);
         let title_truncated = draft_title != raw_title;
         let title_rect = painter.text(pos2(x0 + 16.0, header_mid), Align2::LEFT_CENTER, draft_title, title_font, title_color);
@@ -494,9 +561,6 @@ impl ConverterApp {
 
         let header_left_after = title_rect.right();
 
-        // Add / folder / list labels use regular weight: they are quiet
-        // utilities, not headings competing with the queue title.
-        let btn_font = theme::font(12.5);
         let stats_max_right;
         if !self.queue.is_empty() {
             let mut rx = right;
@@ -536,7 +600,7 @@ impl ConverterApp {
                     }
                 }
                 let sel_label = tf(lang, "status_selected", &[("n", &self.selected.len().to_string())]);
-                let sel_font = theme::font(12.0);
+                let sel_font = theme::font(theme::scale::CAPTION);
                 let sel_w = painter.layout_no_wrap(sel_label.clone(), sel_font.clone(), Color32::WHITE).size().x;
                 painter.text(pos2(rx - 4.0, header_mid), Align2::RIGHT_CENTER, sel_label, sel_font, p.muted);
                 stats_max_right = rx - 4.0 - sel_w - 18.0;
@@ -588,7 +652,7 @@ impl ConverterApp {
             if unknown > 0 {
                 stats.push_str(&format!("  ({unknown} ?)"));
             }
-            let stats_font = theme::font(12.0);
+            let stats_font = theme::font(theme::scale::CAPTION);
             let max_stats_w = stats_max_right - (header_left_after + 12.0);
             // The header sentence is longer than the old two-part title. When
             // the full "N files · size" no longer fits, fall back to the file
@@ -646,11 +710,11 @@ impl ConverterApp {
             let text_x = x0 + pad + icon_sz + 10.0;
             let close_sz = 24.0f32;
             let body_w = (banner_w - (text_x - x0) - close_sz - pad - 6.0).max(40.0);
-            let title_galley = painter.layout_no_wrap(notice.title.clone(), theme::font_semibold(13.0), title_col);
+            let title_galley = painter.layout_no_wrap(notice.title.clone(), theme::font_semibold(theme::scale::BODY), title_col);
             let body_galley = if notice.body.trim().is_empty() {
                 None
             } else {
-                Some(painter.layout(notice.body.clone(), theme::font(12.5), p.muted, body_w))
+                Some(theme::layout_wrapped(&painter, notice.body.clone(), theme::font(theme::scale::CAPTION), p.muted, body_w, theme::scale::LINE_CAPTION))
             };
             let mut text_h = title_galley.size().y;
             if let Some(g) = &body_galley {
@@ -753,7 +817,7 @@ impl ConverterApp {
         // raises the header by exactly N card slots, capped by workspace_heights.
         let tasks_header_y = footer_bottom - (TASKS_HEADER_H + tasks_h);
         let tasks_header_mid = tasks_header_y + TASKS_HEADER_H / 2.0;
-        let ttitle = painter.text(pos2(x0 + 16.0, tasks_header_mid), Align2::LEFT_CENTER, tr(lang, "tasks_section_title"), theme::font_semibold(14.5), p.text);
+        let ttitle = painter.text(pos2(x0 + 16.0, tasks_header_mid), Align2::LEFT_CENTER, tr(lang, "tasks_section_title"), theme::font_semibold(theme::scale::HEADING), p.text);
         let tasks_toggle_rect = Rect::from_min_max(pos2(x0 - 4.0, tasks_header_y), pos2(ttitle.right() + 8.0, tasks_header_y + TASKS_HEADER_H));
         let tasks_toggle = ui
             .interact(tasks_toggle_rect, Id::new("tasks_toggle"), Sense::click())
@@ -793,7 +857,7 @@ impl ConverterApp {
             "tasks_checked_stats",
             &[("checked", &self.tasks.checked_count().to_string()), ("total", &active_total.to_string())],
         );
-        let stats_rect = painter.text(pos2(cb.right() + 8.0, tasks_header_mid), Align2::LEFT_CENTER, stats, theme::font(11.5), p.faint);
+        let stats_rect = painter.text(pos2(cb.right() + 8.0, tasks_header_mid), Align2::LEFT_CENTER, stats, theme::font(theme::scale::CAPTION), p.faint);
 
         // Right side: clear tasks + concurrency stepper.
         let mut rx = right;
@@ -811,8 +875,8 @@ impl ConverterApp {
         let compact_stepper = w < 720.0;
         let stepper_label = if compact_stepper { tr(lang, "parallel_short") } else { tr(lang, "parallel") };
         let unit = if compact_stepper { "" } else { tr(lang, "parallel_unit") };
-        let lf = theme::font(12.0);
-        let unit_w = if unit.is_empty() { 0.0 } else { painter.layout_no_wrap(unit.to_string(), theme::font(11.5), Color32::WHITE).size().x + 8.0 };
+        let lf = theme::font(theme::scale::CAPTION);
+        let unit_w = if unit.is_empty() { 0.0 } else { painter.layout_no_wrap(unit.to_string(), theme::font(theme::scale::CAPTION), Color32::WHITE).size().x + 8.0 };
         let label_w = painter.layout_no_wrap(stepper_label.to_string(), lf.clone(), Color32::WHITE).size().x;
         let stepper_w = 92.0f32;
         let total_stepper = label_w + 8.0 + stepper_w + unit_w;
@@ -822,7 +886,7 @@ impl ConverterApp {
         // simply omitted if a very narrow workspace leaves no room for it.
         if active_total > 0 {
             let inv_label = tr(lang, "invert_selection");
-            let inv_font = theme::font(11.5);
+            let inv_font = theme::font(theme::scale::CAPTION);
             let inv_w = self.measure_button(ui, inv_label, None, inv_font.clone(), 7.0);
             let inv_rect = Rect::from_min_size(pos2(stats_rect.right() + 10.0, tasks_header_mid - 11.0), vec2(inv_w, 22.0));
             if inv_rect.right() <= sx - 14.0 {
@@ -848,7 +912,7 @@ impl ConverterApp {
         let pr = ui.interact(plus_r, Id::new("conc_plus"), if can_plus { Sense::click() } else { Sense::hover() });
         icons::minus(&painter, Rect::from_center_size(minus_r.center(), Vec2::splat(11.0)), if can_minus { if mr.hovered() { p.accent_text } else { p.text } } else { p.disabled }, 1.6);
         icons::plus(&painter, Rect::from_center_size(plus_r.center(), Vec2::splat(11.0)), if can_plus { if pr.hovered() { p.accent_text } else { p.text } } else { p.disabled }, 1.6);
-        painter.text(stepper.center(), Align2::CENTER_CENTER, self.concurrency.to_string(), theme::font_display(13.5), if can_conc { p.text } else { p.muted });
+        painter.text(stepper.center(), Align2::CENTER_CENTER, self.concurrency.to_string(), theme::font(theme::scale::BODY), if can_conc { p.text } else { p.muted });
         if mr.clicked() && can_minus {
             actions.push(Action::StepConcurrency(-1));
         }
@@ -856,7 +920,7 @@ impl ConverterApp {
             actions.push(Action::StepConcurrency(1));
         }
         if !unit.is_empty() {
-            painter.text(pos2(stepper.right() + 8.0, tasks_header_mid), Align2::LEFT_CENTER, unit, theme::font(11.5), p.muted);
+            painter.text(pos2(stepper.right() + 8.0, tasks_header_mid), Align2::LEFT_CENTER, unit, theme::font(theme::scale::CAPTION), p.muted);
         }
         // ------------------------------------------------ task trough (lower half, bottom-anchored)
         // There is deliberately no separate completed list: finished tasks
@@ -867,7 +931,7 @@ impl ConverterApp {
             painter.rect_filled(tasks_rect, CornerRadius::same(12), p.surface);
             painter.rect_stroke(tasks_rect, CornerRadius::same(12), Stroke::new(1.0, p.line), StrokeKind::Inside);
             if tasks_snapshot.is_empty() {
-                painter.text(tasks_rect.center(), Align2::CENTER_CENTER, tr(lang, "tasks_empty"), theme::font(12.0), p.faint);
+                painter.text(tasks_rect.center(), Align2::CENTER_CENTER, tr(lang, "tasks_empty"), theme::font(theme::scale::CAPTION), p.faint);
             } else {
                 self.draw_task_cards(ui, ctx, tasks_rect, &tasks_snapshot, busy, actions);
             }
@@ -1040,7 +1104,7 @@ impl ConverterApp {
                     }
 
                     // Kind badge.
-                    let badge_font = theme::font_semibold(10.5);
+                    let badge_font = theme::font(theme::scale::MICRO);
                     let kind_label = tr(lang, task.kind().label_key());
                     let bw = painter.layout_no_wrap(kind_label.to_string(), badge_font.clone(), Color32::WHITE).size().x + 14.0;
                     let badge = Rect::from_min_size(pos2(rect.left() + 62.0, cy - 10.0), vec2(bw, 20.0));
@@ -1051,7 +1115,7 @@ impl ConverterApp {
 
                     // Name and right-side status.
                     let right_w = 128.0f32;
-                    let name_font = theme::font_semibold(13.0);
+                    let name_font = theme::font_semibold(theme::scale::BODY);
                     let name_w = (rect.right() - 18.0 - right_w - head_x).max(60.0);
                     let name_y = rect.top() + 17.0;
                     let (first_name, extra_files) = Self::task_display_parts(task, lang);
@@ -1061,7 +1125,7 @@ impl ConverterApp {
                             // the additional-file count is reserved in full and
                             // never elided. Only the first filename yields to
                             // the width, ending in an ellipsis before the count.
-                            let extra_font = theme::font(12.5);
+                            let extra_font = theme::font(theme::scale::CAPTION);
                             let extra_gap = 7.0f32;
                             let fit = self.fit_task_name(
                                 &painter,
@@ -1083,8 +1147,8 @@ impl ConverterApp {
                     }
 
                     // Second line: parameter summary + modifier chips.
-                    let summary_font = theme::font(11.0);
-                    let chip_font = theme::font_semibold(10.5);
+                    let summary_font = theme::font(theme::scale::CAPTION);
+                    let chip_font = theme::font(theme::scale::MICRO);
                     let mut chip_boxes: Vec<(String, f32)> = Vec::new();
                     let mut chip_total = 0.0f32;
                     for label in self.task_chips(task) {
@@ -1125,7 +1189,7 @@ impl ConverterApp {
                             .map(|p| (p, self.lifecycle == Lifecycle::Paused))
                             .unwrap_or((0, false));
                         let pct_text = format!("{pct}%");
-                        let pf = theme::font_display(14.5);
+                        let pf = theme::font_readout(theme::scale::BODY);
                         painter.text(pos2(rx_right, rect.top() + 17.0), Align2::RIGHT_CENTER, pct_text, pf, if paused_now { p.muted } else { p.accent_text });
                         let track = Rect::from_min_size(pos2(rx_right - 92.0, rect.top() + 35.0), vec2(92.0, 4.0));
                         painter.rect_filled(track, CornerRadius::same(2), if p.dark { p.well } else { p.line });
@@ -1135,13 +1199,13 @@ impl ConverterApp {
                             painter.rect_filled(fill, CornerRadius::same(2), if paused_now { p.muted } else { p.accent });
                         }
                     } else if is_editing {
-                        let sf = theme::font_semibold(11.5);
+                        let sf = theme::font(theme::scale::CAPTION);
                         let y_status = if failed_count > 0 { rect.top() + 17.0 } else { cy };
                         let shown = self.elide(&painter, tr(lang, "editing_badge"), &sf, 108.0);
                         painter.text(pos2(rx_right, y_status), Align2::RIGHT_CENTER, shown, sf, p.accent_text);
                     } else if is_completed {
                         let (done, failed) = task.state.completion_counts().unwrap_or((0, 0));
-                        let sf = theme::font_semibold(11.5);
+                        let sf = theme::font(theme::scale::CAPTION);
                         if failed == 0 && done > 0 {
                             // Green check + word: kept work reads as completed at a glance.
                             let label = tr(lang, "task_status_done");
@@ -1164,7 +1228,7 @@ impl ConverterApp {
                         } else {
                             (tr(lang, "task_status_queued"), p.muted)
                         };
-                        let sf = theme::font_semibold(11.5);
+                        let sf = theme::font(theme::scale::CAPTION);
                         let shown = self.elide(&painter, label, &sf, 108.0);
                         let y_status = if failed_count > 0 { rect.top() + 17.0 } else { cy };
                         painter.text(pos2(rx_right, y_status), Align2::RIGHT_CENTER, shown, sf, col);
@@ -1173,7 +1237,7 @@ impl ConverterApp {
                     // completed cards all expose the count chip when they own one.
                     if failed_count > 0 {
                         let label = tf(lang, "task_failed_count", &[("n", &failed_count.to_string())]);
-                        let ff = theme::font_semibold(11.0);
+                        let ff = theme::font(theme::scale::MICRO);
                         let fw = painter.layout_no_wrap(label.clone(), ff.clone(), Color32::WHITE).size().x + 26.0;
                         let fr = Rect::from_min_size(pos2(rx_right - fw, rect.top() + TASK_CARD_H - 24.0), vec2(fw, 20.0))
                             .translate(vec2(alert_dx, 0.0));
@@ -1347,11 +1411,11 @@ impl ConverterApp {
         // Short troughs (small window or a short upper half) keep the whole
         // call to action but drop the illustration.
         if list_rect.height() < 248.0 {
-            painter.text(pos2(center.x, center.y - 27.0), Align2::CENTER_CENTER, empty_title, theme::font_semibold(15.5), p.text);
-            painter.text(pos2(center.x, center.y - 4.0), Align2::CENTER_CENTER, empty_body, theme::font(12.5), p.muted);
-            let f_primary = theme::font(12.5);
-            let f_secondary = theme::font(12.0);
-            let f_ghost = theme::font(12.0);
+            painter.text(pos2(center.x, center.y - 27.0), Align2::CENTER_CENTER, empty_title, theme::font_semibold(theme::scale::HEADING), p.text);
+            painter.text(pos2(center.x, center.y - 4.0), Align2::CENTER_CENTER, empty_body, theme::font(theme::scale::COMPACT), p.muted);
+            let f_primary = theme::font(theme::scale::COMPACT);
+            let f_secondary = theme::font(theme::scale::COMPACT);
+            let f_ghost = theme::font(theme::scale::COMPACT);
             let w_add = self.measure_button(ui, l_add, Some(Icon::Plus), f_primary.clone(), 14.0);
             let w_folder = self.measure_button(ui, l_folder, Some(Icon::Folder), f_secondary.clone(), 12.0);
             let w_list = self.measure_button(ui, l_list, Some(Icon::List), f_ghost.clone(), 11.0);
@@ -1382,14 +1446,14 @@ impl ConverterApp {
         let shift = if compact { 14.0 } else { 0.0 };
         icons::drop_plate(&painter, pos2(center.x, center.y - 84.0 + shift), scale, &p, time);
 
-        painter.text(pos2(center.x, center.y - 6.0 + shift), Align2::CENTER_CENTER, empty_title, theme::font_semibold(18.0), p.text);
-        painter.text(pos2(center.x, center.y + 20.0 + shift), Align2::CENTER_CENTER, empty_body, theme::font(13.0), p.muted);
+        painter.text(pos2(center.x, center.y - 6.0 + shift), Align2::CENTER_CENTER, empty_title, theme::font_semibold(theme::scale::TITLE), p.text);
+        painter.text(pos2(center.x, center.y + 20.0 + shift), Align2::CENTER_CENTER, empty_body, theme::font(theme::scale::COMPACT), p.muted);
 
         // Call to action row. The three utility labels stay regular weight;
         // only the tonal fill marks the primary action.
-        let f_primary = theme::font(13.5);
-        let f_secondary = theme::font(12.5);
-        let f_ghost = theme::font(12.5);
+        let f_primary = theme::font(theme::scale::BODY);
+        let f_secondary = theme::font(theme::scale::BODY);
+        let f_ghost = theme::font(theme::scale::BODY);
         let w_add = self.measure_button(ui, l_add, Some(Icon::Plus), f_primary.clone(), 18.0);
         let w_folder = self.measure_button(ui, l_folder, Some(Icon::Folder), f_secondary.clone(), 15.0);
         let w_list = self.measure_button(ui, l_list, Some(Icon::List), f_ghost.clone(), 13.0);
@@ -1418,7 +1482,7 @@ impl ConverterApp {
                 pos2(center.x, formats_y),
                 Align2::CENTER_CENTER,
                 "MP4 · MOV · MKV · AVI · WMV · FLV · WEBM · M4V · MTS · M2TS",
-                theme::font_mono(10.0),
+                theme::font(theme::scale::CAPTION),
                 p.faint,
             );
         }
@@ -1508,7 +1572,7 @@ impl ConverterApp {
                     } else {
                         self.queue[idx].ext.chars().take(4).collect()
                     };
-                    let ext_font = if self.draft_merge { theme::font_semibold(11.5) } else { theme::font_display(if ext.len() >= 4 { 9.5 } else { 10.5 }) };
+                    let ext_font = if self.draft_merge { theme::font_readout(theme::scale::COMPACT) } else { theme::font(theme::scale::MICRO) };
                     painter.text(badge.center(), Align2::CENTER_CENTER, ext, ext_font, badge_fg);
 
                     // File name and source path use the full compact row width;
@@ -1517,7 +1581,7 @@ impl ConverterApp {
                     if self.draft_merge {
                         row_rects.push((item_id, rect));
                     }
-                    let name_font = theme::font(13.0);
+                    let name_font = theme::font(theme::scale::BODY);
                     let text_w_full = (width - text_x_off - right_pad - 4.0).max(80.0);
                     // Merge mode reserves room at the far right for explicit
                     // reorder buttons; drag reorder works on the row itself.
@@ -1527,7 +1591,7 @@ impl ConverterApp {
                     // in accent ink on a tinted pill: they are operational settings,
                     // not faint metadata. The name keeps a usable minimum before
                     // any chip is admitted; the trim chip has first priority.
-                    let chip_font = theme::font_semibold(ROW_CHIP_FONT);
+                    let chip_font = theme::font(ROW_CHIP_FONT);
                     let chip_h = ROW_CHIP_H;
                     let chip_pad = ROW_CHIP_PAD_X;
                     let chip_gap = ROW_CHIP_GAP;
@@ -1559,7 +1623,7 @@ impl ConverterApp {
                         let arrow_w = 24.0;
                         let arrow_h = 24.0;
                         let controls_left = rect.right() - right_pad - arrow_w * 2.0 - gap;
-                        let arrow_font = theme::font_semibold(12.5);
+                        let arrow_font = theme::font(theme::scale::BODY);
                         for (dir, enabled) in [(false, idx > 0), (true, idx + 1 < n)] {
                             let ar = Rect::from_center_size(
                                 pos2(controls_left + arrow_w / 2.0 + if dir { arrow_w + gap } else { 0.0 }, cy),
@@ -1584,7 +1648,7 @@ impl ConverterApp {
                     // It fits in full when there is room; an overlong path is
                     // middle-elided to keep the drive and file name in view, and
                     // hovering the row reveals the complete path.
-                    let path_font = theme::font(11.5);
+                    let path_font = theme::font(theme::scale::CAPTION);
                     let source_path = self.queue[idx].path.clone();
                     let path_shown = self.elide_middle(&painter, &source_path, &path_font, text_w);
                     let path_truncated = path_shown != source_path;
@@ -1832,9 +1896,9 @@ impl ConverterApp {
         icons::list(&painter, Rect::from_center_size(pos2(hx + 7.0, hcy), Vec2::splat(15.0)), p.muted, 1.5);
         let count = self.log.len();
         let title = format!("{}  ·  {}", tr(lang, "log_title"), count);
-        painter.text(pos2(hx + 25.0, hcy), Align2::LEFT_CENTER, title, theme::font_semibold(13.5), p.text);
+        painter.text(pos2(hx + 25.0, hcy), Align2::LEFT_CENTER, title, theme::font_semibold(theme::scale::HEADING), p.text);
 
-        let small_font = theme::font_semibold(12.0);
+        let small_font = theme::font(theme::scale::COMPACT);
         let mut rx = header.right() - 16.0;
         let copy_label = if self.copied_at.is_some() { tr(lang, "copied") } else { tr(lang, "copy_log") };
         let cw = self.measure_button(ui, copy_label, Some(Icon::Copy), small_font.clone(), 11.0);
@@ -1858,7 +1922,7 @@ impl ConverterApp {
         // is plain text (`[HH:MM:SS] message`), the same text Copy all exports.
         let body = Rect::from_min_max(pos2(full.left(), header.bottom() + 1.0), full.max);
         let stick = self.log_stick;
-        let font = theme::font_mono(12.0);
+        let font = theme::font_mono(theme::scale::CAPTION);
         let plain: String = self.log.iter().map(LogLine::plain).collect::<Vec<_>>().join("\n");
         let mut text_ref: &str = plain.as_str();
         let lines = &self.log;
@@ -1874,6 +1938,13 @@ impl ConverterApp {
                     job.wrap.max_width = wrap_width;
                     job.keep_trailing_whitespace = true;
                     let last = lines.len().saturating_sub(1);
+                    // Pin the log leading from the shared type scale instead of
+                    // inheriting Cascadia's tight default row height.
+                    let row_format = |color| {
+                        let mut format = egui::text::TextFormat::simple(font.clone(), color);
+                        format.line_height = Some(theme::scale::LINE_CODE);
+                        format
+                    };
                     for (i, line) in lines.iter().enumerate() {
                         let stamp_col = txt_palette.faint;
                         let msg_col = match line.tone {
@@ -1883,10 +1954,10 @@ impl ConverterApp {
                             LogTone::Bad => txt_palette.danger,
                             LogTone::Accent => txt_palette.accent_text,
                         };
-                        job.append(&format!("[{}] ", line.stamp), 0.0, egui::text::TextFormat::simple(font.clone(), stamp_col));
-                        job.append(&line.text, 0.0, egui::text::TextFormat::simple(font.clone(), msg_col));
+                        job.append(&format!("[{}] ", line.stamp), 0.0, row_format(stamp_col));
+                        job.append(&line.text, 0.0, row_format(msg_col));
                         if i != last {
-                            job.append("\n", 0.0, egui::text::TextFormat::simple(font.clone(), stamp_col));
+                            job.append("\n", 0.0, row_format(stamp_col));
                         }
                     }
                     debug_assert_eq!(job.text, buf.as_str(), "layout text must match selectable buffer");

@@ -4108,10 +4108,10 @@ impl ConverterApp {
         icons::logo(&painter, logo_rect, &p);
 
         let wx = logo_rect.right() + 13.0;
-        let word_font = theme::font_display(21.0);
+        let word_font = theme::font_display(theme::scale::DISPLAY);
         let r1 = painter.text(pos2(wx, cy - 7.0), Align2::LEFT_CENTER, "Anque", word_font.clone(), p.accent_text);
         let r2 = painter.text(pos2(r1.right(), cy - 7.0), Align2::LEFT_CENTER, " Video Converter", word_font, p.text);
-        painter.text(pos2(wx + 1.0, cy + 11.5), Align2::LEFT_CENTER, tr(lang, "tagline"), theme::font(11.5), p.muted);
+        painter.text(pos2(wx + 1.0, cy + 11.5), Align2::LEFT_CENTER, tr(lang, "tagline"), theme::font(theme::scale::CAPTION), p.muted);
         self.draw_header_update(ui, &painter, r2.right(), cy - 7.0, actions);
 
         let mut x = rect.right() - PAD_X;
@@ -4119,7 +4119,7 @@ impl ConverterApp {
         // Theme toggle.
         let theme_rect = Rect::from_center_size(pos2(x - 17.0, cy), Vec2::splat(34.0));
         x -= 34.0 + 8.0;
-        let (resp, clicked) = self.button(ui, theme_rect, Id::new("btn_theme"), "", None, BtnKind::Ghost, true, theme::font(12.0), 9);
+        let (resp, clicked) = self.button(ui, theme_rect, Id::new("btn_theme"), "", None, BtnKind::Ghost, true, theme::font(theme::scale::COMPACT), 9);
         let hovered = resp.hovered();
         let glyph_bg = if hovered { p.raised } else { p.bar };
         let glyph_col = if hovered { p.accent_text } else { p.muted };
@@ -4157,7 +4157,7 @@ impl ConverterApp {
             let r = ui.interact(cell, Id::new(("lang_seg", l.key())), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
             let key_click = r.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space));
             if active {
-                painter.text(cell.center(), Align2::CENTER_CENTER, *label, theme::font_semibold(12.0), p.accent_text);
+                painter.text(cell.center(), Align2::CENTER_CENTER, *label, theme::font(theme::scale::COMPACT), p.accent_text);
             } else {
                 // Keep hover feedback underneath the travelling thumb so the
                 // just-deselected cell never paints over it mid-transition.
@@ -4165,7 +4165,7 @@ impl ConverterApp {
                     painter.rect_filled(cell, CornerRadius::same(6), p.raised_hover);
                 }
                 let col = if r.hovered() { p.text } else { p.muted };
-                painter.text(cell.center(), Align2::CENTER_CENTER, *label, theme::font(12.0), col);
+                painter.text(cell.center(), Align2::CENTER_CENTER, *label, theme::font(theme::scale::COMPACT), col);
             }
             if r.has_focus() {
                 painter.rect_stroke(cell.expand(1.0), CornerRadius::same(7), Stroke::new(1.5, p.accent), StrokeKind::Inside);
@@ -4182,7 +4182,7 @@ impl ConverterApp {
         // tint as an open log window.
         let settings_open = self.settings_dialog;
         let settings_label = tr(lang, "settings_title");
-        let settings_font = theme::font_semibold(12.5);
+        let settings_font = theme::font(theme::scale::COMPACT);
         let sw = self.measure_button(ui, settings_label, Some(Icon::Gear), settings_font.clone(), 11.0);
         let settings_rect = Rect::from_center_size(pos2(x - sw / 2.0, cy), vec2(sw, 32.0));
         x -= sw + 8.0;
@@ -4222,7 +4222,7 @@ impl ConverterApp {
         // window; closing that window (or its X) never discards the history.
         let log_open = self.log_window_open;
         let log_label = tr(lang, "show_log");
-        let log_font = theme::font_semibold(12.5);
+        let log_font = theme::font(theme::scale::COMPACT);
         let lw = self.measure_button(ui, log_label, Some(Icon::List), log_font.clone(), 11.0);
         let log_rect = Rect::from_center_size(pos2(x - lw / 2.0, cy), vec2(lw, 32.0));
         let lr = ui.interact(log_rect, Id::new("btn_log"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
@@ -4270,8 +4270,8 @@ impl ConverterApp {
         let pulse = 0.75 + 0.25 * (t * 3.0).sin();
         painter.circle_filled(pos2(c.x, c.y - 14.0), 70.0, with_alpha(p.accent, 0.06 * pulse));
         icons::logo(painter, logo_rect, p);
-        painter.text(pos2(c.x, c.y + 14.0), Align2::CENTER_CENTER, tr(self.lang, "drop_overlay_title"), theme::font_semibold(22.0), p.text);
-        painter.text(pos2(c.x, c.y + 44.0), Align2::CENTER_CENTER, tr(self.lang, "drop_overlay_sub"), theme::font(13.0), p.muted);
+        painter.text(pos2(c.x, c.y + 14.0), Align2::CENTER_CENTER, tr(self.lang, "drop_overlay_title"), theme::font_display(theme::scale::DISPLAY), p.text);
+        painter.text(pos2(c.x, c.y + 44.0), Align2::CENTER_CENTER, tr(self.lang, "drop_overlay_sub"), theme::font(theme::scale::BODY), p.muted);
     }
 
     fn draw_footer(&mut self, ui: &mut Ui, ctx: &egui::Context, rect: Rect, actions: &mut Vec<Action>) {
@@ -4290,7 +4290,7 @@ impl ConverterApp {
 
         // Quiet shortcut: open the output folder.
         let out_rect = Rect::from_center_size(pos2(right - 18.0, cy), Vec2::splat(36.0));
-        let (oresp, oclicked) = self.button(ui, out_rect, Id::new("btn_open_output"), "", None, BtnKind::Ghost, true, theme::font(12.0), 9);
+        let (oresp, oclicked) = self.button(ui, out_rect, Id::new("btn_open_output"), "", None, BtnKind::Ghost, true, theme::font(theme::scale::COMPACT), 9);
         let ohover = oresp.hovered();
         icons::output_folder(&painter, Rect::from_center_size(out_rect.center(), Vec2::splat(17.0)), if ohover { p.accent_text } else { p.muted }, 1.6);
         let _ = oresp.on_hover_text(tr(lang, "menu_open_output"));
@@ -4305,7 +4305,7 @@ impl ConverterApp {
         let btn_w = 204.0 + (102.0 - 204.0) * t;
         let btn_h = 48.0f32;
         let btn_rect = Rect::from_center_size(pos2(x0 + btn_w / 2.0, cy), vec2(btn_w, btn_h));
-        let btn_font = theme::font(15.0);
+        let btn_font = theme::font(theme::scale::HEADING);
         let mut cluster_right = btn_rect.right();
         let stopping = self.batch.as_ref().map(|b| b.stopping).unwrap_or(false);
         match self.lifecycle {
@@ -4343,7 +4343,7 @@ impl ConverterApp {
             let stop_rect = Rect::from_center_size(pos2(btn_rect.right() + 8.0 * t + stop_w / 2.0, cy), vec2(stop_w.max(1.0), btn_h));
             if stop_w > 30.0 {
                 let label = if stopping { tr(lang, "stopping") } else { tr(lang, "stop_conversion") };
-                let (_, clicked) = self.button(ui, stop_rect, Id::new("btn_stop_secondary"), label, Some(Icon::Stop), BtnKind::Danger, !stopping, theme::font(14.5), 12);
+                let (_, clicked) = self.button(ui, stop_rect, Id::new("btn_stop_secondary"), label, Some(Icon::Stop), BtnKind::Danger, !stopping, theme::font(theme::scale::HEADING), 12);
                 if clicked {
                     actions.push(Action::Stop);
                 }
@@ -4395,7 +4395,7 @@ impl ConverterApp {
                     ],
                 )
             };
-            let title_font = theme::font_semibold(13.5);
+            let title_font = theme::font_semibold(theme::scale::BODY);
             painter.text(pos2(mid_left, top + 25.0), Align2::LEFT_CENTER, &title, title_font.clone(), p.text);
             let detail = if batch.copy_video_stream {
                 format!(
@@ -4434,7 +4434,7 @@ impl ConverterApp {
                 )
             };
             let title_w = painter.layout_no_wrap(title, title_font, Color32::WHITE).size().x;
-            let detail_font = theme::font(11.5);
+            let detail_font = theme::font(theme::scale::CAPTION);
             let detail = self.elide(&painter, &detail, &detail_font, mid_w - title_w - 18.0);
             painter.text(pos2(mid_right, top + 25.0), Align2::RIGHT_CENTER, detail, detail_font, p.faint);
 
@@ -4461,14 +4461,14 @@ impl ConverterApp {
             if let Some(rr) = readout_rect {
                 let elapsed = batch.active_elapsed();
                 if paused {
-                    painter.text(pos2(rr.right(), rr.top() + 10.0), Align2::RIGHT_CENTER, tr(lang, "saved_progress"), theme::font(11.5), p.muted);
+                    painter.text(pos2(rr.right(), rr.top() + 10.0), Align2::RIGHT_CENTER, tr(lang, "saved_progress"), theme::font(theme::scale::CAPTION), p.muted);
                     let shown = format!("{}%", (frac * 100.0).floor() as i64);
-                    painter.text(pos2(rr.right(), rr.top() + 36.0), Align2::RIGHT_CENTER, shown, theme::font_display(26.0), p.text);
+                    painter.text(pos2(rr.right(), rr.top() + 36.0), Align2::RIGHT_CENTER, shown, theme::font_readout(theme::scale::READOUT), p.text);
                 } else {
                     let eta = if frac > 0.01 { Some((elapsed / frac as f64 - elapsed).max(0.0)) } else { None };
-                    painter.text(pos2(rr.right(), rr.top() + 10.0), Align2::RIGHT_CENTER, tr(lang, "time_left"), theme::font(11.5), p.muted);
+                    painter.text(pos2(rr.right(), rr.top() + 10.0), Align2::RIGHT_CENTER, tr(lang, "time_left"), theme::font(theme::scale::CAPTION), p.muted);
                     let value = if batch.stopping || frac >= 0.999 { "--".to_string() } else { progress::format_seconds_opt(eta) };
-                    painter.text(pos2(rr.right(), rr.top() + 36.0), Align2::RIGHT_CENTER, value, theme::font_display(26.0), p.accent_text);
+                    painter.text(pos2(rr.right(), rr.top() + 36.0), Align2::RIGHT_CENTER, value, theme::font_readout(theme::scale::READOUT), p.accent_text);
                 }
             }
         } else if let Some(comp) = &self.completion {
@@ -4491,7 +4491,7 @@ impl ConverterApp {
                 p.accent_text
             };
             let title = tr(lang, title_key);
-            let title_font = theme::font_semibold(13.5);
+            let title_font = theme::font_semibold(theme::scale::BODY);
             let tr_title = painter.text(pos2(mid_left, top + 25.0), Align2::LEFT_CENTER, title, title_font.clone(), title_col);
             let detail = if comp.stopped {
                 tf(
@@ -4505,7 +4505,7 @@ impl ConverterApp {
                 tf(lang, "batch_done_summary", &[("done", &comp.done.to_string()), ("total", &comp.total.to_string())])
             };
             let detail_col = if !comp.stopped && comp.failed > 0 { p.danger } else { p.muted };
-            let detail_font = theme::font(12.0);
+            let detail_font = theme::font(theme::scale::CAPTION);
             let max_w = mid_right - (tr_title.right() + 16.0);
             let detail = self.elide(&painter, &detail, &detail_font, max_w);
             painter.text(pos2(tr_title.right() + 14.0, top + 25.0), Align2::LEFT_CENTER, detail, detail_font, detail_col);
@@ -4519,16 +4519,16 @@ impl ConverterApp {
             };
             self.draw_ruler(&painter, Rect::from_min_size(pos2(mid_left, top + 44.0), vec2(mid_w, 9.0)), frac.clamp(0.0, 1.0), fill_col, true, false, &p);
             if let Some(rr) = readout_rect {
-                painter.text(pos2(rr.right(), rr.top() + 10.0), Align2::RIGHT_CENTER, tr(lang, "elapsed"), theme::font(11.5), p.muted);
-                painter.text(pos2(rr.right(), rr.top() + 36.0), Align2::RIGHT_CENTER, progress::format_seconds(comp.elapsed), theme::font_display(26.0), p.accent_text);
+                painter.text(pos2(rr.right(), rr.top() + 10.0), Align2::RIGHT_CENTER, tr(lang, "elapsed"), theme::font(theme::scale::CAPTION), p.muted);
+                painter.text(pos2(rr.right(), rr.top() + 36.0), Align2::RIGHT_CENTER, progress::format_seconds(comp.elapsed), theme::font_readout(theme::scale::READOUT), p.accent_text);
             }
         } else {
             let title = self.status_text.clone();
-            let title_font = theme::font_semibold(13.5);
+            let title_font = theme::font_semibold(theme::scale::BODY);
             let dot_col = if self.tasks.active_len() == 0 && self.queue.is_empty() { p.faint } else { p.accent };
             painter.circle_filled(pos2(mid_left + 4.0, cy - 8.0), 3.5, dot_col);
             painter.text(pos2(mid_left + 16.0, cy - 8.0), Align2::LEFT_CENTER, title, title_font, p.text);
-            let sub_font = theme::font(11.5);
+            let sub_font = theme::font(theme::scale::CAPTION);
             let sub_text = if self.editing.is_some() {
                 tr(lang, "finish_edit_before_start").to_string()
             } else if !self.queue.is_empty() {
@@ -4579,7 +4579,7 @@ impl ConverterApp {
                     pos2(sx + 16.0, scy),
                     Align2::LEFT_CENTER,
                     tr(lang, "lifecycle_running"),
-                    theme::font_semibold(11.5),
+                    theme::font(theme::scale::CAPTION),
                     p.accent_text,
                 );
             }
@@ -4589,7 +4589,7 @@ impl ConverterApp {
                     pos2(sx + 16.0, scy),
                     Align2::LEFT_CENTER,
                     tr(lang, "lifecycle_paused"),
-                    theme::font_semibold(11.5),
+                    theme::font(theme::scale::CAPTION),
                     p.muted,
                 );
             }
@@ -4599,7 +4599,7 @@ impl ConverterApp {
                     pos2(sx + 16.0, scy),
                     Align2::LEFT_CENTER,
                     tr(lang, "lifecycle_stopped"),
-                    theme::font_semibold(11.5),
+                    theme::font(theme::scale::CAPTION),
                     p.muted,
                 );
             }
@@ -4646,7 +4646,7 @@ impl ConverterApp {
             let passed = t <= frac + 1e-4;
             let col = if passed { if complete || neutral { p.muted } else { p.accent_text } } else { p.faint };
             let anchor = if t == 0.0 { Align2::LEFT_TOP } else if t == 1.0 { Align2::RIGHT_TOP } else { Align2::CENTER_TOP };
-            painter.text(pos2(x, tick_top + 10.0), anchor, label, theme::font_mono(9.5), with_alpha(col, 0.9));
+            painter.text(pos2(x, tick_top + 10.0), anchor, label, theme::font_mono(theme::scale::MICRO), with_alpha(col, 0.9));
         }
         // Cursor.
         let mx = track.left() + track.width() * frac;
@@ -4662,7 +4662,7 @@ impl ConverterApp {
         let discard = self.t("discard_edit_confirm").to_string();
         let keep = self.t("discard_edit_keep").to_string();
         let mut result: Option<bool> = None;
-        egui::Window::new(RichText::new(title).font(theme::font_semibold(16.0)).color(p.text))
+        egui::Window::new(RichText::new(title).font(theme::font_semibold(theme::scale::HEADING)).color(p.text))
             .collapsible(false)
             .resizable(false)
             .movable(false)
@@ -4670,14 +4670,14 @@ impl ConverterApp {
             .fixed_size([430.0, 170.0])
             .show(ctx, |ui| {
                 ui.add_space(6.0);
-                ui.label(RichText::new(msg).font(theme::font(13.0)).color(p.muted));
+                ui.label(RichText::new(msg).font(theme::font(theme::scale::BODY)).color(p.muted));
                 ui.add_space(16.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(egui::Button::new(RichText::new(discard).font(theme::font_semibold(13.0)).color(p.danger)).fill(p.danger_tint).stroke(Stroke::new(1.0, p.danger_border))).clicked() {
+                    if ui.add(egui::Button::new(RichText::new(discard).font(theme::font(theme::scale::BODY)).color(p.danger)).fill(p.danger_tint).stroke(Stroke::new(1.0, p.danger_border))).clicked() {
                         result = Some(true);
                     }
                     ui.add_space(6.0);
-                    if ui.add(egui::Button::new(RichText::new(keep).font(theme::font_semibold(13.0)).color(p.text)).fill(p.raised).stroke(Stroke::new(1.0, p.line_strong))).clicked() {
+                    if ui.add(egui::Button::new(RichText::new(keep).font(theme::font(theme::scale::BODY)).color(p.text)).fill(p.raised).stroke(Stroke::new(1.0, p.line_strong))).clicked() {
                         result = Some(false);
                     }
                 });
@@ -4700,7 +4700,7 @@ impl ConverterApp {
         let stay = self.t(if paused { "keep_paused" } else { "close_confirm_cancel" }).to_string();
         let stop_quit = self.t("close_confirm_quit").to_string();
         let mut result: Option<bool> = None;
-        egui::Window::new(RichText::new(title).font(theme::font_semibold(16.0)).color(p.text))
+        egui::Window::new(RichText::new(title).font(theme::font_semibold(theme::scale::HEADING)).color(p.text))
             .collapsible(false)
             .resizable(false)
             .movable(false)
@@ -4708,14 +4708,14 @@ impl ConverterApp {
             .fixed_size([420.0, 170.0])
             .show(ctx, |ui| {
                 ui.add_space(6.0);
-                ui.label(RichText::new(msg).font(theme::font(13.0)).color(p.muted));
+                ui.label(RichText::new(msg).font(theme::font(theme::scale::BODY)).color(p.muted));
                 ui.add_space(16.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.add(egui::Button::new(RichText::new(stop_quit).font(theme::font_semibold(13.0)).color(p.danger)).fill(p.danger_tint).stroke(Stroke::new(1.0, p.danger_border))).clicked() {
+                    if ui.add(egui::Button::new(RichText::new(stop_quit).font(theme::font(theme::scale::BODY)).color(p.danger)).fill(p.danger_tint).stroke(Stroke::new(1.0, p.danger_border))).clicked() {
                         result = Some(true);
                     }
                     ui.add_space(6.0);
-                    if ui.add(egui::Button::new(RichText::new(stay).font(theme::font_semibold(13.0)).color(p.text)).fill(p.raised).stroke(Stroke::new(1.0, p.line_strong))).clicked() {
+                    if ui.add(egui::Button::new(RichText::new(stay).font(theme::font(theme::scale::BODY)).color(p.text)).fill(p.raised).stroke(Stroke::new(1.0, p.line_strong))).clicked() {
                         result = Some(false);
                     }
                 });
@@ -5515,8 +5515,8 @@ mod task_ui_state_tests {
         let mut exercised = false;
         let mut output = ctx.run_ui(egui::RawInput::default(), |ctx| {
             let painter = ctx.layer_painter(egui::LayerId::new(egui::Order::Foreground, egui::Id::new("task-name-fit-test")));
-            let name_font = theme::font_semibold(13.0);
-            let extra_font = theme::font(12.5);
+            let name_font = theme::font_semibold(theme::scale::BODY);
+            let extra_font = theme::font(theme::scale::CAPTION);
             let gap = 7.0f32;
             let long_first = "001-第1话 工作日①-4K 超清 HEVC-这是一个特别特别长而且包含中英文与数字 mixed Latin characters 的文件名.mp4";
             let extra = "与额外 153 个文件";
@@ -6244,11 +6244,22 @@ mod task_ui_state_tests {
         let (_, label, label_size) = find("目标大小≤");
         let (_, unit, unit_size) = find("MB");
         // egui 0.38's TextEdit defaults to LEFT_TOP. The target value must be
-        // centered both horizontally between its painted prefix/suffix and
-        // vertically on the same axis as the CJK label and mono unit.
+        // centered both horizontally between the label and unit and vertically
+        // on the same axis as them. The editor is positioned from *layout*
+        // advances; a painted galley rect also contains the typeface's side
+        // bearings, which differ between proportional UI text and the caption
+        // unit. Measure the same advances the layout code uses instead of
+        // inferring the edit bounds from painted ink boxes.
+        let (label_advance, unit_advance) = ctx.fonts_mut(|fonts| {
+            let label = fonts.layout_no_wrap("目标大小≤".to_string(), theme::font(theme::scale::BODY), Color32::WHITE);
+            let unit = fonts.layout_no_wrap("MB".to_string(), theme::font(theme::scale::CAPTION), Color32::WHITE);
+            (label.size().x, unit.size().x)
+        });
         let number_center_x = number.x + number_size.x * 0.5;
-        let edit_left = label.x + label_size.x + 10.0;
-        let edit_right = (unit.x + unit_size.x) - 12.0 - 8.0;
+        let field_left = label.x - 12.0;
+        let field_right = unit.x + unit_size.x + 12.0;
+        let edit_left = field_left + 12.0 + label_advance + 10.0;
+        let edit_right = field_right - 12.0 - unit_advance - 8.0;
         let expected_center_x = (edit_left + edit_right) * 0.5;
         assert!(
             (number_center_x - expected_center_x).abs() <= 1.0,
@@ -6257,6 +6268,68 @@ mod task_ui_state_tests {
         assert!(number.x > label.x + label_size.x && number.x + number_size.x < unit.x, "value remains between prefix and suffix");
         assert!((number.y - label.y).abs() <= 1.5, "target digit {number:?} drifted from label {label:?}");
         assert!((number.y - unit.y).abs() <= 1.5, "target digit {number:?} drifted from unit {unit:?}");
+    }
+
+    /// The quiet Step 2 sentence shares one row with three action buttons
+    /// (empty draft) or three buttons plus "Clear draft list" (populated).
+    /// Japanese is the tight case: both the sentence and the buttons get wider
+    /// there. The sentence must elide with a visible ellipsis and real gap
+    /// before the first button in every language and both queue states.
+    #[test]
+    fn draft_header_sentence_elides_before_the_action_row_in_every_locale() {
+        for lang in [Lang::En, Lang::Zh, Lang::Ja] {
+            for populated in [true, false] {
+                let mut app = test_app();
+                app.lang = lang;
+                if populated {
+                    push_draft(&mut app, "H:/src/クリップ.mp4");
+                }
+                let ctx = egui::Context::default();
+                theme::install_fonts(&ctx, lang);
+                theme::install_style(&ctx, ThemeKind::Light);
+                let mut input = egui::RawInput::default();
+                // Captured desktop screenshot size (1222×952 client + frame).
+                input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1222.0, 952.0)));
+                let ui_ctx = ctx.clone();
+                let mut output = ctx.run_ui(input, |ui| app.update_ui(ui, &ui_ctx, None));
+                output.textures_delta.clear();
+                let mut texts = Vec::new();
+                for clipped in &output.shapes {
+                    collect_text_galleys(&clipped.shape, &mut texts);
+                }
+                let raw_title = tr(lang, "step_2_add_files");
+                // Six characters include the step number ("ステップ2" / "Step 2"),
+                // so Step 1 above it on screen never matches this header.
+                let prefix: String = raw_title.chars().take(6).collect();
+                let (title, title_pos, title_size) = texts
+                    .iter()
+                    .filter(|(text, pos, _)| pos.x < 500.0 && text.starts_with(&prefix))
+                    .min_by(|a, b| a.1.y.partial_cmp(&b.1.y).unwrap())
+                    .cloned()
+                    .unwrap_or_else(|| panic!("{lang:?} populated={populated}: missing Step 2 sentence"));
+                let add_label = tr(lang, "add_files");
+                let (_, add_text_pos, _) = texts
+                    .iter()
+                    .filter(|(text, pos, _)| text == add_label && pos.x < 900.0)
+                    .min_by(|a, b| {
+                        (a.1.y - title_pos.y).abs().partial_cmp(&(b.1.y - title_pos.y).abs()).unwrap()
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| panic!("{lang:?} populated={populated}: missing Add Files button label"));
+                // Custom buttons centre a 13 px pad + 15 px icon + 7 px gap
+                // before the label, so the Add Files plate begins at
+                // `add_text_pos.x - 35`. Keep a visible 4 px gap at least.
+                let title_right = title_pos.x + title_size.x;
+                let first_button_left = add_text_pos.x - 35.0;
+                assert!(
+                    title_right <= first_button_left - 4.0,
+                    "{lang:?} populated={populated}: title {title:?} ends at {title_right:.1}, first button begins at {first_button_left:.1}"
+                );
+                if lang == Lang::Ja && populated {
+                    assert!(title.ends_with('…'), "Japanese populated header should demonstrate the elided path: {title:?}");
+                }
+            }
+        }
     }
 
     #[test]

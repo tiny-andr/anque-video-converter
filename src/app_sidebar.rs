@@ -116,7 +116,7 @@ impl ConverterApp {
 
         let pad_x = 22.0f32;
         let inner = Rect::from_min_max(pos2(rect.left() + pad_x, rect.top() + 14.0), pos2(rect.right() - pad_x, rect.bottom() - 8.0));
-        const SIDEBAR_FIXED_FOOTER_H: f32 = 62.0;
+        const SIDEBAR_FIXED_FOOTER_H: f32 = 72.0;
         let scroll_inner = Rect::from_min_max(inner.min, pos2(inner.max.x, inner.max.y - SIDEBAR_FIXED_FOOTER_H));
         let content_h = self.sidebar_content_height();
         // Always reserve the scrollbar gutter. Only changing it when a setting
@@ -176,8 +176,8 @@ impl ConverterApp {
                 // ---------------------------------------------------------- title
                 if let Some(n) = self.editing_task_number() {
                     let title = tf(lang, "task_snapshot_title", &[("n", &format!("{n:02}"))]);
-                    let tr_rect = painter.text(pos2(x, y + 10.0), Align2::LEFT_CENTER, title, theme::font_semibold(15.5), p.text);
-                    let ef = theme::font_semibold(10.5);
+                    let tr_rect = painter.text(pos2(x, y + 10.0), Align2::LEFT_CENTER, title, theme::font_semibold(theme::scale::HEADING), p.text);
+                    let ef = theme::font(theme::scale::MICRO);
                     let el = tr(lang, "editing_badge");
                     let ew = painter.layout_no_wrap(el.to_string(), ef.clone(), Color32::WHITE).size().x + 26.0;
                     let eb = Rect::from_min_size(pos2(tr_rect.right() + 8.0, y + 10.0 - 10.0), vec2(ew, 20.0));
@@ -187,14 +187,14 @@ impl ConverterApp {
                         painter.text(pos2(eb.left() + 20.0, eb.center().y), Align2::LEFT_CENTER, el, ef, p.on_accent);
                     }
                 } else {
-                    let tr_rect = painter.text(pos2(x, y + 10.0), Align2::LEFT_CENTER, tr(lang, "sec_output"), theme::font_semibold(15.5), p.text);
-                    let tag_font = theme::font(10.5);
+                    let tr_rect = painter.text(pos2(x, y + 10.0), Align2::LEFT_CENTER, tr(lang, "sec_output"), theme::font_semibold(theme::scale::HEADING), p.text);
+                    let tag_font = theme::font(theme::scale::MICRO);
                     let tag = tr(lang, "draft_mode_tag");
                     let tag_w = painter.layout_no_wrap(tag.to_string(), tag_font.clone(), Color32::WHITE).size().x + 12.0;
                     let tag_rect = Rect::from_min_size(pos2(tr_rect.right() + 8.0, y + 10.0 - 9.0), vec2(tag_w, 18.0));
                     painter.rect_filled(tag_rect, CornerRadius::same(5), p.raised);
                     painter.text(tag_rect.center(), Align2::CENTER_CENTER, tag, tag_font, p.muted);
-                    painter.text(pos2(x + w, y + 10.0), Align2::RIGHT_CENTER, format!("v{}", update::CURRENT_VERSION), theme::font_mono(10.0), p.faint);
+                    painter.text(pos2(x + w, y + 10.0), Align2::RIGHT_CENTER, format!("v{}", update::CURRENT_VERSION), theme::font(theme::scale::MICRO), p.faint);
                 }
                 y += 20.0 + 12.0;
 
@@ -224,19 +224,19 @@ impl ConverterApp {
                 let next_batch = active.map(|(tid, ..)| tid != template.id).unwrap_or(false);
                 if audio_only {
                     let micro = tr(lang, "audio_card_micro");
-                    let mf = theme::font_semibold(11.0);
+                    let mf = theme::font(theme::scale::MICRO);
                     let chev = template_card_chevron_rect(card);
                     painter.text(pos2(card.right() - 16.0, chev.center().y), Align2::RIGHT_CENTER, micro, mf, p.label_dim);
                 } else if next_batch {
                     let badge = tr(lang, "next_batch_badge");
-                    painter.text(pos2(card.right() - 16.0, y + 21.0), Align2::RIGHT_CENTER, badge, theme::font_semibold(11.0), p.accent_text);
+                    painter.text(pos2(card.right() - 16.0, y + 21.0), Align2::RIGHT_CENTER, badge, theme::font(theme::scale::MICRO), p.accent_text);
                 } else {
                     // Keep the affordance wholly inside the label: the chevron
                     // is anchored to the card's padding box, and the micro
                     // label sits a short gap to its left. Long translations
                     // grow leftward instead of pushing the arrow over the edge.
                     let micro = tr(lang, if copy_video_active { "copy_video_card_micro" } else { "output_template" });
-                    let mf = theme::font_semibold(11.0);
+                    let mf = theme::font(theme::scale::MICRO);
                     let chev = template_card_chevron_rect(card);
                     painter.text(pos2(chev.left() - TEMPLATE_CARD_CHEVRON_GAP, chev.center().y), Align2::RIGHT_CENTER, micro, mf, p.label_dim);
                     if self.template_menu_open {
@@ -260,7 +260,7 @@ impl ConverterApp {
                 } else {
                     template_choice_label(template)
                 };
-                let _ = painter.text(pos2(x + 16.0, y + 39.0), Align2::LEFT_CENTER, choice, theme::font_display(26.0), p.label_text);
+                let _ = painter.text(pos2(x + 16.0, y + 39.0), Align2::LEFT_CENTER, choice, theme::font_display(theme::scale::READOUT), p.label_text);
                 let key_click = card_resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space));
                 // Enter/Space on the card opens the menu. While the menu is
                 // already open those keys belong to the highlighted row, so
@@ -281,7 +281,7 @@ impl ConverterApp {
                 // eases out with the same veil as the other disabled groups.
                 dim_groups.push((card, self.control_anim.video_template));
                 y += 68.0 + 16.0;
-                let sec_font = theme::font_semibold(12.5);
+                let sec_font = theme::font(theme::scale::COMPACT);
 
                 // ---------------------------------------------------------- P0 output content
                 // Batch-level track: what this run should produce. Selection
@@ -292,7 +292,7 @@ impl ConverterApp {
                 if let Some(b) = &self.batch {
                     let copy_changed = self.output_content == OutputContent::Separate && b.copy_video_stream != self.copy_video_stream;
                     if b.output_content != self.output_content || b.audio_format != self.audio_format || copy_changed {
-                        painter.text(pos2(x + w, y + 9.0), Align2::RIGHT_CENTER, tr(lang, "next_batch_badge"), theme::font_semibold(11.0), p.accent_text);
+                        painter.text(pos2(x + w, y + 9.0), Align2::RIGHT_CENTER, tr(lang, "next_batch_badge"), theme::font(theme::scale::MICRO), p.accent_text);
                     }
                 }
                 y += 18.0 + 6.0;
@@ -315,12 +315,12 @@ impl ConverterApp {
                     let active_cell = *content == self.output_content;
                     let label = tr(lang, output_content_short_key(*content));
                     if active_cell {
-                        painter.text(cell.center(), Align2::CENTER_CENTER, label, theme::font_semibold(11.5), p.accent_text);
+                        painter.text(cell.center(), Align2::CENTER_CENTER, label, theme::font(theme::scale::COMPACT), p.accent_text);
                     } else {
                         if r.hovered() && !content_thumb.intersects(cell) {
                             painter.rect_filled(cell, CornerRadius::same(7), p.raised);
                         }
-                        painter.text(cell.center(), Align2::CENTER_CENTER, label, theme::font(11.5), if r.hovered() { p.text } else { p.muted });
+                        painter.text(cell.center(), Align2::CENTER_CENTER, label, theme::font(theme::scale::COMPACT), if r.hovered() { p.text } else { p.muted });
                     }
                     if r.has_focus() {
                         painter.rect_stroke(cell.expand(1.0), CornerRadius::same(8), Stroke::new(1.5, p.accent), StrokeKind::Inside);
@@ -351,7 +351,7 @@ impl ConverterApp {
                         painter.rect_stroke(row, CornerRadius::same(8), Stroke::new(1.5, p.accent), StrokeKind::Inside);
                     }
                     let label_col = if !copy_enabled { p.disabled } else { p.text };
-                    painter.text(pos2(x + 2.0, row.center().y), Align2::LEFT_CENTER, tr(lang, "copy_video_label"), theme::font_semibold(12.5), label_col);
+                    painter.text(pos2(x + 2.0, row.center().y), Align2::LEFT_CENTER, tr(lang, "copy_video_label"), theme::font(theme::scale::BODY), label_col);
                     let sw = Rect::from_center_size(pos2(row.right() - 21.0, row.center().y), vec2(38.0, 22.0));
                     let target_on = self.copy_video_stream && copy_enabled;
                     let knob_target = if target_on { [20.0, 4.0, 14.0, 14.0] } else { [4.5, 4.5, 13.0, 13.0] };
@@ -395,12 +395,12 @@ impl ConverterApp {
                         let r = if cs.audio_format { r.on_hover_cursor(CursorIcon::PointingHand) } else { r };
                         let active_cell = *fmt == self.audio_format;
                         if active_cell {
-                            painter.text(cell.center(), Align2::CENTER_CENTER, fmt.display(), theme::font_semibold(11.5), p.accent_text);
+                            painter.text(cell.center(), Align2::CENTER_CENTER, fmt.display(), theme::font(theme::scale::COMPACT), p.accent_text);
                         } else {
                             if r.hovered() && !fmt_thumb.intersects(cell) {
                                 painter.rect_filled(cell, CornerRadius::same(7), p.raised);
                             }
-                            painter.text(cell.center(), Align2::CENTER_CENTER, fmt.display(), theme::font(11.5), if r.hovered() { p.text } else { p.muted });
+                            painter.text(cell.center(), Align2::CENTER_CENTER, fmt.display(), theme::font(theme::scale::COMPACT), if r.hovered() { p.text } else { p.muted });
                         }
                         if r.has_focus() {
                             painter.rect_stroke(cell.expand(1.0), CornerRadius::same(8), Stroke::new(1.5, p.accent), StrokeKind::Inside);
@@ -448,7 +448,7 @@ impl ConverterApp {
                     let adv_heading = tr(lang, "advanced_section");
                     let heading_w = painter.layout_no_wrap(adv_heading.to_string(), sec_font.clone(), Color32::WHITE).size().x;
                     let summary_budget = (hdr.right() - 2.0 - (x + 25.0 + heading_w + 10.0)).max(0.0);
-                    let mode_font = theme::font(11.5);
+                    let mode_font = theme::font(theme::scale::CAPTION);
                     let summary = self.elide(&painter, tr(lang, mode_key), &mode_font, summary_budget);
                     if !summary.is_empty() {
                         painter.text(pos2(hdr.right() - 2.0, hdr.center().y), Align2::RIGHT_CENTER, summary, mode_font, p.faint);
@@ -479,12 +479,12 @@ impl ConverterApp {
                                 let active_cell = self.remux_only == remux_cell_flag;
                                 let label = tr(lang, if remux_cell_flag { "encoding_remux" } else { "encoding_reencode" });
                                 if active_cell {
-                                    painter.text(cell.center(), Align2::CENTER_CENTER, label, theme::font_semibold(12.0), p.accent_text);
+                                    painter.text(cell.center(), Align2::CENTER_CENTER, label, theme::font(theme::scale::COMPACT), p.accent_text);
                                 } else {
                                     if r.hovered() && !enc_thumb.intersects(cell) {
                                         painter.rect_filled(cell, CornerRadius::same(7), p.raised);
                                     }
-                                    painter.text(cell.center(), Align2::CENTER_CENTER, label, theme::font(12.0), if r.hovered() { p.text } else { p.muted });
+                                    painter.text(cell.center(), Align2::CENTER_CENTER, label, theme::font(theme::scale::COMPACT), if r.hovered() { p.text } else { p.muted });
                                 }
                                 if r.has_focus() {
                                     painter.rect_stroke(cell.expand(1.0), CornerRadius::same(8), Stroke::new(1.5, p.accent), StrokeKind::Inside);
@@ -496,7 +496,7 @@ impl ConverterApp {
                             }
                             if self.remux_only {
                                 y += 32.0 + 2.0;
-                                painter.text(pos2(x + 2.0, y + 8.0), Align2::LEFT_CENTER, tr(lang, "remux_whole_only_note"), theme::font(11.5), p.accent_text);
+                                painter.text(pos2(x + 2.0, y + 8.0), Align2::LEFT_CENTER, tr(lang, "remux_whole_only_note"), theme::font(theme::scale::CAPTION), p.accent_text);
                                 y += 16.0 + 4.0;
                             } else {
                                 y += 32.0 + 10.0;
@@ -518,9 +518,9 @@ impl ConverterApp {
                             painter.rect_stroke(row, CornerRadius::same(8), Stroke::new(1.5, p.accent), StrokeKind::Inside);
                         }
                         let fg = if loud_enabled { p.text } else { p.disabled };
-                        painter.text(pos2(x + 2.0, row.center().y), Align2::LEFT_CENTER, tr(lang, "loudness_section"), theme::font_semibold(12.5), fg);
+                        painter.text(pos2(x + 2.0, row.center().y), Align2::LEFT_CENTER, tr(lang, "loudness_section"), theme::font(theme::scale::BODY), fg);
                         let sw = Rect::from_center_size(pos2(row.right() - 21.0, row.center().y), vec2(38.0, 22.0));
-                        painter.text(pos2(sw.left() - 8.0, row.center().y), Align2::RIGHT_CENTER, tr(lang, "loudness_target_short"), theme::font_mono(10.0), if loud_enabled { p.faint } else { p.disabled });
+                        painter.text(pos2(sw.left() - 8.0, row.center().y), Align2::RIGHT_CENTER, tr(lang, "loudness_target_short"), theme::font(theme::scale::CAPTION), if loud_enabled { p.faint } else { p.disabled });
                         // The loudness switch shares the same sliding-thumb
                         // easing: its knob glides between off and on, and the
                         // track tint follows the same progress.
@@ -557,16 +557,16 @@ impl ConverterApp {
                     // or a manual re-detect) the right side is a status, not a
                     // button: the action is already running and cannot repeat.
                     let a = 0.55 + 0.45 * (0.5 + 0.5 * (time * 4.5).sin());
-                    painter.text(pos2(x + w, header_cy), Align2::RIGHT_CENTER, tr(lang, "probing"), theme::font(11.5), with_alpha(p.accent_text, a));
+                    painter.text(pos2(x + w, header_cy), Align2::RIGHT_CENTER, tr(lang, "probing"), theme::font(theme::scale::CAPTION), with_alpha(p.accent_text, a));
                 } else {
                     let redetect_label = tr(lang, "redetect_encoders");
-                    let redetect_font = theme::font_semibold(11.5);
+                    let redetect_font = theme::font(theme::scale::COMPACT);
                     let redetect_w = self.measure_button(ui, redetect_label, Some(Icon::Refresh), redetect_font.clone(), REDETECT_BUTTON_PAD_X);
                     let redetect_rect = Rect::from_min_size(pos2(x + w - redetect_w, y), vec2(redetect_w, REDETECT_BUTTON_H));
                     if let Some((_, bk, ..)) = active {
                         if Some(bk) != self.selected_backend {
                             let badge = tr(lang, "next_batch_badge");
-                            painter.text(pos2(redetect_rect.left() - 10.0, header_cy), Align2::RIGHT_CENTER, badge, theme::font_semibold(11.0), p.accent_text);
+                            painter.text(pos2(redetect_rect.left() - 10.0, header_cy), Align2::RIGHT_CENTER, badge, theme::font(theme::scale::MICRO), p.accent_text);
                         }
                     }
                     let (rr, clicked) = self.button(ui, redetect_rect, Id::new("btn_redetect_encoders"), redetect_label, Some(Icon::Refresh), BtnKind::Secondary, cs.video_encoder, redetect_font, 8);
@@ -620,20 +620,20 @@ impl ConverterApp {
                     let (label_col, label_font) = match state {
                         ProbeState::Available => {
                             if selected {
-                                (p.text, theme::font_semibold(13.0))
+                                (p.text, theme::font(theme::scale::BODY))
                             } else {
-                                (p.text, theme::font(13.0))
+                                (p.text, theme::font(theme::scale::BODY))
                             }
                         }
-                        ProbeState::Unavailable => (p.disabled, theme::font(13.0)),
-                        ProbeState::Pending => (p.faint, theme::font(13.0)),
+                        ProbeState::Unavailable => (p.disabled, theme::font(theme::scale::BODY)),
+                        ProbeState::Pending => (p.faint, theme::font(theme::scale::BODY)),
                     };
                     let label_rect = painter.text(pos2(row.left() + 31.0, row.center().y), Align2::LEFT_CENTER, backend.label, label_font, label_col);
                     if let Some(note) = backend.speed_note() {
                         // Quiet inline pace hint after the encoder name, never
                         // a second right-hand status competing with readiness.
                         let note_col = if state == ProbeState::Unavailable { p.disabled } else { p.faint };
-                        painter.text(pos2(label_rect.right() + 8.0, row.center().y), Align2::LEFT_CENTER, tr(lang, note), theme::font(11.0), note_col);
+                        painter.text(pos2(label_rect.right() + 8.0, row.center().y), Align2::LEFT_CENTER, tr(lang, note), theme::font(theme::scale::MICRO), note_col);
                     }
                     let status_col = match state {
                         ProbeState::Available => {
@@ -654,7 +654,7 @@ impl ConverterApp {
                         ProbeState::Unavailable => tr(lang, "log_unavailable"),
                         ProbeState::Pending => tr(lang, "probing_short"),
                     };
-                    painter.text(pos2(row.right() - 12.0, row.center().y), Align2::RIGHT_CENTER, status_text, theme::font(11.5), status_col);
+                    painter.text(pos2(row.right() - 12.0, row.center().y), Align2::RIGHT_CENTER, status_text, theme::font(theme::scale::CAPTION), status_col);
                     if available {
                         let r = r.on_hover_text(tr(lang, "tip_encoder"));
                         if r.clicked() || key_click {
@@ -694,8 +694,8 @@ impl ConverterApp {
                 };
                 if grade_changed {
                     let badge = tr(lang, "next_batch_badge");
-                    let bw = painter.layout_no_wrap(badge.to_string(), theme::font_semibold(11.0), Color32::WHITE).size().x;
-                    painter.text(pos2(x + w, y + 9.0), Align2::RIGHT_CENTER, badge, theme::font_semibold(11.0), p.accent_text);
+                    let bw = painter.layout_no_wrap(badge.to_string(), theme::font(theme::scale::MICRO), Color32::WHITE).size().x;
+                    painter.text(pos2(x + w, y + 9.0), Align2::RIGHT_CENTER, badge, theme::font(theme::scale::MICRO), p.accent_text);
                     knob_right -= bw + 10.0;
                 }
                 if show_video_encoder {
@@ -706,7 +706,7 @@ impl ConverterApp {
                         knob_summary_for(knob_key, self.quality, self.prores_profile)
                     };
                     let knob_col = if target_active { p.accent_text } else { p.faint };
-                    painter.text(pos2(knob_right, y + 9.0), Align2::RIGHT_CENTER, knob, theme::font_mono(10.5), knob_col);
+                    painter.text(pos2(knob_right, y + 9.0), Align2::RIGHT_CENTER, knob, theme::font(theme::scale::CAPTION), knob_col);
                 }
                 y += 18.0 + 6.0;
                 if is_prores {
@@ -740,12 +740,12 @@ impl ConverterApp {
                         let r = if cs.quality { r.on_hover_cursor(CursorIcon::PointingHand) } else { r };
                         let active_cell = *profile == self.prores_profile;
                         if active_cell {
-                            painter.text(cell.center(), Align2::CENTER_CENTER, content, theme::font_semibold(12.0), p.accent_text);
+                            painter.text(cell.center(), Align2::CENTER_CENTER, content, theme::font(theme::scale::COMPACT), p.accent_text);
                         } else {
                             if r.hovered() && !prores_thumb.intersects(cell) {
                                 painter.rect_filled(cell, CornerRadius::same(7), p.raised);
                             }
-                            painter.text(cell.center(), Align2::CENTER_CENTER, content, theme::font(12.0), if r.hovered() { p.text } else { p.muted });
+                            painter.text(cell.center(), Align2::CENTER_CENTER, content, theme::font(theme::scale::COMPACT), if r.hovered() { p.text } else { p.muted });
                         }
                         if r.has_focus() {
                             painter.rect_stroke(cell.expand(1.0), CornerRadius::same(8), Stroke::new(1.5, p.accent), StrokeKind::Inside);
@@ -756,15 +756,15 @@ impl ConverterApp {
                     }
                     y += 61.0 + 6.0;
                     let pdesc = tr(lang, self.prores_profile.label_key());
-                    painter.text(pos2(x + 2.0, y + 8.0), Align2::LEFT_CENTER, pdesc, theme::font(12.0), p.muted);
+                    painter.text(pos2(x + 2.0, y + 8.0), Align2::LEFT_CENTER, pdesc, theme::font(theme::scale::CAPTION), p.muted);
                     y += 16.0 + 14.0;
                 } else {
                     // Segmented: High / Medium / Low.
                     let seg = Rect::from_min_size(pos2(x, y), vec2(w, 32.0));
                     painter.rect_filled(seg, CornerRadius::same(9), p.well);
                     painter.rect_stroke(seg, CornerRadius::same(9), Stroke::new(1.0, p.line), StrokeKind::Inside);
-                    let qf = theme::font_semibold(12.5);
-                    let qfu = theme::font(12.5);
+                    let qf = theme::font(theme::scale::COMPACT);
+                    let qfu = theme::font(theme::scale::COMPACT);
                     let cell_w = (w - 6.0) / 3.0;
                     // Sliding tonal thumb follows the selected quality tier.
                     let quality_idx = Quality::ALL.iter().position(|q| *q == self.quality).unwrap_or(1) as f32;
@@ -814,14 +814,14 @@ impl ConverterApp {
                         // it is not what this task will use until target mode
                         // is exited.
                         let qdesc = tr(lang, qdesc_key);
-                        painter.text(pos2(x + 2.0, y + 8.0), Align2::LEFT_CENTER, qdesc, theme::font(12.0), p.faint);
+                        painter.text(pos2(x + 2.0, y + 8.0), Align2::LEFT_CENTER, qdesc, theme::font(theme::scale::CAPTION), p.faint);
                     } else {
                         let qdesc_key = match self.quality {
                             Quality::High => "quality_desc_high",
                             Quality::Medium => "quality_desc_medium",
                             Quality::Low => "quality_desc_low",
                         };
-                        painter.text(pos2(x + 2.0, y + 8.0), Align2::LEFT_CENTER, tr(lang, qdesc_key), theme::font(12.0), p.muted);
+                        painter.text(pos2(x + 2.0, y + 8.0), Align2::LEFT_CENTER, tr(lang, qdesc_key), theme::font(theme::scale::CAPTION), p.muted);
                     }
                     y += 16.0 + (if target_supported { 10.0 } else { 14.0 });
                     if target_supported {
@@ -865,13 +865,13 @@ impl ConverterApp {
                             StrokeKind::Inside,
                         );
                         let label = tr(lang, "target_size_label");
-                        let label_font = theme::font_semibold(12.0);
+                        let label_font = theme::font(theme::scale::BODY);
                         let label_col = if active_now { p.accent_text } else if can_edit { p.muted } else { p.disabled };
                         let label_galley = painter.layout_no_wrap(label.to_string(), label_font.clone(), label_col);
                         let label_w = label_galley.size().x;
                         painter.galley(pos2(field.left() + 12.0, field.center().y - label_galley.size().y * 0.5), label_galley, label_col);
                         let unit = "MB";
-                        let unit_font = theme::font_mono(10.5);
+                        let unit_font = theme::font(theme::scale::CAPTION);
                         let unit_w = painter.layout_no_wrap(unit.to_string(), unit_font.clone(), p.faint).size().x;
                         painter.text(pos2(field.right() - 12.0, field.center().y), Align2::RIGHT_CENTER, unit, unit_font, if can_edit { p.muted } else { p.disabled });
                         // Editing uses the full field height so the TextEdit's style minimum
@@ -905,7 +905,7 @@ impl ConverterApp {
                                 .id(Id::new("target_size_edit"))
                                 .frame(egui::Frame::NONE)
                                 .desired_width(f32::INFINITY)
-                                .font(theme::font_mono(13.0))
+                                .font(theme::font(theme::scale::BODY))
                                 .text_color(number_col)
                                 .hint_text(RichText::new("—").color(p.disabled))
                                 .margin(egui::Margin::ZERO)
@@ -928,7 +928,7 @@ impl ConverterApp {
                         let active_now = self.target_size_mb.is_some();
                         let input_error = self.target_size_input_error();
                         y += 32.0 + 6.0;
-                        let hint_font = theme::font(12.0);
+                        let hint_font = theme::font(theme::scale::CAPTION);
                         let (hint_text, hint_col): (&str, Color32) = if let Some(err) = input_error {
                             (self.target_size_error_text(err), p.danger)
                         } else {
@@ -973,8 +973,8 @@ impl ConverterApp {
                 if let Some((_, _, _, _, ar, _, _)) = active {
                     if ar != self.resolution {
                         let badge = tr(lang, "next_batch_badge");
-                        let bw = painter.layout_no_wrap(badge.to_string(), theme::font_semibold(11.0), Color32::WHITE).size().x;
-                        painter.text(pos2(x + w, y + 9.0), Align2::RIGHT_CENTER, badge, theme::font_semibold(11.0), p.accent_text);
+                        let bw = painter.layout_no_wrap(badge.to_string(), theme::font(theme::scale::MICRO), Color32::WHITE).size().x;
+                        painter.text(pos2(x + w, y + 9.0), Align2::RIGHT_CENTER, badge, theme::font(theme::scale::MICRO), p.accent_text);
                         res_right -= bw + 10.0;
                     }
                 }
@@ -983,7 +983,7 @@ impl ConverterApp {
                     None => String::new(),
                 };
                 if !res_note.is_empty() {
-                    painter.text(pos2(res_right, y + 9.0), Align2::RIGHT_CENTER, res_note, theme::font_mono(10.5), p.faint);
+                    painter.text(pos2(res_right, y + 9.0), Align2::RIGHT_CENTER, res_note, theme::font(theme::scale::CAPTION), p.faint);
                 }
                 y += 18.0 + 6.0;
                 let seg = Rect::from_min_size(pos2(x, y), vec2(w, 32.0));
@@ -1003,12 +1003,12 @@ impl ConverterApp {
                     let r = if cs.resolution { r.on_hover_cursor(CursorIcon::PointingHand) } else { r };
                     let active_cell = *res == self.resolution;
                     if active_cell {
-                        painter.text(cell.center(), Align2::CENTER_CENTER, content, theme::font_semibold(12.0), p.accent_text);
+                        painter.text(cell.center(), Align2::CENTER_CENTER, content, theme::font(theme::scale::COMPACT), p.accent_text);
                     } else {
                         if r.hovered() && !res_thumb.intersects(cell) {
                             painter.rect_filled(cell, CornerRadius::same(7), p.raised);
                         }
-                        painter.text(cell.center(), Align2::CENTER_CENTER, content, theme::font(12.0), if r.hovered() { p.text } else { p.muted });
+                        painter.text(cell.center(), Align2::CENTER_CENTER, content, theme::font(theme::scale::COMPACT), if r.hovered() { p.text } else { p.muted });
                     }
                     if r.has_focus() {
                         painter.rect_stroke(cell.expand(1.0), CornerRadius::same(8), Stroke::new(1.5, p.accent), StrokeKind::Inside);
@@ -1036,7 +1036,7 @@ impl ConverterApp {
                 if let Some((_, _, _, _, _, am, _)) = active {
                     if am != effective_name_mode {
                         let badge = tr(lang, "next_batch_badge");
-                        painter.text(pos2(x + w, y + 9.0), Align2::RIGHT_CENTER, badge, theme::font_semibold(11.0), p.accent_text);
+                        painter.text(pos2(x + w, y + 9.0), Align2::RIGHT_CENTER, badge, theme::font(theme::scale::MICRO), p.accent_text);
                     }
                 }
                 y += 18.0 + 6.0;
@@ -1064,7 +1064,7 @@ impl ConverterApp {
                     }
                     let active_cell = *mode == effective_name_mode;
                     if active_cell {
-                        painter.text(cell.center(), Align2::CENTER_CENTER, content, theme::font_semibold(12.0), p.accent_text);
+                        painter.text(cell.center(), Align2::CENTER_CENTER, content, theme::font(theme::scale::COMPACT), p.accent_text);
                     } else {
                         if !disabled && r.hovered() && !name_thumb.intersects(cell) {
                             painter.rect_filled(cell, CornerRadius::same(7), p.raised);
@@ -1076,7 +1076,7 @@ impl ConverterApp {
                         } else {
                             p.muted
                         };
-                        painter.text(cell.center(), Align2::CENTER_CENTER, content, theme::font(12.0), fg);
+                        painter.text(cell.center(), Align2::CENTER_CENTER, content, theme::font(theme::scale::COMPACT), fg);
                     }
                     if !disabled && r.has_focus() {
                         painter.rect_stroke(cell.expand(1.0), CornerRadius::same(8), Stroke::new(1.5, p.accent), StrokeKind::Inside);
@@ -1103,7 +1103,7 @@ impl ConverterApp {
                     painter.rect_filled(field, CornerRadius::same(9), p.well);
                     painter.rect_stroke(field, CornerRadius::same(9), Stroke::new(1.0, p.line), StrokeKind::Inside);
                     let ext = p0::output_extension(self.template, self.output_content, self.audio_format);
-                    let ext_font = theme::font_mono(11.5);
+                    let ext_font = theme::font(theme::scale::CAPTION);
                     let ext_w = painter.layout_no_wrap(ext.to_string(), ext_font.clone(), p.muted).size().x;
                     let ext_pos = pos2(field.right() - 11.0, field.center().y);
                     painter.text(ext_pos, Align2::RIGHT_CENTER, ext, ext_font, p.muted);
@@ -1115,7 +1115,7 @@ impl ConverterApp {
                             .id(Id::new("custom_output_name_edit"))
                             .frame(egui::Frame::NONE)
                             .desired_width(f32::INFINITY)
-                            .font(theme::font(12.5))
+                            .font(theme::font(theme::scale::BODY))
                             .text_color(if !cs.file_name_mode { p.disabled } else { p.text })
                             .hint_text(RichText::new(tr(lang, "file_name_custom_hint")).color(p.disabled))
                             .margin(egui::Margin::ZERO)
@@ -1136,7 +1136,7 @@ impl ConverterApp {
                 if forced_suffix_warning {
                     // A real conflict that changed the mode and must stay visible.
                     y += 6.0;
-                    let warn_font = theme::font(12.0);
+                    let warn_font = theme::font(theme::scale::CAPTION);
                     let warn = self.elide(&painter, tr(lang, "file_name_desc_blocked"), &warn_font, w - 4.0);
                     painter.text(pos2(x + 2.0, y + 8.0), Align2::LEFT_CENTER, warn, warn_font, p.accent_text);
                     y += 16.0 + 14.0;
@@ -1165,7 +1165,7 @@ impl ConverterApp {
                         .id(Id::new("output_path_edit"))
                         .frame(egui::Frame::NONE)
                         .desired_width(f32::INFINITY)
-                        .font(theme::font(12.5))
+                        .font(theme::font(theme::scale::BODY))
                         .text_color(path_col)
                         .hint_text(RichText::new(hint).color(p.disabled))
                         .margin(egui::Margin::ZERO)
@@ -1185,29 +1185,29 @@ impl ConverterApp {
                 y += 34.0 + 6.0;
                 if !valid {
                     icons::alert(&painter, Rect::from_center_size(pos2(x + 8.0, y + 8.0), Vec2::splat(11.0)), p.accent_text, 1.3);
-                    let hint_font = theme::font(11.0);
+                    let hint_font = theme::font(theme::scale::MICRO);
                     let hint_text = self.elide(&painter, tr(lang, "output_missing_hint"), &hint_font, w - 22.0);
                     painter.text(pos2(x + 19.0, y + 8.0), Align2::LEFT_CENTER, hint_text, hint_font, p.accent_text);
                     y += 16.0;
                 }
                 let choose_label = tr(lang, "output_dir_choose");
-                let cf = theme::font_semibold(12.0);
+                let cf = theme::font(theme::scale::COMPACT);
                 let w_choose = self.measure_button(ui, choose_label, Some(Icon::Folder), cf.clone(), 11.0);
                 let r_choose = Rect::from_min_size(pos2(x, y), vec2(w_choose, 28.0));
                 if self.button(ui, r_choose, Id::new("btn_choose_output"), choose_label, Some(Icon::Folder), BtnKind::Secondary, !busy, cf, 8).1 {
                     actions.push(Action::ChooseOutput);
                 }
                 let def_label = tr(lang, "output_dir_clear");
-                let w_def = self.measure_button(ui, def_label, None, theme::font(12.0), 11.0);
+                let w_def = self.measure_button(ui, def_label, None, theme::font(theme::scale::COMPACT), 11.0);
                 let r_def = Rect::from_min_size(pos2(r_choose.right() + 6.0, y), vec2(w_def, 28.0));
-                let (dresp, dclick) = self.button(ui, r_def, Id::new("btn_default_output"), def_label, None, BtnKind::Ghost, !busy, theme::font(12.0), 8);
+                let (dresp, dclick) = self.button(ui, r_def, Id::new("btn_default_output"), def_label, None, BtnKind::Ghost, !busy, theme::font(theme::scale::COMPACT), 8);
                 let _ = dresp.on_hover_text(tr(lang, "tip_output_clear"));
                 if dclick {
                     actions.push(Action::ResetOutput);
                 }
                 y += 28.0 + 7.0;
                 icons::lock(&painter, Rect::from_center_size(pos2(x + 8.0, y + 7.5), Vec2::splat(12.0)), p.faint, 1.4);
-                let note_font = theme::font(11.0);
+                let note_font = theme::font(theme::scale::MICRO);
                 let note = self.elide(&painter, tr(lang, "output_naming_note"), &note_font, w - 24.0);
                 painter.text(pos2(x + 20.0, y + 7.5), Align2::LEFT_CENTER, note, note_font, p.faint);
                 let _ = y;
@@ -1224,21 +1224,23 @@ impl ConverterApp {
         });
 
         // Fixed sidebar footer: the primary task action never scrolls away.
+        // Its plate starts high enough to hold a full caption-size status line
+        // above the button; the scroll viewport ends where this plate begins.
         let fixed_top = inner.max.y - 54.0;
         painter.rect_filled(
-            Rect::from_min_max(pos2(rect.left() + 1.0, fixed_top - 8.0), rect.max),
+            Rect::from_min_max(pos2(rect.left() + 1.0, fixed_top - 18.0), rect.max),
             CornerRadius::ZERO,
             p.panel,
         );
-        painter.hline(rect.x_range(), fixed_top - 8.0, Stroke::new(1.0, p.line));
+        painter.hline(rect.x_range(), fixed_top - 18.0, Stroke::new(1.0, p.line));
         let fx = inner.left();
         let fw = inner.width();
         if self.editing.is_some() {
             let dirty = self.edit_is_dirty();
             let update_label = tr(lang, "btn_update_snapshot");
             let cancel_label = tr(lang, "btn_cancel_edit");
-            let uf = theme::font_semibold(13.0);
-            let cf = theme::font(12.0);
+            let uf = theme::font(theme::scale::BODY);
+            let cf = theme::font(theme::scale::COMPACT);
             let cw = self.measure_button(ui, cancel_label, None, cf.clone(), 11.0);
             let cancel_rect = Rect::from_min_size(pos2(fx + fw - cw, fixed_top + 4.0), vec2(cw, 40.0));
             let (_, cancel_click) = self.button(ui, cancel_rect, Id::new("btn_sidebar_cancel_edit"), cancel_label, None, BtnKind::Ghost, true, cf, 8);
@@ -1255,11 +1257,11 @@ impl ConverterApp {
                 let dot = pos2(update_rect.right() - 8.0, update_rect.top() + 6.0);
                 painter.circle_filled(dot, 4.0, p.accent);
                 let msg = tr(lang, "unsaved_changes");
-                painter.text(pos2(fx, fixed_top - 2.0), Align2::LEFT_CENTER, msg, theme::font(10.5), p.accent_text);
+                painter.text(pos2(fx, fixed_top - 6.0), Align2::LEFT_CENTER, msg, theme::font(theme::scale::CAPTION), p.accent_text);
             }
         } else {
             let enqueue_label = tr(lang, "btn_add_to_queue");
-            let ef = theme::font_semibold(13.5);
+            let ef = theme::font(theme::scale::BODY);
             let btn_rect = Rect::from_min_size(pos2(fx, fixed_top + 4.0), vec2(fw, 40.0));
             let enabled = !self.queue.is_empty();
             let (_, clicked) = self.button(ui, btn_rect, Id::new("btn_sidebar_enqueue"), enqueue_label, Some(Icon::Plus), BtnKind::Tonal, enabled, ef, 9);
@@ -1268,19 +1270,19 @@ impl ConverterApp {
             }
             if !enabled {
                 painter.text(
-                    pos2(fx + fw / 2.0, fixed_top - 2.0),
+                    pos2(fx + fw / 2.0, fixed_top - 6.0),
                     Align2::CENTER_CENTER,
                     tr(lang, "task_enqueue_empty_hint"),
-                    theme::font(10.5),
+                    theme::font(theme::scale::CAPTION),
                     p.faint,
                 );
             } else if let Some(problem) = self.merge_draft_problem() {
                 // Show the concrete merge precondition right above the same
                 // Add to Queue button used by every other draft kind.
                 let hint = tr(lang, problem);
-                let font = theme::font(10.5);
+                let font = theme::font(theme::scale::CAPTION);
                 let shown = self.elide(&painter, hint, &font, fw);
-                painter.text(pos2(fx + fw / 2.0, fixed_top - 2.0), Align2::CENTER_CENTER, shown, font, p.accent_text);
+                painter.text(pos2(fx + fw / 2.0, fixed_top - 6.0), Align2::CENTER_CENTER, shown, font, p.accent_text);
             }
         }
 
@@ -1365,11 +1367,13 @@ impl ConverterApp {
                                 painter.rect_filled(row, CornerRadius::same(8), p.raised_hover);
                                 painter.rect_stroke(row, CornerRadius::same(8), Stroke::new(1.0, p.line_strong), StrokeKind::Inside);
                             }
-                            let label_font = if selected { theme::font_semibold(13.0) } else { theme::font(13.0) };
+                            let label_font = theme::font(theme::scale::BODY);
+                            let desc_font = theme::font(theme::scale::CAPTION);
                             let label_col = if selected { p.accent_text } else { p.text };
-                            painter.text(pos2(row.left() + 24.0, row.center().y - 8.0), Align2::LEFT_CENTER, tr(lang, kind.label_key()), label_font, label_col);
+                            painter.text(pos2(row.left() + 24.0, row.center().y - 9.0), Align2::LEFT_CENTER, tr(lang, kind.label_key()), label_font, label_col);
                             let desc = tr(lang, kind_desc_key(*kind));
-                            painter.text(pos2(row.left() + 24.0, row.center().y + 9.0), Align2::LEFT_CENTER, self.elide(&painter, desc, &theme::font(10.5), row.width() - 34.0), theme::font(10.5), if selected { p.accent_text } else { p.muted });
+                            let desc = self.elide(&painter, desc, &desc_font, row.width() - 34.0);
+                            painter.text(pos2(row.left() + 24.0, row.center().y + 9.0), Align2::LEFT_CENTER, desc, desc_font, if selected { p.accent_text } else { p.muted });
                             if resp.clicked() {
                                 choose = Some(*kind);
                             }
@@ -1483,7 +1487,7 @@ impl ConverterApp {
                                     pos2(head.left() + TEMPLATE_MENU_HEADING_X, head.center().y),
                                     Align2::LEFT_CENTER,
                                     template.video.heading(),
-                                    theme::font_semibold(11.0),
+                                    theme::font(theme::scale::MICRO),
                                     heading_col,
                                 );
                             }
@@ -1511,7 +1515,7 @@ impl ConverterApp {
                                 painter.rect_filled(row, row_radius, p.raised_hover);
                                 painter.rect_stroke(row, row_radius, Stroke::new(1.0, p.line_strong), StrokeKind::Inside);
                             }
-                            let label_font = if selected { theme::font_semibold(13.0) } else { theme::font(13.0) };
+                            let label_font = theme::font(theme::scale::BODY);
                             let label_col = if selected { p.accent_text } else { p.text };
                             painter.text(
                                 pos2(row.left() + TEMPLATE_MENU_LABEL_X, row.center().y),

@@ -17,7 +17,7 @@ impl ConverterApp {
         let mut volume_choice: Option<u8> = None;
         let mut close = false;
 
-        egui::Window::new(RichText::new(title).font(theme::font_semibold(17.0)).color(p.text))
+        egui::Window::new(RichText::new(title).font(theme::font_semibold(theme::scale::TITLE)).color(p.text))
             .id(Id::new("settings_dialog"))
             .collapsible(false)
             .resizable(false)
@@ -54,14 +54,14 @@ impl ConverterApp {
                         pos2(row.left() + 16.0, row.top() + 23.0),
                         Align2::LEFT_CENTER,
                         &label,
-                        theme::font_semibold(13.5),
+                        theme::font(theme::scale::BODY),
                         p.text,
                     );
                     painter.text(
                         pos2(row.left() + 16.0, row.top() + 46.0),
                         Align2::LEFT_CENTER,
                         &desc,
-                        theme::font(11.5),
+                        theme::font(theme::scale::CAPTION),
                         p.muted,
                     );
                     // Right: same sliding-thumb language as sidebar switches.
@@ -101,7 +101,7 @@ impl ConverterApp {
                         pos2(volume_row.left() + 16.0, volume_row.center().y),
                         Align2::LEFT_CENTER,
                         &volume_label,
-                        theme::font_semibold(13.0),
+                        theme::font(theme::scale::BODY),
                         p.text,
                     );
                     const SEG_W: f32 = 208.0;
@@ -126,8 +126,8 @@ impl ConverterApp {
                         painter.rect_filled(thumb, CornerRadius::same(7), p.accent_tint);
                         painter.rect_stroke(thumb, CornerRadius::same(7), Stroke::new(1.0, p.accent_border), StrokeKind::Inside);
                     }
-                    let selected_font = theme::font_semibold(11.5);
-                    let idle_font = theme::font(11.5);
+                    let selected_font = theme::font(theme::scale::CAPTION);
+                    let idle_font = theme::font(theme::scale::CAPTION);
                     for (i, step) in steps.iter().enumerate() {
                         let cell = Rect::from_min_size(
                             pos2(seg.left() + 3.0 + i as f32 * cell_w, seg.top() + 3.0),
@@ -162,7 +162,7 @@ impl ConverterApp {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let button = egui::Button::new(
                         RichText::new(done_label.as_str())
-                            .font(theme::font_semibold(13.0))
+                            .font(theme::font(theme::scale::BODY))
                             .color(p.text),
                     )
                     .fill(p.raised)

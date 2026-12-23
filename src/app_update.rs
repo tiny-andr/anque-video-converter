@@ -76,7 +76,7 @@ impl ConverterApp {
 
         // Current version: always visible, quiet, monospaced like a reel stamp.
         let version_label = format!("v{}", update::CURRENT_VERSION);
-        let version_font = theme::font_mono(11.5);
+        let version_font = theme::font(theme::scale::CAPTION);
         let vw = painter.layout_no_wrap(version_label.clone(), version_font.clone(), p.muted).size().x;
         let chip = Rect::from_min_size(pos2(title_right + 13.0, row_cy - 11.0), vec2(vw + 18.0, 22.0));
         painter.rect_filled(chip, CornerRadius::same(6), p.raised);
@@ -116,7 +116,7 @@ impl ConverterApp {
             UpdatePhase::Checking | UpdatePhase::Idle => return,
         };
 
-        let font = theme::font_semibold(11.5);
+        let font = theme::font(theme::scale::CAPTION);
         let icon_sz = 14.0;
         let gap = 6.0;
         let pad_x = 10.0;
@@ -300,7 +300,7 @@ impl ConverterApp {
         let route = format!("v{}   →   v{}", report.from, report.to);
         let notes = report.notes.for_lang(lang).to_string();
         let mut dismiss = false;
-        egui::Window::new(RichText::new(title).font(theme::font_semibold(18.0)).color(p.text))
+        egui::Window::new(RichText::new(title).font(theme::font_semibold(theme::scale::TITLE)).color(p.text))
             .id(Id::new("update_success_dialog"))
             .collapsible(false)
             .resizable(false)
@@ -318,13 +318,13 @@ impl ConverterApp {
                     ui.add_space(6.0);
                     ui.vertical(|ui| {
                         ui.add_space(3.0);
-                        ui.label(RichText::new(route.clone()).font(theme::font_mono(13.0)).color(p.accent_text));
+                        ui.label(RichText::new(route.clone()).font(theme::font_readout(theme::scale::BODY)).color(p.accent_text));
                         ui.add_space(3.0);
-                        ui.label(RichText::new(self.t("update_success_body")).font(theme::font(13.5)).color(p.text));
+                        ui.label(RichText::new(self.t("update_success_body")).font(theme::font(theme::scale::BODY)).color(p.text));
                     });
                 });
                 ui.add_space(20.0);
-                ui.label(RichText::new(self.t("update_notes_heading")).font(theme::font_semibold(12.5)).color(p.muted));
+                ui.label(RichText::new(self.t("update_notes_heading")).font(theme::font(theme::scale::COMPACT)).color(p.muted));
                 ui.add_space(5.0);
                 egui::Frame::NONE
                     .fill(p.well)
@@ -334,12 +334,12 @@ impl ConverterApp {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ScrollArea::vertical().id_salt("update_success_notes").max_height(286.0).auto_shrink([false, true]).show(ui, |ui| {
-                            ui.add(egui::Label::new(RichText::new(notes.clone()).font(theme::font(13.0)).color(p.text)).wrap());
+                            ui.add(egui::Label::new(RichText::new(notes.clone()).font(theme::font(theme::scale::BODY)).color(p.text)).wrap());
                         });
                     });
                 ui.add_space(18.0);
                 ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let button = egui::Button::new(RichText::new(self.t("update_get_started")).font(theme::font_semibold(13.0)).color(p.on_accent))
+                    let button = egui::Button::new(RichText::new(self.t("update_get_started")).font(theme::font(theme::scale::BODY)).color(p.on_accent))
                         .fill(p.accent)
                         .stroke(Stroke::NONE)
                         .corner_radius(CornerRadius::same(8))
@@ -371,7 +371,7 @@ impl ConverterApp {
         };
         let detail = failure.detail.clone();
         let mut outcome: Option<bool> = None;
-        egui::Window::new(RichText::new(title).font(theme::font_semibold(18.0)).color(p.text))
+        egui::Window::new(RichText::new(title).font(theme::font_semibold(theme::scale::TITLE)).color(p.text))
             .id(Id::new("update_failure_dialog"))
             .collapsible(false)
             .resizable(false)
@@ -389,11 +389,11 @@ impl ConverterApp {
                     ui.add_space(7.0);
                     ui.vertical(|ui| {
                         ui.add_space(2.0);
-                        ui.label(RichText::new(body.clone()).font(theme::font(13.5)).color(p.text));
+                        ui.label(RichText::new(body.clone()).font(theme::font(theme::scale::BODY)).color(p.text));
                     });
                 });
                 ui.add_space(18.0);
-                ui.label(RichText::new(stage).font(theme::font_semibold(12.5)).color(p.muted));
+                ui.label(RichText::new(stage).font(theme::font(theme::scale::COMPACT)).color(p.muted));
                 ui.add_space(5.0);
                 egui::Frame::NONE
                     .fill(p.well)
@@ -403,12 +403,12 @@ impl ConverterApp {
                     .show(ui, |ui| {
                         ui.set_width(ui.available_width());
                         ScrollArea::vertical().id_salt("update_failure_detail").max_height(132.0).auto_shrink([false, true]).show(ui, |ui| {
-                            ui.add(egui::Label::new(RichText::new(detail.clone()).font(theme::font_mono(11.0)).color(p.muted)).wrap());
+                            ui.add(egui::Label::new(RichText::new(detail.clone()).font(theme::font_mono(theme::scale::CAPTION)).color(p.muted)).wrap());
                         });
                     });
                 ui.add_space(18.0);
                 ui.allocate_ui_with_layout(vec2(ui.available_width(), 36.0), egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let retry = egui::Button::new(RichText::new(self.t("update_retry")).font(theme::font_semibold(13.0)).color(p.on_accent))
+                    let retry = egui::Button::new(RichText::new(self.t("update_retry")).font(theme::font(theme::scale::BODY)).color(p.on_accent))
                         .fill(p.accent)
                         .stroke(Stroke::NONE)
                         .corner_radius(CornerRadius::same(8))
@@ -417,7 +417,7 @@ impl ConverterApp {
                         outcome = Some(true);
                     }
                     ui.add_space(6.0);
-                    let close = egui::Button::new(RichText::new(self.t("update_close")).font(theme::font_semibold(13.0)).color(p.text))
+                    let close = egui::Button::new(RichText::new(self.t("update_close")).font(theme::font(theme::scale::BODY)).color(p.text))
                         .fill(p.raised)
                         .stroke(Stroke::new(1.0, p.line_strong))
                         .corner_radius(CornerRadius::same(8))
