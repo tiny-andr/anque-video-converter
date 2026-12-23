@@ -31,6 +31,7 @@ use crate::task_model::{
     TaskParams, TaskQueue, TaskState,
 };
 use crate::worker::{BatchControl, BatchJob, FailKind, FileOutcome, WorkerEvent};
+use crate::target_size::{self, TargetSizeInputError};
 use crate::{explorer, ffmpeg, icons, naming, progress, settings, worker};
 
 const HEADER_H: f32 = 62.0;
@@ -42,6 +43,30 @@ const PAD_X: f32 = 24.0;
 /// Compact row height shared by both lists, so two stacked troughs still show
 /// a dozen tasks in the default window.
 const ROW_H: f32 = 42.0;
+
+/// Top-left outer position that centers a decorated window on a primary
+/// monitor whose logical origin is (0, 0). eframe's own `centered` option
+/// places the *inner* size at a position halfway across the monitor, which
+/// leaves the title bar and frame visibly below/right of true center. This
+/// uses the real outer rect reported by the windowing backend, including
+/// decorations, and never remembers or restores any previous x/y.
+fn centered_outer_position(monitor_size: Vec2, outer_size: Vec2) -> Option<Pos2> {
+    if !monitor_size.x.is_finite()
+        || !monitor_size.y.is_finite()
+        || !outer_size.x.is_finite()
+        || !outer_size.y.is_finite()
+        || monitor_size.x <= 0.0
+        || monitor_size.y <= 0.0
+        || outer_size.x <= 0.0
+        || outer_size.y <= 0.0
+    {
+        return None;
+    }
+    Some(pos2(
+        ((monitor_size.x - outer_size.x).max(0.0) * 0.5).floor(),
+        ((monitor_size.y - outer_size.y).max(0.0) * 0.5).floor(),
+    ))
+}
 
 // ------------------------------------------------------------------ state types
 
@@ -903,6 +928,19 @@ pub struct ConverterApp {
     status_text: String,
     output_dirty_at: Option<Instant>,
     last_frame: f64,
+    /// Last observed normal (not minimized, maximized or fullscreen) inner
+    /// size of the main window in logical points. Saved as a launch preference;
+    /// its x/y position is never saved because each launch is centered.
+    window_size: Option<[f32; 2]>,
+    /// Size last written to the settings file, so a resize that settles on the
+    /// already-saved geometry does not rewrite it again.
+    saved_window_size: Option<[f32; 2]>,
+    /// Trailing-edge debounce after the latest resize. The window is saved
+    /// once resizing pauses, and immediately on close if it happens sooner.
+    window_resize_due: Option<Instant>,
+    /// One-shot startup centering against the real decorated outer rect. Only
+    /// armed by `new` for a real native viewport; headless unit apps leave it off.
+    center_on_startup: bool,
     /// When to re-send the saved native window theme after launch.
     theme_sync_at: Option<Instant>,
 
@@ -941,6 +979,7 @@ impl ConverterApp {
 
         let (ffmpeg_cmd, ffmpeg_source) = ffmpeg::resolve_ffmpeg();
         let mut app = Self::from_saved(saved, ffmpeg_cmd, ffmpeg_source, restored_report, lang, th);
+        app.center_on_startup = true;
         app.log_ffmpeg_source();
         // Probe the restored template's codec at launch (H.264/AVC on a fresh
         // config). Other codecs wait until a template asks for them, so their
@@ -1062,6 +1101,10 @@ impl ConverterApp {
             status_text: tr(lang, "ready").to_string(),
             output_dirty_at: None,
             last_frame: 0.0,
+            window_size: saved.window_size,
+            saved_window_size: saved.window_size,
+            window_resize_due: None,
+            center_on_startup: false,
             theme_sync_at: Some(Instant::now()),
             update_phase: UpdatePhase::Idle,
             update_rx: None,
@@ -1101,7 +1144,10 @@ impl ConverterApp {
     fn save_now(&mut self) {
         // While editing a task snapshot the sidebar fields hold that task's
         // working copy; never leak it into the user's saved draft settings.
+        // Window geometry is independent of that working copy, so persist it
+        // alone instead of dropping a resize made during snapshot editing.
         if self.editing.is_some() {
+            self.save_window_size_only();
             return;
         }
         let rec = settings::SettingsRecord {
@@ -1109,9 +1155,92 @@ impl ConverterApp {
             concurrency: self.concurrency,
             language: self.lang.key(),
             theme: self.theme.key(),
+            window_size: self.window_size,
         };
-        settings::save_current(&rec);
+        if settings::save_current(&rec) {
+            self.saved_window_size = self.window_size;
+        }
         self.output_dirty_at = None;
+    }
+
+    /// Persist just the remembered size (used while editing a snapshot).
+    fn save_window_size_only(&mut self) {
+        let Some(size) = self.window_size else { return };
+        if self.saved_window_size == Some(size) {
+            return;
+        }
+        if settings::save_window_size_preference(size) {
+            self.saved_window_size = Some(size);
+        }
+    }
+
+    /// Follow the native window's inner rect. Only a normal (restored, not
+    /// maximized/minimized/fullscreen) geometry is a size preference. Changes
+    /// are debounced so dragging a window edge does not write the settings file
+    /// on every frame; closing before the timer fires saves immediately through
+    /// `save_now`, which already sees this frame's latest `window_size`.
+    fn observe_window_size(&mut self, ctx: &egui::Context) {
+        const RESIZE_SETTLE: Duration = Duration::from_millis(320);
+        let observed = ctx.input(|i| {
+            let vp = i.viewport();
+            let normal = vp.minimized != Some(true) && vp.maximized != Some(true) && vp.fullscreen != Some(true);
+            if normal { vp.inner_rect.map(|r| [r.width(), r.height()]) } else { None }
+        });
+        let Some(size) = observed.and_then(|[w, h]| settings::normalize_window_size(w, h)) else { return };
+        if self.window_size == Some(size) {
+            return;
+        }
+        self.window_size = Some(size);
+        self.window_resize_due = Some(Instant::now() + RESIZE_SETTLE);
+        ctx.request_repaint_after(RESIZE_SETTLE);
+    }
+
+    fn poll_window_size(&mut self, ctx: &egui::Context) {
+        let Some(due) = self.window_resize_due else { return };
+        let now = Instant::now();
+        if now >= due {
+            self.window_resize_due = None;
+            if self.editing.is_some() {
+                self.save_window_size_only();
+            } else {
+                self.save_now();
+            }
+        } else {
+            ctx.request_repaint_after(due - now);
+        }
+    }
+
+    /// At launch only, move the still-hidden window from eframe's approximate
+    /// inner-rect placement to a true outer-rect center on its monitor. The
+    /// size was already chosen before window creation (saved preference or
+    /// first-run default), so restoring the size and centering are independent:
+    /// resizing later never moves the window, and moving it never changes what
+    /// is saved. The command is sent only once, before eframe shows the window.
+    fn center_window_once(&mut self, ctx: &egui::Context) {
+        if !self.center_on_startup {
+            return;
+        }
+        let geometry = ctx.input(|i| {
+            let vp = i.viewport();
+            let abnormal = vp.minimized == Some(true) || vp.maximized == Some(true) || vp.fullscreen == Some(true);
+            (vp.monitor_size, vp.outer_rect.map(|r| r.size()), abnormal)
+        });
+        match geometry {
+            (monitor, outer, false) => {
+                let (Some(monitor), Some(outer)) = (monitor, outer) else {
+                    // Geometry is not available on the very first pass: keep
+                    // the one-shot armed and make sure another pass comes.
+                    ctx.request_repaint();
+                    return;
+                };
+                if let Some(pos) = centered_outer_position(monitor, outer) {
+                    ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
+                }
+                self.center_on_startup = false;
+            }
+            // Never fight an OS start state such as minimized or maximized.
+            (_, _, true) => self.center_on_startup = false,
+        }
     }
 
     fn is_busy(&self) -> bool {
@@ -1130,6 +1259,69 @@ impl ConverterApp {
         self.file_name_mode = FileNameMode::Original;
         self.custom_name.clear();
         self.custom_name_dirty = false;
+    }
+
+    /// The raw target-size field is authoritative for target mode. Empty means
+    /// "not using a cap"; a valid whole number in range becomes the active cap;
+    /// anything else leaves target mode off and is surfaced inline as an error
+    /// (and refuses to seal a task) instead of being coerced or applied as a
+    /// gigantic value. The previous valid cap is never silently left in force.
+    fn on_target_size_text_changed(&mut self, raw: String) {
+        self.target_size_text = raw;
+        self.preview_dirty = true;
+        let previous = self.target_size_mb.take();
+        match target_size::parse_target_mib(&self.target_size_text) {
+            Ok(value) => {
+                self.target_size_mb = Some(value);
+                self.notice = None;
+                if previous.is_none() {
+                    let line = tf(self.lang, "target_size_on_log", &[("size", &value.to_string())]);
+                    self.log_normal(line);
+                }
+            }
+            Err(TargetSizeInputError::Empty) => {
+                if !self.target_size_text.is_empty() {
+                    self.target_size_text.clear();
+                }
+                if previous.is_some() {
+                    self.log_normal(tr(self.lang, "log_target_size_cleared").to_string());
+                }
+            }
+            Err(_) => {
+                // Invalid text switches target mode off. The visible inline
+                // error and blocked enqueue make that explicit.
+                if previous.is_some() {
+                    self.log_normal(tr(self.lang, "log_target_size_cleared").to_string());
+                }
+            }
+        }
+    }
+
+    /// A non-empty invalid target field currently blocks sealing/updating a
+    /// task. An empty field simply means normal quality-tier encoding.
+    fn target_size_input_error(&self) -> Option<TargetSizeInputError> {
+        if self.target_size_mb.is_some() || self.target_size_text.is_empty() {
+            return None;
+        }
+        target_size::parse_target_mib(&self.target_size_text).err().filter(|e| *e != TargetSizeInputError::Empty)
+    }
+
+    fn target_size_error_text(&self, err: TargetSizeInputError) -> &'static str {
+        match err {
+            TargetSizeInputError::Empty => "",
+            TargetSizeInputError::NotWholeNumber => self.t("target_size_err_number"),
+            TargetSizeInputError::TooSmall => self.t("target_size_err_small"),
+            TargetSizeInputError::TooLarge => self.t("target_size_err_large"),
+        }
+    }
+
+    /// Refuse to enqueue or update a snapshot while the target field shows an
+    /// invalid value. Returns true when a warning notice was raised.
+    fn reject_invalid_target_size(&mut self) -> bool {
+        let Some(err) = self.target_size_input_error() else { return false };
+        let body = self.target_size_error_text(err);
+        self.set_notice(NoticeKind::Warn, self.t("target_size_invalid_title").into(), body.into());
+        true
     }
 
     fn now_params(&self) -> TaskParams {
@@ -1413,6 +1605,9 @@ impl ConverterApp {
             self.set_notice(NoticeKind::Info, self.t("finish_dialog_title").into(), self.t("finish_dialog_body").into());
             return;
         }
+        if self.reject_invalid_target_size() {
+            return;
+        }
         if self.queue.is_empty() {
             self.set_notice(NoticeKind::Warn, self.t("mb_no_files_title").into(), self.t("task_enqueue_empty_hint").into());
             return;
@@ -1588,6 +1783,9 @@ impl ConverterApp {
     fn update_task_snapshot(&mut self) {
         let Some(ed) = &self.editing else { return };
         let id = ed.task_id;
+        if self.reject_invalid_target_size() {
+            return;
+        }
         if self.queue.is_empty() {
             self.set_notice(NoticeKind::Warn, self.t("mb_no_files_title").into(), self.t("task_enqueue_empty_hint").into());
             return;
@@ -2245,7 +2443,12 @@ impl ConverterApp {
         // A merge cap applies to the single joined output over the sum of all
 // kept clip durations; a one-clip trial would materially understate it.
         // Do not show or spend time on a misleading single-file estimate.
-        if self.is_busy() || self.target_size_mb.is_some() || self.draft_merge || !self.target_size_supported_now() {
+        if self.is_busy()
+            || self.target_size_mb.is_some()
+            || !self.target_size_text.is_empty()
+            || self.draft_merge
+            || !self.target_size_supported_now()
+        {
             return None;
         }
         let first = self.queue.first()?;
@@ -3483,6 +3686,11 @@ impl ConverterApp {
         let dt = ((now - self.last_frame) as f32).clamp(0.0, 0.25);
         self.last_frame = now;
         self.frame_dt = dt;
+        // Track the main window's normal inner size before handling a possible
+        // close later in this frame, so the latest resize is never lost.
+        self.observe_window_size(ctx);
+        // First native frame only: center the restored/default-size window.
+        self.center_window_once(ctx);
         self.seg_anim.begin_frame();
         // Removed tasks must not leave a half-finished animation behind that
         // would keep the frame clock awake forever.
@@ -3592,6 +3800,7 @@ impl ConverterApp {
                 self.save_now();
             }
         }
+        self.poll_window_size(ctx);
         if let Some(t) = self.copied_at {
             if t.elapsed() > Duration::from_millis(1600) {
                 self.copied_at = None;
@@ -4765,7 +4974,7 @@ mod task_ui_state_tests {
         assert_eq!(app.file_name_mode, FileNameMode::Original, "RandomSuffix is per-task draft too");
         assert!(app.custom_name.is_empty());
 
-        let record = settings::SettingsRecord { output_dir: "D:/out", concurrency: 1, language: "zh", theme: "light" };
+        let record = settings::SettingsRecord { output_dir: "D:/out", concurrency: 1, language: "zh", theme: "light", window_size: None };
         let persisted = record.to_map();
         assert!(!persisted.contains_key("custom_name") && !persisted.contains_key("file_name_mode"));
     }
@@ -5663,6 +5872,168 @@ mod task_ui_state_tests {
         assert_eq!(app.extras.get(&id).unwrap().subtitles, vec![s3.to_string_lossy().into_owned()]);
         assert!(dlg.hint.is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Collect painted text galleys (text + top-left and size of the galley
+    /// box) from egui's nested shape list. Used by layout regressions without
+    /// a GPU.
+    fn collect_text_galleys(shape: &egui::Shape, out: &mut Vec<(String, Pos2, Vec2)>) {
+        match shape {
+            egui::Shape::Text(t) => {
+                // A centered galley carries a negative rect.min relative to its
+                // paint origin; translate the whole rect to get the real box.
+                let painted = t.galley.rect.translate(t.pos.to_vec2());
+                out.push((t.galley.text().to_string(), painted.min, painted.size()));
+            }
+            egui::Shape::Vec(items) => {
+                for item in items {
+                    collect_text_galleys(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    #[test]
+    fn startup_centers_the_decorated_outer_rect_not_only_the_client_area() {
+        // Real geometry measured from Windows at 100% DPI: the restored
+        // 1280x780 client area has a 1296x819 outer frame (8 px borders and
+        // title bar chrome). Centering the outer frame on 2560x1440 lands at
+        // (632, 310): the first-run eframe placement was (640, 330), visibly
+        // right/below center because it treated the inner size as an outer top-left.
+        let pos = centered_outer_position(vec2(2560.0, 1440.0), vec2(1296.0, 819.0)).unwrap();
+        assert_eq!(pos, pos2(632.0, 310.0));
+        let outer_center = pos + vec2(1296.0, 819.0) * 0.5;
+        assert!((outer_center.x - 1280.0).abs() <= 0.5 && (outer_center.y - 720.0).abs() <= 0.5, "{outer_center:?}");
+        // First-run default geometry at this screen size (2217x1247 inner).
+        assert_eq!(centered_outer_position(vec2(2560.0, 1440.0), vec2(2233.0, 1286.0)), Some(pos2(163.0, 77.0)));
+        // An outer frame larger than a tiny monitor starts at the origin instead
+        // of moving its title bar off-screen.
+        assert_eq!(centered_outer_position(vec2(800.0, 600.0), vec2(900.0, 700.0)), Some(pos2(0.0, 0.0)));
+        for bad in [vec2(f32::NAN, 1440.0), vec2(2560.0, f32::INFINITY), vec2(0.0, 1440.0), vec2(2560.0, -1.0)] {
+            assert_eq!(centered_outer_position(bad, vec2(1296.0, 819.0)), None);
+            assert_eq!(centered_outer_position(vec2(2560.0, 1440.0), bad), None);
+        }
+    }
+
+    #[test]
+    fn target_size_digits_share_the_label_and_unit_vertical_axis() {
+        let mut app = test_app();
+        app.lang = Lang::Zh;
+        app.target_size_mb = Some(7);
+        app.target_size_text = "7".into();
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx, Lang::Zh);
+        theme::install_style(&ctx, ThemeKind::Light);
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1500.0, 960.0)));
+        let ui_ctx = ctx.clone();
+        let mut output = ctx.run_ui(input, |ui| app.update_ui(ui, &ui_ctx, None));
+        // Headless test: no painter backend consumes the font-atlas upload.
+        output.textures_delta.clear();
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            collect_text_galleys(&clipped.shape, &mut texts);
+        }
+        let find = |wanted: &str| {
+            texts
+                .iter()
+                .filter(|(text, pos, _)| text == wanted && pos.x > 900.0)
+                .cloned()
+                .next()
+                .unwrap_or_else(|| panic!("missing painted text {wanted:?} in sidebar; shapes: {texts:?}"))
+        };
+        let (_, number, number_size) = find("7");
+        let (_, label, label_size) = find("目标大小≤");
+        let (_, unit, unit_size) = find("MB");
+        // egui 0.38's TextEdit defaults to LEFT_TOP. The target value must be
+        // centered both horizontally between its painted prefix/suffix and
+        // vertically on the same axis as the CJK label and mono unit.
+        let number_center_x = number.x + number_size.x * 0.5;
+        let edit_left = label.x + label_size.x + 10.0;
+        let edit_right = (unit.x + unit_size.x) - 12.0 - 8.0;
+        let expected_center_x = (edit_left + edit_right) * 0.5;
+        assert!(
+            (number_center_x - expected_center_x).abs() <= 1.0,
+            "target value center x {number_center_x:.2} must be centered between prefix and unit at {expected_center_x:.2}: number {number:?}/{number_size:?}, label {label:?}/{label_size:?}, unit {unit:?}/{unit_size:?}"
+        );
+        assert!(number.x > label.x + label_size.x && number.x + number_size.x < unit.x, "value remains between prefix and suffix");
+        assert!((number.y - label.y).abs() <= 1.5, "target digit {number:?} drifted from label {label:?}");
+        assert!((number.y - unit.y).abs() <= 1.5, "target digit {number:?} drifted from unit {unit:?}");
+    }
+
+    #[test]
+    fn target_size_input_rejects_zero_words_and_absurd_values_without_falling_back_silently() {
+        let mut app = test_app();
+        push_draft(&mut app, "H:/src/target-input.mp4");
+
+        // A valid whole number activates target-size mode for that value.
+        app.on_target_size_text_changed("7".into());
+        assert_eq!((app.target_size_mb, app.target_size_text.as_str()), (Some(7), "7"));
+        assert_eq!(app.now_params().targets_size(), Some(7));
+        assert!(app.target_size_input_error().is_none());
+
+        // Editing the active value to zero must not keep encoding at 7 in the
+        // background: target mode turns off, the raw zero stays visible as an
+        // inline error and no task can be queued while it is invalid.
+        app.on_target_size_text_changed("0".into());
+        assert_eq!(app.target_size_mb, None, "zero is never applied and the old 7 is not silently retained");
+        assert_eq!(app.target_size_text, "0");
+        assert_eq!(app.target_size_input_error(), Some(TargetSizeInputError::TooSmall));
+        assert!(app.target_size_error_text(TargetSizeInputError::TooSmall).contains("1 MB"));
+        assert_eq!(app.now_params().targets_size(), None);
+        let tasks_before = app.tasks.len();
+        app.enqueue_draft_task();
+        assert_eq!(app.tasks.len(), tasks_before, "invalid zero blocks adding the task");
+        let notice = app.notice.as_ref().expect("invalid target explains why enqueue was refused");
+        assert!(matches!(notice.kind, NoticeKind::Warn));
+        assert!(notice.title.contains("Invalid target size"), "{}", notice.title);
+        assert!(notice.body.contains("at least 1 MB"), "{}", notice.body);
+        assert_eq!(app.queue.len(), 1, "the draft and error stay in place for correction");
+
+        // 100,000,000 MB ("1亿" written as digits) is well above the supported
+        // range and is rejected, never passed through as a u32 to FFmpeg.
+        for (raw, expected_error, expected_hint) in [
+            ("100000000", TargetSizeInputError::TooLarge, "maximum 1,000,000 MB"),
+            ("999999999999999999999999999999999999999", TargetSizeInputError::TooLarge, "maximum 1,000,000 MB"),
+            ("1亿", TargetSizeInputError::NotWholeNumber, "Whole number only"),
+            ("-5", TargetSizeInputError::NotWholeNumber, "Whole number only"),
+            ("7.5", TargetSizeInputError::NotWholeNumber, "Whole number only"),
+        ] {
+            app.on_target_size_text_changed(raw.into());
+            assert_eq!(app.target_size_mb, None, "{raw:?}");
+            assert_eq!(app.target_size_input_error(), Some(expected_error), "{raw:?}");
+            assert!(app.target_size_error_text(expected_error).contains(expected_hint), "{raw:?}");
+            app.enqueue_draft_task();
+            assert_eq!(app.tasks.len(), tasks_before, "{raw:?} must block enqueue");
+            assert_eq!(app.target_size_text, raw, "the bad entry remains editable, not coerced");
+        }
+
+        // Correcting it to another in-range integer applies exactly that value
+        // and allows the task to be sealed with the corrected snapshot.
+        app.on_target_size_text_changed("128".into());
+        assert_eq!(app.target_size_mb, Some(128));
+        assert!(app.target_size_input_error().is_none());
+        app.enqueue_draft_task();
+        assert_eq!(app.tasks.len(), tasks_before + 1);
+        assert_eq!(app.tasks.tasks().last().unwrap().params.target_size_mib, Some(128));
+
+        // Clearing the field is the explicit way to leave target mode; blank
+        // space is normalized to empty and normal quality-tier encoding resumes.
+        app.on_target_size_text_changed("25".into());
+        assert_eq!(app.target_size_mb, Some(25));
+        app.on_target_size_text_changed("   ".into());
+        assert_eq!(app.target_size_mb, None);
+        assert!(app.target_size_text.is_empty());
+        assert!(app.target_size_input_error().is_none());
+        assert_eq!(app.now_params().targets_size(), None);
+        assert!(app.now_params().supports_target_size(), "normal tier remains available when the cap is cleared");
+        // Boundary values accepted by the same planner are usable.
+        app.on_target_size_text_changed("1000000".into());
+        assert_eq!(app.target_size_mb, Some(target_size::MAX_TARGET_MIB));
+        assert!(app.target_size_input_error().is_none());
+        app.on_target_size_text_changed("1000001".into());
+        assert_eq!(app.target_size_input_error(), Some(TargetSizeInputError::TooLarge));
     }
 }
 

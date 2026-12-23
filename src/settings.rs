@@ -110,20 +110,61 @@ pub fn saved_string(settings: &Map<String, Value>, key: &str, choices: &[&str]) 
     }
 }
 
+/// Logical-point bounds for the remembered main-window inner size. The lower
+/// bound is the smallest workspace the layout supports; the upper bound only
+/// rejects corrupt settings (the OS still clamps the request to the monitor).
+pub const MIN_WINDOW_SIZE: [f32; 2] = [1040.0, 660.0];
+pub const MAX_WINDOW_SIDE: f32 = 32_768.0;
+pub const WINDOW_SIZE_KEY: &str = "window_size";
+
+/// Validate and round a window inner size in logical points. Position is
+/// deliberately not part of the preference: startup always centers the window.
+pub fn normalize_window_size(width: f32, height: f32) -> Option<[f32; 2]> {
+    if !width.is_finite() || !height.is_finite() {
+        return None;
+    }
+    let width = width.round();
+    let height = height.round();
+    if width < MIN_WINDOW_SIZE[0] || height < MIN_WINDOW_SIZE[1] || width > MAX_WINDOW_SIDE || height > MAX_WINDOW_SIDE {
+        return None;
+    }
+    Some([width, height])
+}
+
+fn window_size_value(size: [f32; 2]) -> Value {
+    Value::Array(vec![Value::from(size[0].round() as u64), Value::from(size[1].round() as u64)])
+}
+
+/// Missing, corrupt or out-of-range sizes are ignored so startup falls back
+/// to the product default rather than trying to restore a broken geometry.
+pub fn saved_window_size(settings: &Map<String, Value>) -> Option<[f32; 2]> {
+    let pair = settings.get(WINDOW_SIZE_KEY)?.as_array()?;
+    if pair.len() != 2 {
+        return None;
+    }
+    let width = pair[0].as_f64()? as f32;
+    let height = pair[1].as_f64()? as f32;
+    normalize_window_size(width, height)
+}
+
 /// Everything the settings file can restore, already validated.
 ///
 /// Only long-lived app preferences are remembered: where finished files go,
-/// how many files may encode at once, and the UI language/theme. Everything
-/// that describes what a conversion produces — task kind, output content,
-/// audio format, remux switch, loudness, output template, encoder, quality,
-/// resolution, ProRes profile and filename mode — belongs to a task snapshot
-/// and starts fresh on every launch.
+/// how many files may encode at once, the UI language/theme and the last
+/// observed normal window size (never its position, and never a maximized,
+/// minimized or fullscreen geometry). Everything that describes what a conversion produces —
+/// task kind, output content, audio format, remux switch, loudness, output
+/// template, encoder, quality, resolution, ProRes profile and filename mode —
+/// belongs to a task snapshot and starts fresh on every launch.
 #[derive(Clone, Debug)]
 pub struct SavedState {
     pub output_dir: String,
     pub concurrency: i64,
     pub language: Option<String>,
     pub theme: Option<String>,
+    /// Last normal main-window inner size in logical points. Startup requests
+    /// this size again and centers the window instead of restoring its old x/y.
+    pub window_size: Option<[f32; 2]>,
 }
 
 impl SavedState {
@@ -134,6 +175,7 @@ impl SavedState {
             concurrency: saved_int(settings, "concurrency", 1, 1, 16),
             language: saved_string(settings, "language", &["zh", "ja", "en"]),
             theme: saved_string(settings, "theme", &["dark", "light"]),
+            window_size: saved_window_size(settings),
         }
     }
 
@@ -152,6 +194,7 @@ pub struct SettingsRecord<'a> {
     pub concurrency: i64,
     pub language: &'a str,
     pub theme: &'a str,
+    pub window_size: Option<[f32; 2]>,
 }
 
 impl SettingsRecord<'_> {
@@ -161,6 +204,9 @@ impl SettingsRecord<'_> {
         map.insert("concurrency".into(), Value::from(self.concurrency));
         map.insert("language".into(), Value::String(self.language.to_string()));
         map.insert("theme".into(), Value::String(self.theme.to_string()));
+        if let Some(size) = self.window_size.and_then(|s| normalize_window_size(s[0], s[1])) {
+            map.insert(WINDOW_SIZE_KEY.into(), window_size_value(size));
+        }
         map
     }
 }
@@ -171,4 +217,16 @@ pub fn save_current(record: &SettingsRecord<'_>) -> bool {
         Some(path) => save_settings(&record.to_map(), &path),
         None => false,
     }
+}
+
+/// Update only the window preference in the per-user settings file. Used when
+/// a task snapshot is being edited: the sidebar then holds that task's working
+/// copy and must not overwrite the user's saved draft preferences, but a window
+/// resize is still a real long-lived preference.
+pub fn save_window_size_preference(size: [f32; 2]) -> bool {
+    let Some(size) = normalize_window_size(size[0], size[1]) else { return false };
+    let Some(path) = settings_path() else { return false };
+    let mut map = load_settings(&path);
+    map.insert(WINDOW_SIZE_KEY.into(), window_size_value(size));
+    save_settings(&map, &path)
 }

@@ -21,8 +21,59 @@ pub const SIZE_SAFETY: f64 = 0.95;
 /// Below this video bitrate a two-pass ABR request is not meaningful; fail
 /// with a clear "target too small" error instead of producing a broken file.
 pub const MIN_VIDEO_KBPS: u32 = 32;
+/// Largest picture bitrate the target-size planner will hand to an encoder.
+/// A target that mathematically implies more than 1 Gbit/s is not a useful
+/// size cap and risks overflowing third-party encoder/muxer arithmetic.
+pub const MAX_VIDEO_KBPS: u32 = 1_000_000;
+/// Accepted range for a user-entered target, in whole MiB. One million MiB is
+/// about 1 TB: generous for real deliverables while rejecting absurd numbers
+/// such as 100,000,000 MB ("1亿") instead of silently passing them to FFmpeg.
+pub const MIN_TARGET_MIB: u32 = 1;
+pub const MAX_TARGET_MIB: u32 = 1_000_000;
 /// Relative stats-file prefix written inside the private per-task work folder.
 pub const PASSLOG_PREFIX: &str = "targetpass";
+
+/// Why a raw target-size field cannot become an encoding parameter. The UI
+/// keeps the distinction so zero, non-numbers and absurdly large values get
+/// specific feedback instead of being coerced to a different size.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetSizeInputError {
+    Empty,
+    NotWholeNumber,
+    TooSmall,
+    TooLarge,
+}
+
+/// Parse the editable target-size field. Only ASCII decimal digits are
+/// accepted, optionally surrounded by whitespace; signs, decimal points,
+/// units/words (including "1亿"), exponents and full-width digits are rejected.
+/// The accumulator stops at the upper bound, so arbitrarily long digit strings
+/// report `TooLarge` without overflowing any integer type.
+pub fn parse_target_mib(text: &str) -> Result<u32, TargetSizeInputError> {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Err(TargetSizeInputError::Empty);
+    }
+    if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(TargetSizeInputError::NotWholeNumber);
+    }
+    let mut value = 0u32;
+    for digit in trimmed.bytes().map(|b| u32::from(b - b'0')) {
+        value = match value.checked_mul(10).and_then(|v| v.checked_add(digit)) {
+            Some(v) if v <= MAX_TARGET_MIB => v,
+            _ => return Err(TargetSizeInputError::TooLarge),
+        };
+    }
+    if value < MIN_TARGET_MIB {
+        return Err(TargetSizeInputError::TooSmall);
+    }
+    Ok(value)
+}
+
+/// Whether `bytes` is a valid target cap for encoding / task snapping.
+pub fn is_valid_target_mib(target_mib: u64) -> bool {
+    (u64::from(MIN_TARGET_MIB)..=u64::from(MAX_TARGET_MIB)).contains(&target_mib)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct TargetSizePlan {
@@ -45,18 +96,33 @@ pub fn target_audio_kbps() -> u32 {
 /// video-only sources. Fails when the target cannot hold the audio plus a
 /// minimally useful video stream.
 pub fn plan_target_size(target_mib: u64, duration_secs: f64, has_audio: bool) -> Result<TargetSizePlan, String> {
-    if target_mib == 0 {
+    if target_mib < u64::from(MIN_TARGET_MIB) {
         return Err("target size must be at least 1 MB".into());
+    }
+    if !is_valid_target_mib(target_mib) {
+        return Err(format!(
+            "target size {target_mib} MB is above the supported maximum of {MAX_TARGET_MIB} MB"
+        ));
     }
     if !duration_secs.is_finite() || duration_secs <= 0.0 {
         return Err("target-size compression needs a source with a known positive duration".into());
     }
-    let target_bytes = target_mib.saturating_mul(1024 * 1024);
+    // The range check above keeps this multiplication far below u64::MAX;
+    // checked_mul is a defensive guard if the range is ever changed.
+    let target_bytes = target_mib
+        .checked_mul(1024 * 1024)
+        .ok_or_else(|| "target size is too large to represent in bytes".to_string())?;
     let usable_bits = target_bytes as f64 * 8.0 * SIZE_SAFETY;
     let audio_kbps_budget = if has_audio { Some(target_audio_kbps()) } else { None };
     let audio_bits = audio_kbps_budget.unwrap_or(0) as f64 * 1000.0 * duration_secs;
     let video_bps = (usable_bits - audio_bits) / duration_secs;
     let video_kbps_f = video_bps / 1000.0;
+    if !video_kbps_f.is_finite() || video_kbps_f > MAX_VIDEO_KBPS as f64 {
+        return Err(format!(
+            "target size {target_mib} MB is too large for {duration_secs:.1} s of video: it asks for {:.0} kbps for the picture (maximum {MAX_VIDEO_KBPS} kbps). Choose a smaller target.",
+            if video_kbps_f.is_finite() { video_kbps_f.max(0.0) } else { f64::MAX }
+        ));
+    }
     if video_kbps_f < MIN_VIDEO_KBPS as f64 {
         let audio_note = if has_audio {
             format!(" after reserving {} kbps for audio", target_audio_kbps())
@@ -199,6 +265,50 @@ mod tests {
         // Long video without audio may still be feasible where audio made it fail.
         assert!(plan_target_size(1, 3600.0, false).is_err());
         assert!(plan_target_size(50, 3600.0, false).is_ok());
+    }
+
+    #[test]
+    fn target_input_accepts_only_bounded_whole_mib_values() {
+        assert_eq!(parse_target_mib("7"), Ok(7));
+        assert_eq!(parse_target_mib("  42\n"), Ok(42), "surrounding whitespace is harmless");
+        assert_eq!(parse_target_mib("007"), Ok(7));
+        assert_eq!(parse_target_mib("1"), Ok(MIN_TARGET_MIB));
+        assert_eq!(parse_target_mib("1000000"), Ok(MAX_TARGET_MIB));
+        assert_eq!(parse_target_mib("1000001"), Err(TargetSizeInputError::TooLarge));
+        assert_eq!(parse_target_mib("100000000"), Err(TargetSizeInputError::TooLarge), "one hundred million MB (1亿) is rejected");
+        assert_eq!(parse_target_mib(&"9".repeat(200)), Err(TargetSizeInputError::TooLarge), "no integer overflow or wrapping on absurd digit strings");
+        assert_eq!(parse_target_mib("0"), Err(TargetSizeInputError::TooSmall));
+        assert_eq!(parse_target_mib("000"), Err(TargetSizeInputError::TooSmall));
+        assert_eq!(parse_target_mib(""), Err(TargetSizeInputError::Empty));
+        assert_eq!(parse_target_mib("   "), Err(TargetSizeInputError::Empty));
+        for bad in ["-1", "-7", "+7", "1.5", "7.0", "1e3", "7 MB", "1亿", "１００", "7,000", "0x10", "１２"] {
+            assert_eq!(parse_target_mib(bad), Err(TargetSizeInputError::NotWholeNumber), "{bad:?} must not be parsed or coerced");
+        }
+        assert!(is_valid_target_mib(1));
+        assert!(is_valid_target_mib(MAX_TARGET_MIB as u64));
+        for invalid in [0u64, u64::from(MAX_TARGET_MIB) + 1, u64::MAX] {
+            assert!(!is_valid_target_mib(invalid));
+            assert!(plan_target_size(invalid, 60.0, true).is_err());
+        }
+    }
+
+    #[test]
+    fn planner_rejects_targets_whose_bitrate_is_outside_supported_bounds() {
+        // One million MB is a valid input for sufficiently long footage; at 10 h
+        // it asks for about 221 Mbit/s, which is large but below our ceiling.
+        let long = plan_target_size(u64::from(MAX_TARGET_MIB), 36_000.0, true).unwrap();
+        assert!(long.video_kbps > MIN_VIDEO_KBPS && long.video_kbps < MAX_VIDEO_KBPS);
+        // ...but the same cap compressed into one second would ask for ~7.97
+        // Gbit/s, far beyond our 1 Gbit/s safety ceiling: reject rather than
+        // silently saturate a u32 bitrate or feed absurd args to an encoder.
+        let err = plan_target_size(u64::from(MAX_TARGET_MIB), 1.0, true).unwrap_err();
+        assert!(err.contains("too large") && err.contains(&MAX_VIDEO_KBPS.to_string()), "{err}");
+        let tiny = plan_target_size(1, 1.0e-9, true).unwrap_err();
+        assert!(tiny.contains("too large"), "{tiny}");
+        // A normal short clip remains well inside the range.
+        let normal = plan_target_size(100, 1.0, true).unwrap();
+        assert!(normal.video_kbps <= MAX_VIDEO_KBPS);
+        assert_eq!(u64::from(normal.video_kbps), (normal.video_kbps as u64), "bitrate is a real non-saturated value");
     }
 
     #[test]

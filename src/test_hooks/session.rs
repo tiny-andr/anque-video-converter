@@ -599,6 +599,9 @@ impl HeadlessSession {
             concurrency: self.concurrency,
             language: self.language.key(),
             theme: self.theme.key(),
+            // Headless test sessions have no native window; this also keeps
+            // the API settings schema focused on recipe/preferences it owns.
+            window_size: None,
         };
         let map = rec.to_map();
         let _ = settings::save_settings(&map, &self.config_path);
@@ -1556,8 +1559,14 @@ impl HeadlessSession {
             } else {
                 let mib = v
                     .as_u64()
-                    .filter(|m| *m > 0)
-                    .ok_or_else(|| ApiError::invalid_argument("target_size_mib must be a positive integer or null"))?;
+                    .filter(|m| crate::target_size::is_valid_target_mib(*m))
+                    .ok_or_else(|| {
+                        ApiError::invalid_argument(format!(
+                            "target_size_mib must be an integer from {} to {} or null",
+                            crate::target_size::MIN_TARGET_MIB,
+                            crate::target_size::MAX_TARGET_MIB
+                        ))
+                    })?;
                 p.target_size_mib = Some(mib);
             }
         }
@@ -2551,8 +2560,14 @@ impl HeadlessSession {
                 } else {
                     let mib = value
                         .as_u64()
-                        .filter(|m| *m > 0 && *m <= u32::MAX as u64)
-                        .ok_or_else(|| ApiError::invalid_argument("size_mib must be a positive integer or null"))?;
+                        .filter(|m| crate::target_size::is_valid_target_mib(*m))
+                        .ok_or_else(|| {
+                            ApiError::invalid_argument(format!(
+                                "size_mib must be an integer from {} to {} or null",
+                                crate::target_size::MIN_TARGET_MIB,
+                                crate::target_size::MAX_TARGET_MIB
+                            ))
+                        })?;
                     let mut probe = self.current_task_params();
                     probe.target_size_mib = Some(mib);
                     if !probe.normalized().targets_size().is_some() {

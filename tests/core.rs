@@ -563,10 +563,11 @@ fn settings_record_persists_only_long_lived_preferences() {
         concurrency: 2,
         language: "zh",
         theme: "dark",
+        window_size: Some([1380.0, 810.0]),
     };
     let map = rec.to_map();
     let keys: HashSet<&str> = map.keys().map(|k| k.as_str()).collect();
-    assert_eq!(keys, HashSet::from(["output_dir", "concurrency", "language", "theme"]));
+    assert_eq!(keys, HashSet::from(["output_dir", "concurrency", "language", "theme", "window_size"]));
     for recipe in [
         "output_template", "encoder", "quality", "resolution", "file_name_mode", "prores_profile",
         "output_content", "audio_format", "remux_only", "loudness",
@@ -579,6 +580,26 @@ fn settings_record_persists_only_long_lived_preferences() {
     assert_eq!(restored.concurrency, 2);
     assert_eq!(restored.language.as_deref(), Some("zh"));
     assert_eq!(restored.theme.as_deref(), Some("dark"));
+    assert_eq!(restored.window_size, Some([1380.0, 810.0]), "the adjusted size is the only window geometry remembered");
+    assert_eq!(map.get("window_position"), None, "startup centers instead of restoring an old position");
+}
+
+#[test]
+fn saved_window_size_is_validated_and_corrupt_values_fall_back_to_default() {
+    for good in [json!([1380, 810]), json!([1380.0, 810.0]), json!([1040, 660]), json!([1600, 900])] {
+        let saved: Map<String, Value> = json!({"window_size": good}).as_object().unwrap().clone();
+        assert!(SavedState::from_map(&saved).window_size.is_some(), "valid fixture {good}");
+    }
+    for junk in [
+        json!(null), json!([1380]), json!([1380, 810, 1]), json!("1380x810"), json!({"w": 1380, "h": 810}),
+        json!([1039, 800]), json!([1380, 659]), json!([70000, 810]), json!([1380, -1]), json!([1380, "810"]),
+    ] {
+        let saved: Map<String, Value> = json!({"window_size": junk}).as_object().unwrap().clone();
+        assert_eq!(SavedState::from_map(&saved).window_size, None, "junk fixture {junk}");
+    }
+    assert_eq!(normalize_window_size(f32::NAN, 810.0), None);
+    assert_eq!(normalize_window_size(1380.0, f32::INFINITY), None);
+    assert_eq!(normalize_window_size(1380.4, 809.6), Some([1380.0, 810.0]));
 }
 
 #[test]

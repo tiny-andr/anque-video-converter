@@ -156,7 +156,7 @@ impl TaskParams {
         if !self.supports_target_size() {
             self.target_size_mib = None;
         }
-        if self.target_size_mib == Some(0) {
+        if !self.target_size_mib.is_some_and(crate::target_size::is_valid_target_mib) {
             self.target_size_mib = None;
         }
         self
@@ -176,7 +176,7 @@ impl TaskParams {
     /// Effective target in MiB for encoding/summary; `None` means the normal
     /// quality tier drives the video encoder.
     pub fn targets_size(&self) -> Option<u64> {
-        self.target_size_mib.filter(|m| *m > 0).filter(|_| self.supports_target_size())
+        self.target_size_mib.filter(|m| crate::target_size::is_valid_target_mib(*m)).filter(|_| self.supports_target_size())
     }
 
     pub fn kind(&self) -> TaskKind {
@@ -961,6 +961,18 @@ mod tests {
         zero.target_size_mib = Some(0);
         assert_eq!(zero.targets_size(), None);
         assert_eq!(zero.normalized().target_size_mib, None);
+        // Absurdly large caps are never carried into an encoder job either;
+        // the interactive/API validation rejects them explicitly beforehand.
+        let mut huge = params();
+        huge.target_size_mib = Some(100_000_000);
+        assert_eq!(huge.targets_size(), None);
+        assert_eq!(huge.normalized().target_size_mib, None);
+        let mut over_by_one = params();
+        over_by_one.target_size_mib = Some(u64::from(crate::target_size::MAX_TARGET_MIB) + 1);
+        assert_eq!(over_by_one.normalized().target_size_mib, None);
+        let mut maximum = params();
+        maximum.target_size_mib = Some(u64::from(crate::target_size::MAX_TARGET_MIB));
+        assert_eq!(maximum.normalized().targets_size(), Some(u64::from(crate::target_size::MAX_TARGET_MIB)));
 
         // Every lossy video family keeps target mode for full-video convert.
         for id in ["h264-mp4", "h264-mkv", "hevc-mp4", "hevc-mkv", "av1-mp4", "av1-mkv", "av1-webm", "vp9-webm", "vp9-mkv"] {

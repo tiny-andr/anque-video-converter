@@ -850,14 +850,18 @@ impl ConverterApp {
                                 _ => self.target_size_estimate_mb(),
                             }
                         };
-                        let can_edit = cs.quality && (target_active || estimate.is_some() || self.draft_merge);
+                        let input_error = self.target_size_input_error();
+                        let raw_invalid = input_error.is_some();
+                        // Invalid text stays editable even if the draft has no
+                        // estimate/file any more, so the user can always fix it.
+                        let can_edit = cs.quality && (target_active || raw_invalid || estimate.is_some() || self.draft_merge);
                         let field = Rect::from_min_size(pos2(x, y), vec2(w, 32.0));
                         let active_now = self.target_size_mb.is_some();
                         painter.rect_filled(field, CornerRadius::same(9), if active_now { p.accent_tint } else { p.well });
                         painter.rect_stroke(
                             field,
                             CornerRadius::same(9),
-                            Stroke::new(1.0, if active_now { p.accent_border } else { p.line }),
+                            Stroke::new(1.0, if raw_invalid { p.danger } else if active_now { p.accent_border } else { p.line }),
                             StrokeKind::Inside,
                         );
                         let label = tr(lang, "target_size_label");
@@ -870,16 +874,31 @@ impl ConverterApp {
                         let unit_font = theme::font_mono(10.5);
                         let unit_w = painter.layout_no_wrap(unit.to_string(), unit_font.clone(), p.faint).size().x;
                         painter.text(pos2(field.right() - 12.0, field.center().y), Align2::RIGHT_CENTER, unit, unit_font, if can_edit { p.muted } else { p.disabled });
-                        let edit_rect = Rect::from_min_max(
-                            pos2(field.left() + 12.0 + label_w + 10.0, field.top() + 4.0),
-                            pos2(field.right() - 12.0 - unit_w - 8.0, field.bottom() - 4.0),
+                        // Editing uses the full field height so the TextEdit's style minimum
+                // (28 points) stays inside the painted 32-point well and its
+                // centered galley has the same vertical axis as the label/unit.
+                let edit_rect = Rect::from_min_max(
+                            pos2(field.left() + 12.0 + label_w + 10.0, field.top()),
+                            pos2(field.right() - 12.0 - unit_w - 8.0, field.bottom()),
                         );
-                        let mut number_buf = if active_now {
+                        // The raw field owns target mode while it is being edited.
+                        // Only the untouched grey estimate is synthesized; an
+                        // invalid user entry stays visible in red instead of
+                        // snapping back to the estimate or the previous cap.
+                        let mut number_buf = if active_now || !self.target_size_text.is_empty() {
                             self.target_size_text.clone()
                         } else {
                             estimate.map(|v| v.to_string()).unwrap_or_default()
                         };
-                        let number_col = if active_now { p.accent_text } else if can_edit { p.muted } else { p.disabled };
+                        let number_col = if active_now {
+                            p.accent_text
+                        } else if raw_invalid {
+                            p.danger
+                        } else if can_edit {
+                            p.muted
+                        } else {
+                            p.disabled
+                        };
                         let er = ui.put(
                             edit_rect,
                             TextEdit::singleline(&mut number_buf)
@@ -890,61 +909,56 @@ impl ConverterApp {
                                 .text_color(number_col)
                                 .hint_text(RichText::new("—").color(p.disabled))
                                 .margin(egui::Margin::ZERO)
+                                // egui 0.38's TextEdit defaults to LEFT_TOP from
+                                // its atom style, which both left-aligned the
+                                // value and dropped Latin digits above the CJK
+                                // label in the same row. Center the editable
+                                // galley (and its caret/hit testing) between
+                                // the painted "目标大小≤" prefix and "MB" suffix.
+                                .align(Align2::CENTER_CENTER)
                                 .interactive(can_edit),
                         );
                         if er.has_focus() && can_edit {
-                            painter.rect_stroke(field, CornerRadius::same(9), Stroke::new(1.5, p.accent), StrokeKind::Inside);
+                            let focus_col = if raw_invalid { p.danger } else { p.accent };
+                            painter.rect_stroke(field, CornerRadius::same(9), Stroke::new(1.5, focus_col), StrokeKind::Inside);
                         }
                         if er.changed() {
-                            self.target_size_text = number_buf.clone();
-                            let valid = number_buf.trim().parse::<u32>().ok().filter(|v| *v >= 1);
-                            if let Some(v) = valid {
-                                let entered_now = self.target_size_mb.is_none();
-                                self.target_size_mb = Some(v);
-                                self.preview_dirty = true;
-                                self.notice = None;
-                                if entered_now {
-                                    let line = tf(lang, "target_size_on_log", &[("size", &v.to_string())]);
-                                    self.log_normal(line);
-                                }
-                            }
-                            // Invalid intermediate text (empty, zero,
-                            // letters) never becomes a parameter. The last
-                            // valid cap stays in force and the caption below
-                            // says so instead of silently changing the task.
+                            self.on_target_size_text_changed(number_buf);
                         }
                         let active_now = self.target_size_mb.is_some();
-                        let invalid_text = active_now
-                            && self.target_size_text.trim().parse::<u32>().ok().filter(|v| *v >= 1).is_none();
-                        if er.lost_focus() && active_now && invalid_text {
-                            // Restore the still-active valid cap on blur so
-                            // the field never disagrees with the snapshot.
-                            self.target_size_text = self.target_size_mb.unwrap_or(0).to_string();
-                        }
+                        let input_error = self.target_size_input_error();
                         y += 32.0 + 6.0;
-                        let (hint_key, hint_col) = if active_now && invalid_text {
-                            ("target_size_invalid_hint", p.accent_text)
-                        } else if active_now && self.draft_merge {
-                            ("target_size_merge_active_hint", p.accent_text)
-                        } else if active_now {
-                            ("target_size_active_hint", p.accent_text)
-                        } else if self.draft_merge {
-                            ("target_size_merge_hint", p.muted)
-                        } else if estimate.is_none() {
-                            ("target_size_waiting_hint", p.muted)
-                        } else {
-                            match estimate_status {
-                                crate::estimate::EstimateStatus::Ready { .. } => ("target_size_inactive_hint", p.muted),
-                                crate::estimate::EstimateStatus::Sampling => ("target_size_sampling_hint", p.muted),
-                                crate::estimate::EstimateStatus::Unavailable | crate::estimate::EstimateStatus::Idle => {
-                                    ("target_size_rough_hint", p.muted)
-                                }
-                            }
-                        };
                         let hint_font = theme::font(12.0);
-                        let hint = self.elide(&painter, tr(lang, hint_key), &hint_font, w - 4.0);
+                        let (hint_text, hint_col): (&str, Color32) = if let Some(err) = input_error {
+                            (self.target_size_error_text(err), p.danger)
+                        } else {
+                            let key = if active_now && self.draft_merge {
+                                "target_size_merge_active_hint"
+                            } else if active_now {
+                                "target_size_active_hint"
+                            } else if self.draft_merge {
+                                "target_size_merge_hint"
+                            } else if estimate.is_none() {
+                                "target_size_waiting_hint"
+                            } else {
+                                match estimate_status {
+                                    crate::estimate::EstimateStatus::Ready { .. } => "target_size_inactive_hint",
+                                    crate::estimate::EstimateStatus::Sampling => "target_size_sampling_hint",
+                                    crate::estimate::EstimateStatus::Unavailable | crate::estimate::EstimateStatus::Idle => {
+                                        "target_size_rough_hint"
+                                    }
+                                }
+                            };
+                            (tr(lang, key), if active_now { p.accent_text } else { p.muted })
+                        };
+                        let hint = self.elide(&painter, hint_text, &hint_font, w - 4.0);
                         painter.text(pos2(x + 2.0, y + 8.0), Align2::LEFT_CENTER, hint, hint_font, hint_col);
-                        let _ = er.on_hover_text(tr(lang, if self.draft_merge { "target_size_merge_tip" } else { "target_size_tip" }));
+                        let tip = format!(
+                            "{}\n{}",
+                            tr(lang, if self.draft_merge { "target_size_merge_tip" } else { "target_size_tip" }),
+                            tr(lang, "target_size_range_tip")
+                        );
+                        let _ = er.on_hover_text(tip);
                         y += 16.0 + 14.0;
                     }
                 }
@@ -1093,7 +1107,7 @@ impl ConverterApp {
                     let ext_w = painter.layout_no_wrap(ext.to_string(), ext_font.clone(), p.muted).size().x;
                     let ext_pos = pos2(field.right() - 11.0, field.center().y);
                     painter.text(ext_pos, Align2::RIGHT_CENTER, ext, ext_font, p.muted);
-                    let edit_inner = Rect::from_min_max(pos2(field.left() + 11.0, field.top() + 6.0), pos2(field.right() - ext_w - 18.0, field.bottom() - 6.0));
+                    let edit_inner = Rect::from_min_max(pos2(field.left() + 11.0, field.top()), pos2(field.right() - ext_w - 18.0, field.bottom()));
                     let mut buf = self.custom_name.clone();
                     let er = ui.put(
                         edit_inner,
@@ -1105,6 +1119,7 @@ impl ConverterApp {
                             .text_color(if !cs.file_name_mode { p.disabled } else { p.text })
                             .hint_text(RichText::new(tr(lang, "file_name_custom_hint")).color(p.disabled))
                             .margin(egui::Margin::ZERO)
+                            .align(Align2::LEFT_CENTER)
                             .interactive(cs.file_name_mode),
                     );
                     if er.has_focus() {
@@ -1140,7 +1155,7 @@ impl ConverterApp {
                 painter.rect_filled(input, CornerRadius::same(9), p.well);
                 painter.rect_stroke(input, CornerRadius::same(9), Stroke::new(1.0, p.line), StrokeKind::Inside);
                 icons::folder(&painter, Rect::from_center_size(pos2(input.left() + 17.0, input.center().y), Vec2::splat(14.0)), if valid { p.faint } else { p.accent_text }, 1.5);
-                let edit_inner = Rect::from_min_max(pos2(input.left() + 32.0, input.top() + 6.0), pos2(input.right() - 10.0, input.bottom() - 6.0));
+                let edit_inner = Rect::from_min_max(pos2(input.left() + 32.0, input.top()), pos2(input.right() - 10.0, input.bottom()));
                 let mut text_buf = self.output_text.clone();
                 let path_col = if valid { p.text } else { p.accent_text };
                 let hint = settings::default_output_dir();
@@ -1153,7 +1168,8 @@ impl ConverterApp {
                         .font(theme::font(12.5))
                         .text_color(path_col)
                         .hint_text(RichText::new(hint).color(p.disabled))
-                        .margin(egui::Margin::ZERO),
+                        .margin(egui::Margin::ZERO)
+                        .align(Align2::LEFT_CENTER),
                 );
                 if er.has_focus() {
                     painter.rect_stroke(input, CornerRadius::same(9), Stroke::new(1.5, p.accent), StrokeKind::Inside);

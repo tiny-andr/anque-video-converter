@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use anque_video_converter::app::ConverterApp;
+use anque_video_converter::settings::{self, MIN_WINDOW_SIZE as MIN_INNER_SIZE};
 use anque_video_converter::theme::{self, ThemeKind};
 use eframe::egui;
 
@@ -111,8 +112,6 @@ fn rounded_rect(x: f32, y: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32) -> b
     dx * dx + dy * dy <= r * r
 }
 
-/// Smallest workspace the layout supports, in logical points.
-const MIN_INNER_SIZE: [f32; 2] = [1040.0, 660.0];
 /// Fallback only when the OS screen metrics are unavailable.
 const FALLBACK_INNER_SIZE: [f32; 2] = [1220.0, 920.0];
 /// The first window covers 75% of the primary screen's area. Area scales with
@@ -171,6 +170,19 @@ fn default_inner_size() -> [f32; 2] {
     }
 }
 
+/// Startup inner size in logical points. A previously adjusted normal window
+/// size wins so the next launch restores it; only the size is remembered.
+/// eframe creates the viewport at this size and `centered: true` asks for an
+/// initial central placement; the app then corrects that once on the first
+/// frame to center the real decorated outer rect on the monitor. With no saved
+/// preference (or a corrupt one already filtered by SavedState) the first-run
+/// 75%-of-screen default applies.
+fn startup_inner_size(saved_window: Option<[f32; 2]>) -> [f32; 2] {
+    saved_window
+        .and_then(|size| settings::normalize_window_size(size[0], size[1]))
+        .unwrap_or_else(default_inner_size)
+}
+
 fn main() -> eframe::Result<()> {
     // `--update-result <report.json>` is reserved for the relaunch performed by
     // the updater; everything else stays a file/folder argument as before.
@@ -195,13 +207,17 @@ fn main() -> eframe::Result<()> {
     }
     let initial: Vec<String> = parsed.initial;
     let update_report: Option<std::path::PathBuf> = parsed.update_report;
+    // Read the remembered normal inner size before creating the viewport so
+    // the very first frame opens at the user's size, already centered.
+    let startup_size = startup_inner_size(settings::SavedState::load().window_size);
     let viewport = egui::ViewportBuilder::default()
         .with_title("Anque Video Converter")
-        // Open at 75% of the primary screen's area (see inner_size_for_screen).
-        // Sizes are logical points so DPI scaling keeps the same visual share.
+        // With no saved preference, open at 75% of the primary screen's area
+        // (see inner_size_for_screen); otherwise restore the adjusted size.
+        // Sizes are logical points so DPI scaling keeps the same visual size.
         // The minimum is the smallest workspace the layout supports; egui still
         // clamps to the monitor on unusually small displays.
-        .with_inner_size(default_inner_size())
+        .with_inner_size(startup_size)
         .with_min_inner_size(MIN_INNER_SIZE)
         .with_clamp_size_to_monitor_size(true)
         .with_icon(Arc::new(make_icon()));
@@ -253,5 +269,18 @@ mod window_size_tests {
         // 720p's 75% target is shorter than the smallest usable workspace, so
         // width scales and height stops at the supported minimum.
         assert_eq!(inner_size_for_screen(1280.0, 720.0), [1109.0, 660.0]);
+    }
+
+    #[test]
+    fn startup_prefers_the_remembered_inner_size_and_rejects_corrupt_ones() {
+        assert_eq!(startup_inner_size(Some([1380.0, 810.0])), [1380.0, 810.0]);
+        // Rounding is the same normalization used when saving/loading.
+        assert_eq!(startup_inner_size(Some([1380.4, 809.6])), [1380.0, 810.0]);
+        // Invalid sizes never reach this helper through SavedState, and if they
+        // do the first-run default still wins.
+        let default = startup_inner_size(None);
+        for bad in [[f32::NAN, 810.0], [10.0, 10.0], [100_000.0, 800.0]] {
+            assert_eq!(startup_inner_size(Some(bad)), default);
+        }
     }
 }
