@@ -1067,6 +1067,12 @@ pub struct ConverterApp {
     /// Size last written to the settings file, so a resize that settles on the
     /// already-saved geometry does not rewrite it again.
     saved_window_size: Option<[f32; 2]>,
+    /// The one per-user settings file this window may write. `new` resolves
+    /// the real path once; headless unit apps built by `from_saved` get `None`
+    /// so exercising UI actions can never touch the operator's real profile.
+    /// Preferences are always written one key at a time through
+    /// `persist_preference`, never rebuilt from the live working copy.
+    settings_file: Option<PathBuf>,
     /// Trailing-edge debounce after the latest resize. The window is saved
     /// once resizing pauses, and immediately on close if it happens sooner.
     window_resize_due: Option<Instant>,
@@ -1125,6 +1131,7 @@ impl ConverterApp {
 
         let (ffmpeg_cmd, ffmpeg_source) = ffmpeg::resolve_ffmpeg();
         let mut app = Self::from_saved(saved, ffmpeg_cmd, ffmpeg_source, restored_report, lang, th);
+        app.settings_file = settings::settings_path();
         app.center_on_startup = 2;
         if let Some(inbox) = shell_inbox {
             let mut hwnd = None;
@@ -1284,6 +1291,7 @@ impl ConverterApp {
             last_frame: 0.0,
             window_size: saved.window_size,
             saved_window_size: saved.window_size,
+            settings_file: None,
             window_resize_due: None,
             center_on_startup: 0,
             theme_sync_at: Some(Instant::now()),
@@ -1322,30 +1330,43 @@ impl ConverterApp {
         self.log(text.into(), LogTone::Normal);
     }
 
-    fn save_now(&mut self) {
-        // While editing a task snapshot the sidebar fields hold that task's
-        // working copy; never leak it into the user's saved draft settings.
-        // Window geometry is independent of that working copy, so persist it
-        // alone instead of dropping a resize made during snapshot editing.
-        if self.editing.is_some() {
-            self.save_window_size_only();
+    /// The only way this window changes the settings file: one validated
+    /// preference, one key. It never reads any other live field, so recipe
+    /// choices and a snapshot's sidebar working copy cannot ride along.
+    fn persist_preference(&mut self, preference: settings::Preference) -> bool {
+        let Some(path) = self.settings_file.as_deref() else { return true };
+        settings::save_preference(path, preference)
+    }
+
+    /// Persist the settled window size. Geometry is independent of any task
+    /// working copy, so this is valid in draft mode and while editing.
+    fn persist_window_size(&mut self) {
+        let Some(size) = self.window_size else { return };
+        if self.saved_window_size == Some(size) {
             return;
         }
-        let rec = settings::SettingsRecord {
-            output_dir: self.output_text.trim(),
-            concurrency: self.concurrency,
-            language: self.lang.key(),
-            theme: self.theme.key(),
-            window_size: self.window_size,
-            notify_on_success: self.notify_on_success,
-            notify_volume: self.notify_volume,
-            ui_scale: self.ui_scale,
-            context_menu_enabled: self.context_menu_enabled,
-        };
-        if settings::save_current(&rec) {
-            self.saved_window_size = self.window_size;
+        if self.persist_preference(settings::Preference::WindowSize(size)) {
+            self.saved_window_size = Some(size);
         }
+    }
+
+    /// Persist the typed output folder only when the sidebar is the real
+    /// draft. During a snapshot edit that field belongs to the task working
+    /// copy and must not overwrite the user's saved destination.
+    fn flush_output_dir_preference(&mut self) {
         self.output_dirty_at = None;
+        if self.editing.is_some() {
+            return;
+        }
+        let dir = self.output_text.trim().to_string();
+        let _ = self.persist_preference(settings::Preference::OutputDir(dir));
+    }
+
+    /// Write preferences whose values are only observed/debounced (window
+    /// geometry, typed output folder) before exiting or finishing a batch.
+    fn flush_pending_preferences(&mut self) {
+        self.persist_window_size();
+        self.flush_output_dir_preference();
     }
 
     /// Apply a user-selected chime volume. Only the four offered steps can be
@@ -1360,13 +1381,8 @@ impl ConverterApp {
         }
         self.notify_volume = percent;
         if persist {
-            if self.editing.is_some() {
-                // Snapshot working copy is not a settings draft; touch only
-                // this independent preference on disk.
-                let _ = settings::save_notify_volume_preference(percent);
-            } else {
-                self.save_now();
-            }
+            // Sound choice is independent of the sidebar working copy.
+            let _ = self.persist_preference(settings::Preference::NotifyVolume(percent));
         }
         let play_preview = self.play_sound_preview;
         let _ = play_preview(percent);
@@ -1487,22 +1503,11 @@ impl ConverterApp {
         }
     }
 
-    /// Persist just the remembered size (used while editing a snapshot).
-    fn save_window_size_only(&mut self) {
-        let Some(size) = self.window_size else { return };
-        if self.saved_window_size == Some(size) {
-            return;
-        }
-        if settings::save_window_size_preference(size) {
-            self.saved_window_size = Some(size);
-        }
-    }
-
     /// Follow the native window's inner rect. Only a normal (restored, not
     /// maximized/minimized/fullscreen) geometry is a size preference. Changes
     /// are debounced so dragging a window edge does not write the settings file
     /// on every frame; closing before the timer fires saves immediately through
-    /// `save_now`, which already sees this frame's latest `window_size`.
+    /// `persist_window_size`, which already sees this frame's latest `window_size`.
     fn observe_window_size(&mut self, ctx: &egui::Context) {
         const RESIZE_SETTLE: Duration = Duration::from_millis(320);
         let observed = ctx.input(|i| {
@@ -1524,11 +1529,7 @@ impl ConverterApp {
         let now = Instant::now();
         if now >= due {
             self.window_resize_due = None;
-            if self.editing.is_some() {
-                self.save_window_size_only();
-            } else {
-                self.save_now();
-            }
+            self.persist_window_size();
         } else {
             ctx.request_repaint_after(due - now);
         }
@@ -1940,7 +1941,6 @@ impl ConverterApp {
         if self.backend().is_some() && self.now_params().uses_video_encoder() {
             self.log_encoder_info();
         }
-        self.save_now();
     }
 
     fn enqueue_draft_task(&mut self) {
@@ -2569,7 +2569,7 @@ impl ConverterApp {
         self.batch = None;
         self.worker_rx = None;
         self.active_items.clear();
-        self.save_now();
+        self.flush_pending_preferences();
         ctx.request_repaint();
         if self.exit_after_stop {
             self.exit_after_stop = false;
@@ -2608,7 +2608,6 @@ impl ConverterApp {
         if self.file_name_mode == FileNameMode::Original && self.original_file_name_blocked() {
             self.file_name_mode = FileNameMode::RandomSuffix;
             self.preview_dirty = true;
-            self.save_now();
             let line = tf(self.lang, "log_filename_forced_suffix", &[]);
             self.log(line, LogTone::Dim);
             true
@@ -3597,14 +3596,14 @@ fn handle_shell_open_paths(&mut self, paths: Vec<String>) {
                     ThemeKind::Dark => egui::SystemTheme::Dark,
                     ThemeKind::Light => egui::SystemTheme::Light,
                 }));
-                self.save_now();
+                let _ = self.persist_preference(settings::Preference::Theme(self.theme.key().to_string()));
                 ctx.request_repaint();
             }
             Action::SetLang(lang) => {
                 if lang != self.lang {
                     self.lang = lang;
                     theme::install_fonts(ctx, lang);
-                    self.save_now();
+                    let _ = self.persist_preference(settings::Preference::Language(lang.key().to_string()));
                     ctx.request_repaint();
                 }
             }
@@ -3635,13 +3634,7 @@ fn handle_shell_open_paths(&mut self, paths: Vec<String>) {
                     return;
                 }
                 self.notify_on_success = enabled;
-                if self.editing.is_some() {
-                    // The sidebar is a snapshot working copy right now; update
-                    // only this independent preference on disk.
-                    let _ = settings::save_notify_on_success_preference(enabled);
-                } else {
-                    self.save_now();
-                }
+                let _ = self.persist_preference(settings::Preference::NotifyOnSuccess(enabled));
                 ctx.request_repaint();
             }
             Action::SetNotifyVolume(percent) => {
@@ -3663,13 +3656,7 @@ fn handle_shell_open_paths(&mut self, paths: Vec<String>) {
                 self.ui_scale = scale;
                 ctx.set_zoom_factor(new_factor);
                 self.scale_resize = Some(PendingScaleResize { target, sent_at: None });
-                if self.editing.is_some() {
-                    // The sidebar holds a snapshot working copy; appearance is
-                    // an independent preference and only its key may change.
-                    let _ = settings::save_ui_scale_preference(scale);
-                } else {
-                    self.save_now();
-                }
+                let _ = self.persist_preference(settings::Preference::UiScale(scale));
                 ctx.request_repaint();
             }
             Action::SetContextMenu(enabled) => {
@@ -3685,13 +3672,7 @@ fn handle_shell_open_paths(&mut self, paths: Vec<String>) {
                 match synced {
                     Ok(()) => {
                         self.context_menu_enabled = enabled;
-                        if self.editing.is_some() {
-                            // Snapshot working copy is not a settings draft;
-                            // this preference is independent of task recipes.
-                            let _ = settings::save_context_menu_preference(enabled);
-                        } else {
-                            self.save_now();
-                        }
+                        let _ = self.persist_preference(settings::Preference::ContextMenu(enabled));
                     }
                     Err(err) => {
                         self.log(format!("Right-click menu: {err}"), LogTone::Bad);
@@ -3738,7 +3719,7 @@ fn handle_shell_open_paths(&mut self, paths: Vec<String>) {
                     let line = tf(self.lang, "log_output_dir", &[("path", &folder)]);
                     self.log_normal(line);
                     self.notice = None;
-                    self.save_now();
+                    self.flush_output_dir_preference();
                 }
             }
             Action::ResetOutput => {
@@ -3746,7 +3727,7 @@ fn handle_shell_open_paths(&mut self, paths: Vec<String>) {
                 self.preview_dirty = true;
                 self.enforce_file_name_policy();
                 self.notice = None;
-                self.save_now();
+                self.flush_output_dir_preference();
             }
             Action::SelectBackend(key) => {
                 if self.probe_state(key) != ProbeState::Available {
@@ -3764,7 +3745,6 @@ fn handle_shell_open_paths(&mut self, paths: Vec<String>) {
                     self.log(line, LogTone::Accent);
                 }
                 self.log_encoder_info();
-                self.save_now();
             }
             Action::RedetectEncoders => self.redetect_backends(ctx),
             Action::SelectTemplate(next) => {
@@ -3810,7 +3790,6 @@ fn handle_shell_open_paths(&mut self, paths: Vec<String>) {
                         self.log_encoder_info();
                     }
                 }
-                self.save_now();
                 ctx.request_repaint();
             }
             Action::SetProResProfile(profile) => {
@@ -3823,7 +3802,6 @@ fn handle_shell_open_paths(&mut self, paths: Vec<String>) {
                 if self.backend().is_some() {
                     self.log_encoder_info();
                 }
-                self.save_now();
                 ctx.request_repaint();
             }
             Action::SetQuality(q) => {
@@ -3841,7 +3819,6 @@ fn handle_shell_open_paths(&mut self, paths: Vec<String>) {
                 let line = tf(self.lang, "log_quality_switched", &[("label", label)]);
                 self.log(line, LogTone::Accent);
                 self.log_encoder_info();
-                self.save_now();
                 ctx.request_repaint();
             }
             Action::SetResolution(r) => {
@@ -3853,7 +3830,6 @@ fn handle_shell_open_paths(&mut self, paths: Vec<String>) {
                 let line = tf(self.lang, "log_resolution_switched", &[("label", label)]);
                 self.log(line, LogTone::Accent);
                 self.log_encoder_info();
-                self.save_now();
             }
             Action::SetFileNameMode(mode) => {
                 // Original is not actionable while any unfinished source lives
@@ -3871,7 +3847,6 @@ fn handle_shell_open_paths(&mut self, paths: Vec<String>) {
                 self.preview_dirty = true;
                 let line = tf(self.lang, "log_filename_mode_switched", &[("mode", tr(self.lang, mode.label_key()))]);
                 self.log(line, LogTone::Accent);
-                self.save_now();
                 ctx.request_repaint();
             }
             Action::StepConcurrency(delta) => {
@@ -3881,7 +3856,9 @@ fn handle_shell_open_paths(&mut self, paths: Vec<String>) {
                 let next = (self.concurrency + delta).clamp(1, 16);
                 if next != self.concurrency {
                     self.concurrency = next;
-                    self.save_now();
+                    // Concurrency is an app-wide preference, not part of a task
+                    // snapshot, so it stays saved even while editing one.
+                    let _ = self.persist_preference(settings::Preference::Concurrency(next));
                 }
             }
             Action::RevealSource(id) => {
@@ -3905,7 +3882,7 @@ fn handle_shell_open_paths(&mut self, paths: Vec<String>) {
             Action::CloseDialogCancel => self.close_dialog = false,
             Action::CloseDialogQuit => {
                 self.close_dialog = false;
-                self.save_now();
+                self.flush_pending_preferences();
                 if self.is_busy() {
                     self.exit_after_stop = true;
                     self.stop_batch(ctx);
@@ -4241,7 +4218,7 @@ impl ConverterApp {
         if close_requested {
             if self.update_phase == UpdatePhase::Restarting {
                 // The replacement has already been launched; let this process go.
-                self.save_now();
+                self.flush_pending_preferences();
             } else if self.is_busy() {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 if self.close_dialog {
@@ -4253,7 +4230,7 @@ impl ConverterApp {
                 ctx.send_viewport_cmd(ViewportCommand::CancelClose);
                 self.set_notice(NoticeKind::Info, self.t("update_running_title").into(), self.t("update_running_msg").into());
             } else {
-                self.save_now();
+                self.flush_pending_preferences();
             }
         }
 
@@ -4301,7 +4278,7 @@ impl ConverterApp {
         }
         if let Some(t) = self.output_dirty_at {
             if t.elapsed() > Duration::from_millis(550) {
-                self.save_now();
+                self.flush_output_dir_preference();
             }
         }
         self.poll_window_size(ctx);
@@ -5379,7 +5356,7 @@ mod task_ui_state_tests {
         REVEALED_FILES.lock().unwrap().clone()
     }
 
-    fn test_app() -> ConverterApp {
+    pub(super) fn test_app() -> ConverterApp {
         let mut app = ConverterApp::from_saved(
             settings::SavedState::from_map(&Map::new()),
             String::new(),
@@ -5401,7 +5378,7 @@ mod task_ui_state_tests {
         app
     }
 
-    fn push_draft(app: &mut ConverterApp, path: &str) -> ItemId {
+    pub(super) fn push_draft(app: &mut ConverterApp, path: &str) -> ItemId {
         let id = app.next_item_id;
         app.next_item_id += 1;
         app.queue.push(FileItem::from_path(id, path.to_string()));
@@ -6935,5 +6912,140 @@ impl eframe::App for ConverterApp {
         let ctx = ui.ctx().clone();
         let gl = frame.gl().map(|ctx| ctx.as_ref());
         self.update_ui(ui, &ctx, gl);
+    }
+}
+
+#[cfg(test)]
+mod preference_persistence_tests {
+    use super::task_ui_state_tests::{push_draft, test_app};
+    use super::*;
+    use serde_json::Value;
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("anque-prefs-{tag}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn headless_app_instances_never_write_the_operators_real_settings_file() {
+        let app = test_app();
+        assert!(app.settings_file.is_none(), "from_saved must not wire the real per-user profile; only new() does");
+        let mut app = app;
+        assert!(app.persist_preference(settings::Preference::Theme("light".into())));
+    }
+
+    #[test]
+    fn snapshot_editing_persists_independent_preferences_without_leaking_working_copy_fields() {
+        let dir = temp_dir("edit-isolation");
+        let draft_out = dir.join("draft-output");
+        let task_out = dir.join("task-output");
+        std::fs::create_dir_all(&draft_out).unwrap();
+        std::fs::create_dir_all(&task_out).unwrap();
+        let draft_out = draft_out.to_string_lossy().into_owned();
+        let task_out = task_out.to_string_lossy().into_owned();
+        let config = dir.join("settings.json");
+        let ctx = egui::Context::default();
+
+        let mut app = test_app();
+        app.settings_file = Some(config.clone());
+        // Draft mode: real preferences are persisted through their own actions.
+        app.output_text = draft_out.clone();
+        app.flush_output_dir_preference();
+        app.apply_action(Action::SetLang(Lang::Zh), &ctx);
+        app.apply_action(Action::ToggleTheme, &ctx);
+        app.apply_action(Action::SetNotifyOnSuccess(false), &ctx);
+        app.apply_action(Action::SetNotifyVolume(35), &ctx);
+        app.apply_action(Action::SetUiScale(UiScale::Large), &ctx);
+        app.apply_action(Action::StepConcurrency(1), &ctx);
+        let saved = settings::load_settings(&config);
+        assert_eq!(saved.get("output_dir").and_then(Value::as_str), Some(draft_out.as_str()));
+        assert_eq!(saved.get("language").and_then(Value::as_str), Some("zh"));
+        assert_eq!(saved.get("theme").and_then(Value::as_str), Some("light"));
+        assert_eq!(saved.get("notify_on_success").and_then(Value::as_bool), Some(false));
+        assert_eq!(saved.get("notify_volume").and_then(Value::as_u64), Some(35));
+        assert_eq!(saved.get("ui_scale").and_then(Value::as_str), Some("large"));
+        assert_eq!(saved.get("concurrency").and_then(Value::as_i64), Some(2));
+
+        // Seal a task whose frozen recipe and destination differ from the draft.
+        app.output_text = task_out.clone();
+        app.quality = Quality::High;
+        app.resolution = Resolution::Fhd1080;
+        app.file_name_mode = FileNameMode::Custom;
+        app.custom_name = "sealed task only".into();
+        app.custom_name_dirty = true;
+        push_draft(&mut app, "H:/src/a.mp4");
+        app.enqueue_draft_task();
+        let id = app.tasks.tasks()[0].id;
+        assert_eq!(app.tasks.get(id).unwrap().params.output_dir, task_out);
+        let saved = settings::load_settings(&config);
+        assert_eq!(saved.get("output_dir").and_then(Value::as_str), Some(draft_out.as_str()), "enqueueing a task must not replace the saved draft destination");
+
+        // The draft's own destination is what the user had before sealing the task.
+        app.output_text = draft_out.clone();
+        app.flush_output_dir_preference();
+
+        // Entering the snapshot loads that task's working copy into the sidebar.
+        app.enter_task_edit(id);
+        assert_eq!(app.output_text, task_out);
+        assert!(app.editing.is_some());
+
+        // Independent preferences keep working while the working copy is loaded.
+        app.apply_action(Action::ToggleTheme, &ctx); // light -> dark
+        app.apply_action(Action::SetLang(Lang::Ja), &ctx);
+        app.apply_action(Action::SetNotifyOnSuccess(true), &ctx);
+        app.apply_action(Action::SetNotifyVolume(75), &ctx);
+        app.apply_action(Action::SetUiScale(UiScale::ExtraLarge), &ctx);
+        app.apply_action(Action::StepConcurrency(1), &ctx); // 2 -> 3
+        app.window_size = Some([1400.0, 900.0]);
+        app.window_resize_due = Some(Instant::now() - Duration::from_millis(1));
+        app.poll_window_size(&ctx);
+        // Typing in the sidebar while editing is a working-copy edit only.
+        app.output_text = dir.join("typed-in-working-copy").to_string_lossy().into_owned();
+        app.output_dirty_at = Some(Instant::now() - Duration::from_millis(1000));
+        app.flush_output_dir_preference();
+
+        let restored = settings::SavedState::from_map(&settings::load_settings(&config));
+        assert_eq!(restored.output_dir, draft_out, "snapshot editing must never overwrite the saved draft destination");
+        assert_eq!(restored.theme.as_deref(), Some("dark"), "theme changes during editing are still saved");
+        assert_eq!(restored.language.as_deref(), Some("ja"), "language changes during editing are still saved");
+        assert!(restored.notify_on_success, "notification switch changes during editing are still saved");
+        assert_eq!(restored.notify_volume, 75, "volume changes during editing are still saved");
+        assert_eq!(restored.ui_scale, UiScale::ExtraLarge, "interface scale changes during editing are still saved");
+        assert_eq!(restored.concurrency, 3, "concurrency is an app preference and stays saved while editing");
+        assert_eq!(restored.window_size, Some([1400.0, 900.0]), "a resize during editing is still remembered");
+        assert_eq!(app.saved_window_size, Some([1400.0, 900.0]));
+
+        // No recipe or working-copy field is ever persisted.
+        let raw = settings::load_settings(&config);
+        for forbidden in [
+            "quality", "template", "output_template", "resolution", "file_name_mode", "custom_name", "prores_profile",
+            "output_content", "audio_format", "remux_only", "loudness", "copy_video_stream", "selected_backend",
+        ] {
+            assert!(!raw.contains_key(forbidden), "settings file must not contain draft/working-copy key {forbidden}");
+        }
+
+        // Leaving the editor restores the true draft, and the file stays intact.
+        app.finish_cancel_task_edit();
+        assert!(app.editing.is_none());
+        assert_eq!(app.output_text, draft_out);
+        assert_eq!(settings::SavedState::from_map(&settings::load_settings(&config)).output_dir, draft_out);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn invalid_preference_updates_leave_the_saved_file_unchanged() {
+        let dir = temp_dir("invalid");
+        let config = dir.join("settings.json");
+        let mut map = serde_json::Map::new();
+        map.insert("notify_volume".into(), Value::from(50));
+        assert!(settings::save_settings(&map, &config));
+        let before = std::fs::read(&config).unwrap();
+        let mut app = test_app();
+        app.settings_file = Some(config.clone());
+        assert!(!app.persist_preference(settings::Preference::NotifyVolume(60)));
+        assert_eq!(std::fs::read(&config).unwrap(), before, "an unoffered volume must not rewrite or normalize the file");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

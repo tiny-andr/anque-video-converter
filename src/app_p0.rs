@@ -465,7 +465,6 @@ impl ConverterApp {
         self.preview_dirty = true;
         let line = tf(self.lang, "log_output_content_switched", &[("label", tr(self.lang, output_content_label_key(next)))]);
         self.log(line, LogTone::Accent);
-        self.save_now();
     }
 
     fn set_audio_format(&mut self, next: AudioFormat) {
@@ -474,7 +473,6 @@ impl ConverterApp {
         }
         self.audio_format = next;
         self.log_normal(tf(self.lang, "log_audio_format_switched", &[("label", next.display())]));
-        self.save_now();
     }
 
     fn set_remux_only(&mut self, enabled: bool) {
@@ -505,7 +503,6 @@ impl ConverterApp {
             self.log_normal(tf(self.lang, "log_remux_off", &[]));
         }
         self.preview_dirty = true;
-        self.save_now();
     }
 
     /// Separate's fast picture path. Turning it off only changes how video is
@@ -537,7 +534,6 @@ impl ConverterApp {
         let line = tr(self.lang, key).to_string();
         self.log(line, if enabled { LogTone::Accent } else { LogTone::Normal });
         self.preview_dirty = true;
-        self.save_now();
     }
 
     fn set_loudness(&mut self, enabled: bool) {
@@ -550,7 +546,6 @@ impl ConverterApp {
         self.loudness = enabled;
         let line = tf(self.lang, if enabled { "log_loudness_on" } else { "log_loudness_off" }, &[("filter", p0::LOUDNORM_FILTER)]);
         self.log(line, if enabled { LogTone::Accent } else { LogTone::Normal });
-        self.save_now();
     }
 
     // ------------------------------------------------------------ extraction worker

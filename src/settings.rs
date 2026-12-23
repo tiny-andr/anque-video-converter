@@ -58,6 +58,72 @@ pub fn load_settings(path: &Path) -> Map<String, Value> {
     }
 }
 
+/// One long-lived preference, named by the only key it may write.
+///
+/// The GUI used to rebuild a whole settings record from live app fields. Those
+/// fields double as the sidebar's task working copy while a snapshot is being
+/// edited, so any caller that forgot the `editing` guard could leak a task or
+/// test draft into the user's saved preferences (and unit tests wrote into the
+/// real `%APPDATA%` profile). Every durable preference now travels through
+/// this type: [`save_preference`] validates the value, loads the existing map
+/// and replaces exactly one key. Draft recipe fields have no variant at all,
+/// so they cannot be persisted by mistake.
+#[derive(Clone, Debug, PartialEq)]
+pub enum Preference {
+    OutputDir(String),
+    Concurrency(i64),
+    Language(String),
+    Theme(String),
+    WindowSize([f32; 2]),
+    NotifyOnSuccess(bool),
+    NotifyVolume(u8),
+    UiScale(crate::theme::UiScale),
+    ContextMenu(bool),
+}
+
+impl Preference {
+    /// Apply this single validated preference to a settings map. Returns false
+    /// for a value the product never offers; nothing is written in that case.
+    pub fn apply(self, map: &mut Map<String, Value>) -> bool {
+        let (key, value) = match self {
+            Preference::OutputDir(dir) => ("output_dir", Value::String(dir)),
+            Preference::Concurrency(n) if (1..=16).contains(&n) => ("concurrency", Value::from(n)),
+            Preference::Concurrency(_) => return false,
+            Preference::Language(lang) if ["zh", "ja", "en"].contains(&lang.as_str()) => {
+                ("language", Value::String(lang))
+            }
+            Preference::Language(_) => return false,
+            Preference::Theme(theme) if ["dark", "light"].contains(&theme.as_str()) => {
+                ("theme", Value::String(theme))
+            }
+            Preference::Theme(_) => return false,
+            Preference::WindowSize([w, h]) => match normalize_window_size(w, h) {
+                Some(size) => (WINDOW_SIZE_KEY, window_size_value(size)),
+                None => return false,
+            },
+            Preference::NotifyOnSuccess(enabled) => (NOTIFY_ON_SUCCESS_KEY, Value::Bool(enabled)),
+            Preference::NotifyVolume(percent) if crate::notifications::VOLUME_STEPS.contains(&percent) => {
+                (NOTIFY_VOLUME_KEY, Value::from(notify_volume_value(percent)))
+            }
+            Preference::NotifyVolume(_) => return false,
+            Preference::UiScale(scale) => (UI_SCALE_KEY, Value::String(scale.key().to_string())),
+            Preference::ContextMenu(enabled) => (CONTEXT_MENU_KEY, Value::Bool(enabled)),
+        };
+        map.insert(key.to_string(), value);
+        true
+    }
+}
+
+/// Persist exactly one long-lived preference at `path`, leaving every other
+/// key (including keys from newer or older builds) untouched.
+pub fn save_preference(path: &Path, preference: Preference) -> bool {
+    let mut map = load_settings(path);
+    if !preference.apply(&mut map) {
+        return false;
+    }
+    save_settings(&map, path)
+}
+
 /// Write settings atomically; returns false instead of raising on failure.
 pub fn save_settings(settings: &Map<String, Value>, path: &Path) -> bool {
     let mut temp = path.as_os_str().to_os_string();
@@ -262,8 +328,12 @@ impl SavedState {
     }
 }
 
-/// Fields written back to disk. Recipe choices are deliberately absent so a
-/// restart always opens a brand-new default task draft.
+/// Whole-file snapshot of the long-lived preference fields. Used by the
+/// isolated headless test session and by round-trip fixtures. The GUI must
+/// NOT write through this type: live sidebar fields are also the snapshot
+/// working copy. GUI writes go through [`Preference`] one key at a time.
+/// Recipe choices are deliberately absent so a restart always opens a fresh
+/// default task draft.
 pub struct SettingsRecord<'a> {
     pub output_dir: &'a str,
     pub concurrency: i64,
@@ -294,64 +364,114 @@ impl SettingsRecord<'_> {
     }
 }
 
-/// Save through the resolved per-user path.
-pub fn save_current(record: &SettingsRecord<'_>) -> bool {
-    match settings_path() {
-        Some(path) => save_settings(&record.to_map(), &path),
-        None => false,
+#[cfg(test)]
+mod preference_tests {
+    use super::*;
+    use crate::theme::UiScale;
+
+    fn temp_config(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("anque-settings-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir.join("settings.json")
     }
-}
 
-/// Update only the window preference in the per-user settings file. Used when
-/// a task snapshot is being edited: the sidebar then holds that task's working
-/// copy and must not overwrite the user's saved draft preferences, but a window
-/// resize is still a real long-lived preference.
-pub fn save_window_size_preference(size: [f32; 2]) -> bool {
-    let Some(size) = normalize_window_size(size[0], size[1]) else { return false };
-    let Some(path) = settings_path() else { return false };
-    let mut map = load_settings(&path);
-    map.insert(WINDOW_SIZE_KEY.into(), window_size_value(size));
-    save_settings(&map, &path)
-}
+    #[test]
+    fn each_preference_replaces_only_its_own_key_and_preserves_foreign_keys() {
+        let path = temp_config("single-key");
+        let mut original = Map::new();
+        original.insert("output_dir".into(), Value::String("D:/draft-out".into()));
+        original.insert("concurrency".into(), Value::from(2));
+        original.insert("language".into(), Value::String("zh".into()));
+        original.insert("theme".into(), Value::String("dark".into()));
+        original.insert("unknown_future_key".into(), Value::from("keep me"));
+        assert!(save_settings(&original, &path));
 
-/// Update only the success-notification preference. Like the window-size
-/// helper this is safe while editing a task snapshot, when the rest of the
-/// sidebar belongs to the working copy and must not leak into settings.
-pub fn save_notify_on_success_preference(enabled: bool) -> bool {
-    let Some(path) = settings_path() else { return false };
-    let mut map = load_settings(&path);
-    map.insert(NOTIFY_ON_SUCCESS_KEY.into(), Value::Bool(enabled));
-    save_settings(&map, &path)
-}
-
-/// Update only the completion-chime volume (35/50/75/100). Invalid values are
-/// ignored rather than written; safe while editing a snapshot for the same
-/// reason as the other notification preference.
-pub fn save_notify_volume_preference(percent: u8) -> bool {
-    if !crate::notifications::VOLUME_STEPS.contains(&percent) {
-        return false;
+        let updates = [
+            (Preference::OutputDir("E:/other".into()), "output_dir", Value::String("E:/other".into())),
+            (Preference::Concurrency(5), "concurrency", Value::from(5)),
+            (Preference::Language("ja".into()), "language", Value::String("ja".into())),
+            (Preference::Theme("light".into()), "theme", Value::String("light".into())),
+            (Preference::WindowSize([1280.4, 800.6]), WINDOW_SIZE_KEY, window_size_value([1280.0, 801.0])),
+            (Preference::NotifyOnSuccess(false), NOTIFY_ON_SUCCESS_KEY, Value::Bool(false)),
+            (Preference::NotifyVolume(50), NOTIFY_VOLUME_KEY, Value::from(50)),
+            (Preference::UiScale(UiScale::Large), UI_SCALE_KEY, Value::String(UiScale::Large.key().into())),
+            (Preference::ContextMenu(false), CONTEXT_MENU_KEY, Value::Bool(false)),
+        ];
+        for (preference, key, expected) in updates {
+            let before = load_settings(&path);
+            assert!(save_preference(&path, preference), "{key} should be accepted");
+            let after = load_settings(&path);
+            assert_eq!(after.get(key), Some(&expected), "{key} was not updated");
+            for (other, value) in &before {
+                if other != key {
+                    assert_eq!(after.get(other), Some(value), "writing {key} must not touch {other}");
+                }
+            }
+            if before.contains_key(key) {
+                assert_eq!(after.len(), before.len(), "replacing {key} must not add or remove keys");
+            } else {
+                assert_eq!(after.len(), before.len() + 1, "writing a new {key} may only add that one key");
+            }
+        }
+        assert_eq!(load_settings(&path).get("unknown_future_key"), Some(&Value::from("keep me")));
+        let _ = fs::remove_dir_all(path.parent().unwrap());
     }
-    let Some(path) = settings_path() else { return false };
-    let mut map = load_settings(&path);
-    map.insert(NOTIFY_VOLUME_KEY.into(), Value::from(percent));
-    save_settings(&map, &path)
-}
 
-/// Update only the interface-scale preset. Safe while editing a snapshot for
-/// the same reason as the notification helpers: appearance is independent of
-/// the task recipe held in the sidebar working copy.
-pub fn save_ui_scale_preference(scale: crate::theme::UiScale) -> bool {
-    let Some(path) = settings_path() else { return false };
-    let mut map = load_settings(&path);
-    map.insert(UI_SCALE_KEY.into(), Value::String(scale.key().to_string()));
-    save_settings(&map, &path)
-}
+    #[test]
+    fn unsupported_preference_values_are_rejected_without_touching_disk() {
+        let path = temp_config("reject");
+        let mut original = Map::new();
+        original.insert("theme".into(), Value::String("dark".into()));
+        assert!(save_settings(&original, &path));
+        let before = fs::read(&path).unwrap();
+        let invalid = [
+            Preference::Concurrency(0),
+            Preference::Concurrency(17),
+            Preference::Language("fr".into()),
+            Preference::Theme("blue".into()),
+            Preference::WindowSize([100.0, 100.0]),
+            Preference::WindowSize([f32::NAN, 800.0]),
+            Preference::WindowSize([99999.0, 800.0]),
+            Preference::NotifyVolume(60),
+            Preference::NotifyVolume(0),
+        ];
+        for preference in invalid {
+            assert!(!save_preference(&path, preference.clone()), "{preference:?} must be rejected");
+            assert_eq!(fs::read(&path).unwrap(), before, "{preference:?} must not rewrite the file");
+        }
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
 
-/// Update only the Explorer context-menu preference. Like the other visual
-/// preferences this is independent of any task snapshot being edited.
-pub fn save_context_menu_preference(enabled: bool) -> bool {
-    let Some(path) = settings_path() else { return false };
-    let mut map = load_settings(&path);
-    map.insert(CONTEXT_MENU_KEY.into(), Value::Bool(enabled));
-    save_settings(&map, &path)
+    #[test]
+    fn every_written_value_round_trips_through_saved_state() {
+        let path = temp_config("roundtrip");
+        let renders = path.parent().unwrap().join("renders");
+        fs::create_dir_all(&renders).unwrap();
+        let renders_text = renders.to_string_lossy().into_owned();
+        for preference in [
+            Preference::OutputDir(renders_text.clone()),
+            Preference::Concurrency(6),
+            Preference::Language("en".into()),
+            Preference::Theme("light".into()),
+            Preference::WindowSize([1400.2, 900.2]),
+            Preference::NotifyOnSuccess(false),
+            Preference::NotifyVolume(35),
+            Preference::UiScale(UiScale::ExtraLarge),
+            Preference::ContextMenu(false),
+        ] {
+            assert!(save_preference(&path, preference));
+        }
+        let restored = SavedState::from_map(&load_settings(&path));
+        assert_eq!(restored.output_dir, renders_text, "an existing saved folder round-trips unchanged");
+        assert_eq!(restored.concurrency, 6);
+        assert_eq!(restored.language.as_deref(), Some("en"));
+        assert_eq!(restored.theme.as_deref(), Some("light"));
+        assert_eq!(restored.window_size, Some([1400.0, 900.0]));
+        assert!(!restored.notify_on_success);
+        assert_eq!(restored.notify_volume, 35);
+        assert_eq!(restored.ui_scale, UiScale::ExtraLarge);
+        assert!(!restored.context_menu_enabled);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
 }
