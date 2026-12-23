@@ -245,6 +245,15 @@ strings! {
     // ------------------------------------------------------------ settings & success notifications
     "settings_title" => { en: "Settings", zh: "设置", ja: "設定" },
     "tip_settings" => { en: "Open settings", zh: "打开设置", ja: "設定を開く" },
+    "settings_ui_scale" => { en: "Interface scale", zh: "界面缩放", ja: "表示スケール" },
+    "ui_scale_standard" => { en: "Standard", zh: "标准", ja: "標準" },
+    "ui_scale_large" => { en: "Large", zh: "大", ja: "大" },
+    "ui_scale_extra_large" => { en: "Extra Large", zh: "特大", ja: "特大" },
+    "tip_ui_scale" => {
+        en: "Enlarges text, icons and controls together. Large is 125% and Extra Large is 150%. When the screen has room, the window grows too so the workspace stays open.",
+        zh: "文字、图标和控件一起放大，不只是放大文字。大为 125%，特大为 150%；屏幕放得下时窗口会同步扩大，保留工作空间。",
+        ja: "文字・アイコン・操作部品をまとめて拡大します。大は 125%、特大は 150%。画面に余裕があればウィンドウも広がり、作業スペースを保ちます。"
+    },
     "settings_notify_success" => { en: "Notify me when a task succeeds", zh: "打开任务执行成功的通知", ja: "タスク成功時に通知する" },
     "tip_notify_success" => {
         en: "Show a system notification and play a completion chime when a task succeeds",

@@ -49,6 +49,61 @@ impl ThemeKind {
     }
 }
 
+/// User-selectable interface magnification. The three presets are anchored to
+/// the standard layout; larger presets magnify the entire composition (type,
+/// icons, controls, spacing and strokes) instead of inflating text inside
+/// boxes sized for the old type. Scaling is relative to the native monitor
+/// DPI, so Windows display scaling and this preference multiply as expected.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum UiScale {
+    #[default]
+    Standard,
+    Large,
+    ExtraLarge,
+}
+
+impl UiScale {
+    /// Ordered as presented in the settings segmented control.
+    pub const ALL: [UiScale; 3] = [UiScale::Standard, UiScale::Large, UiScale::ExtraLarge];
+
+    /// Stable value stored in the per-user settings file.
+    pub fn key(self) -> &'static str {
+        match self {
+            UiScale::Standard => "standard",
+            UiScale::Large => "large",
+            UiScale::ExtraLarge => "extra_large",
+        }
+    }
+
+    pub fn from_key(key: &str) -> Option<Self> {
+        match key {
+            "standard" => Some(UiScale::Standard),
+            "large" => Some(UiScale::Large),
+            "extra_large" => Some(UiScale::ExtraLarge),
+            _ => None,
+        }
+    }
+
+    /// Egui zoom relative to the standard layout. 125% and 150% are familiar
+    /// display-scaling steps; Standard stays exactly 1.0 so existing users
+    /// keep the pixel-for-pixel rendering they already have.
+    pub fn factor(self) -> f32 {
+        match self {
+            UiScale::Standard => 1.0,
+            UiScale::Large => 1.25,
+            UiScale::ExtraLarge => 1.5,
+        }
+    }
+
+    pub fn label_key(self) -> &'static str {
+        match self {
+            UiScale::Standard => "ui_scale_standard",
+            UiScale::Large => "ui_scale_large",
+            UiScale::ExtraLarge => "ui_scale_extra_large",
+        }
+    }
+}
+
 const fn rgb(hex: u32) -> Color32 {
     Color32::from_rgb((hex >> 16) as u8, (hex >> 8) as u8, hex as u8)
 }
@@ -562,6 +617,20 @@ mod typography_tests {
     use super::*;
 
     #[test]
+    fn interface_scale_is_three_anchored_presets_with_a_stable_round_trip() {
+        assert_eq!(UiScale::default(), UiScale::Standard);
+        assert_eq!(UiScale::ALL.map(|s| s.key()), ["standard", "large", "extra_large"]);
+        assert_eq!(UiScale::ALL.map(|s| s.factor()), [1.0, 1.25, 1.5]);
+        for scale in UiScale::ALL {
+            assert_eq!(UiScale::from_key(scale.key()), Some(scale));
+            assert_ne!(crate::i18n::tr(crate::i18n::Lang::Zh, scale.label_key()), "?");
+        }
+        for junk in ["", "Large", "125", "max", "huge"] {
+            assert_eq!(UiScale::from_key(junk), None, "{junk:?} is not an offered preset");
+        }
+    }
+
+    #[test]
     fn type_scale_is_a_short_whole_pixel_ladder() {
         let steps = [
             scale::MICRO,
@@ -592,6 +661,26 @@ mod typography_tests {
         assert!((scale::LINE_BODY / scale::BODY - 1.5).abs() < 150.0 / 1400.0);
         assert_eq!(scale::LINE_CAPTION / scale::CAPTION, 1.5);
         assert_eq!(scale::LINE_CODE / scale::CAPTION, 1.5);
+    }
+
+    #[test]
+    fn interface_scale_labels_fit_three_equal_segments_in_every_locale() {
+        // Settings track: 240 pt wide, 3 pt inset, three equal cells. Keep
+        // clear inner padding so no translated option touches its neighbours.
+        let cell_w = (240.0 - 6.0) / UiScale::ALL.len() as f32;
+        for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Zh, crate::i18n::Lang::Ja] {
+            let ctx = egui::Context::default();
+            install_fonts(&ctx, lang);
+            let label_w = ctx.fonts_mut(|fonts| {
+                let label = fonts.layout_no_wrap(crate::i18n::tr(lang, "settings_ui_scale").to_string(), font(scale::BODY), Color32::WHITE);
+                (label.size().x, UiScale::ALL.map(|s| fonts.layout_no_wrap(crate::i18n::tr(lang, s.label_key()).to_string(), font(scale::CAPTION), Color32::WHITE).size().x))
+            });
+            // Left label ends well before the segmented track begins.
+            assert!(label_w.0 <= 430.0 - 16.0 - 240.0 - 16.0 - 12.0, "{lang:?} row label {:?}", label_w.0);
+            for (i, width) in label_w.1.iter().enumerate() {
+                assert!(*width + 12.0 <= cell_w, "{lang:?} {:?} text {width} does not fit {cell_w} pt cell with padding", UiScale::ALL[i]);
+            }
+        }
     }
 
     #[test]

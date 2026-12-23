@@ -566,10 +566,11 @@ fn settings_record_persists_only_long_lived_preferences() {
         window_size: Some([1380.0, 810.0]),
         notify_on_success: false,
         notify_volume: 50,
+        ui_scale: anque_video_converter::theme::UiScale::Large,
     };
     let map = rec.to_map();
     let keys: HashSet<&str> = map.keys().map(|k| k.as_str()).collect();
-    assert_eq!(keys, HashSet::from(["output_dir", "concurrency", "language", "theme", "window_size", "notify_on_success", "notify_volume"]));
+    assert_eq!(keys, HashSet::from(["output_dir", "concurrency", "language", "theme", "window_size", "notify_on_success", "notify_volume", "ui_scale"]));
     for recipe in [
         "output_template", "encoder", "quality", "resolution", "file_name_mode", "prores_profile",
         "output_content", "audio_format", "remux_only", "loudness",
@@ -588,6 +589,38 @@ fn settings_record_persists_only_long_lived_preferences() {
     assert!(!restored.notify_on_success, "the opt-out survives relaunch");
     assert_eq!(map.get("notify_volume"), Some(&json!(50)), "chosen chime volume is persisted in whole percent");
     assert_eq!(restored.notify_volume, 50, "the chosen volume survives relaunch");
+    assert_eq!(map.get("ui_scale"), Some(&json!("large")), "the interface magnification preset is a long-lived preference");
+    assert_eq!(restored.ui_scale, anque_video_converter::theme::UiScale::Large, "the chosen interface scale survives relaunch");
+}
+
+#[test]
+fn interface_scale_defaults_to_standard_and_only_offered_presets_restore() {
+    use anque_video_converter::theme::UiScale;
+    let fresh = SavedState::from_map(&serde_json::Map::new());
+    assert_eq!(fresh.ui_scale, UiScale::Standard, "fresh and legacy installs keep the original pixel-for-pixel layout");
+    let legacy: Map<String, Value> = json!({"language": "zh", "theme": "light", "window_size": [1380, 810]}).as_object().unwrap().clone();
+    assert_eq!(SavedState::from_map(&legacy).ui_scale, UiScale::Standard);
+    for (scale, key, factor) in [(UiScale::Standard, "standard", 1.0), (UiScale::Large, "large", 1.25), (UiScale::ExtraLarge, "extra_large", 1.5)] {
+        let rec = SettingsRecord {
+            output_dir: "E:/out",
+            concurrency: 1,
+            language: "en",
+            theme: "dark",
+            window_size: None,
+            notify_on_success: true,
+            notify_volume: 75,
+            ui_scale: scale,
+        };
+        let map = rec.to_map();
+        assert_eq!(map.get("ui_scale"), Some(&json!(key)));
+        let restored = SavedState::from_map(&map);
+        assert_eq!(restored.ui_scale, scale);
+        assert_eq!(restored.ui_scale.factor(), factor);
+    }
+    for junk in [json!(null), json!(125), json!(1.25), json!(true), json!([]), json!({}), json!("Large"), json!("xl"), json!("extra-large"), json!("")] {
+        let saved: Map<String, Value> = json!({"ui_scale": junk}).as_object().unwrap().clone();
+        assert_eq!(SavedState::from_map(&saved).ui_scale, UiScale::Standard, "unsupported preset {junk} falls back to Standard");
+    }
 }
 
 #[test]
@@ -603,7 +636,7 @@ fn chime_volume_defaults_to_75_and_accepts_only_the_four_offered_steps() {
         assert_eq!(SavedState::from_map(&saved).notify_volume, 75, "unsupported volume {junk} falls back to the 75% default");
     }
     // SettingsRecord also refuses to write an unoffered level.
-    let rec = SettingsRecord { output_dir: "E:/out", concurrency: 1, language: "en", theme: "dark", window_size: None, notify_on_success: true, notify_volume: 60 };
+    let rec = SettingsRecord { output_dir: "E:/out", concurrency: 1, language: "en", theme: "dark", window_size: None, notify_on_success: true, notify_volume: 60, ui_scale: anque_video_converter::theme::UiScale::Standard };
     assert_eq!(rec.to_map().get("notify_volume"), Some(&json!(75)));
 }
 

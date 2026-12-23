@@ -183,6 +183,27 @@ fn startup_inner_size(saved_window: Option<[f32; 2]>) -> [f32; 2] {
         .unwrap_or_else(default_inner_size)
 }
 
+/// Native-window inner size at launch for a saved workspace and interface
+/// preset. The saved size is in effective egui points at the saved zoom, so
+/// multiplying by that preset restores the same physical window. Presets above
+/// Standard are fitted to the usable native work area (taskbar excluded); the
+/// OS may clamp further on very small displays. Standard keeps the original
+/// launch size untouched.
+fn startup_window_for_zoom(saved_logical: [f32; 2], zoom_factor: f32, work_area_native: Option<(f32, f32)>) -> [f32; 2] {
+    let wanted = [saved_logical[0] * zoom_factor, saved_logical[1] * zoom_factor];
+    if zoom_factor <= 1.0 {
+        return wanted;
+    }
+    match work_area_native {
+        Some((aw, ah)) if aw.is_finite() && ah.is_finite() && aw > 0.0 && ah > 0.0 => {
+            let max_w = (aw - settings::WINDOW_GROWTH_SAFE_MARGINS[0]).max(1.0);
+            let max_h = (ah - settings::WINDOW_GROWTH_SAFE_MARGINS[1]).max(1.0);
+            [wanted[0].min(max_w), wanted[1].min(max_h)]
+        }
+        _ => wanted,
+    }
+}
+
 fn main() -> eframe::Result<()> {
     // `--update-result <report.json>` is reserved for the relaunch performed by
     // the updater; everything else stays a file/folder argument as before.
@@ -209,7 +230,16 @@ fn main() -> eframe::Result<()> {
     let update_report: Option<std::path::PathBuf> = parsed.update_report;
     // Read the remembered normal inner size before creating the viewport so
     // the very first frame opens at the user's size, already centered.
-    let startup_size = startup_inner_size(settings::SavedState::load().window_size);
+    let saved = settings::SavedState::load();
+    let startup_logical = startup_inner_size(saved.window_size);
+    let startup_zoom = saved.ui_scale.factor();
+    // eframe/winit create the window before the app can set egui's zoom, so
+    // request the already-magnified native size here. The remembered preset
+    // then turns it back into `startup_logical` effective points on frame one.
+    let usable_native = anque_video_converter::platform::primary_work_area_native()
+        .map(|area| (area[2], area[3]))
+        .or_else(|| primary_screen_logical_size().map(|(w, h)| (w, (h - 48.0).max(1.0))));
+    let startup_size = startup_window_for_zoom(startup_logical, startup_zoom, usable_native);
     let viewport = egui::ViewportBuilder::default()
         .with_title("Anque Video Converter")
         // With no saved preference, open at 75% of the primary screen's area
@@ -218,7 +248,7 @@ fn main() -> eframe::Result<()> {
         // The minimum is the smallest workspace the layout supports; egui still
         // clamps to the monitor on unusually small displays.
         .with_inner_size(startup_size)
-        .with_min_inner_size(MIN_INNER_SIZE)
+        .with_min_inner_size([MIN_INNER_SIZE[0] * startup_zoom, MIN_INNER_SIZE[1] * startup_zoom])
         .with_clamp_size_to_monitor_size(true)
         .with_icon(Arc::new(make_icon()));
     let options = eframe::NativeOptions {
@@ -269,6 +299,27 @@ mod window_size_tests {
         // 720p's 75% target is shorter than the smallest usable workspace, so
         // width scales and height stops at the supported minimum.
         assert_eq!(inner_size_for_screen(1280.0, 720.0), [1109.0, 660.0]);
+    }
+
+    #[test]
+    fn enlarged_interface_presets_grow_the_native_window_and_stay_in_the_usable_screen() {
+        let std_window = [1913.0, 988.0];
+        // Work area of a 2560×1440 display with a 48-point taskbar.
+        let work = Some((2560.0, 1392.0));
+        // Standard is untouched, so existing users see no geometry change.
+        assert_eq!(startup_window_for_zoom(std_window, 1.0, work), std_window);
+        // Large: 1.25× physical window preserves the same logical workspace.
+        assert_eq!(startup_window_for_zoom(std_window, 1.25, work), [2391.25, 1235.0]);
+        // Extra Large wants 1.5× but is capped to the safe work area rather
+        // than extending behind the taskbar or off-screen.
+        assert_eq!(startup_window_for_zoom(std_window, 1.5, work), [2528.0, 1328.0]);
+        // A fresh 2560×1440 install starts from its 75%-area default. Both
+        // enlarged presets would exceed the work area and take its safe cap.
+        let fresh = startup_inner_size(None);
+        assert_eq!(startup_window_for_zoom(fresh, 1.25, work), [2528.0, 1328.0]);
+        assert_eq!(startup_window_for_zoom(fresh, 1.5, work), [2528.0, 1328.0]);
+        // Without screen metrics the proportional request still stands.
+        assert_eq!(startup_window_for_zoom(std_window, 1.5, None), [2869.5, 1482.0]);
     }
 
     #[test]

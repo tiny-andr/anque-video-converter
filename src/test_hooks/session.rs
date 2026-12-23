@@ -28,7 +28,7 @@ use crate::task_model::{
     classify_worker_failure, classify_failure, FailureReason, FailureReport, Lifecycle, Task, TaskInput, TaskKind,
     TaskParams, TaskQueue, TaskState,
 };
-use crate::theme::ThemeKind;
+use crate::theme::{ThemeKind, UiScale};
 use crate::worker::{BatchControl, FailKind, FileOutcome, WorkerEvent};
 
 use super::API_VERSION;
@@ -512,6 +512,9 @@ pub struct HeadlessSession {
     theme: ThemeKind,
     notify_on_success: bool,
     notify_volume: u8,
+    /// Long-lived appearance preference; the headless API does not render a
+    /// window but must preserve this key when it rewrites the config.
+    ui_scale: UiScale,
     output_content: OutputContent,
     audio_format: AudioFormat,
     remux_only: bool,
@@ -567,6 +570,7 @@ impl HeadlessSession {
             theme,
             notify_on_success: saved.notify_on_success,
             notify_volume: saved.notify_volume,
+            ui_scale: saved.ui_scale,
             output_content: OutputContent::DEFAULT,
             audio_format: AudioFormat::DEFAULT,
             remux_only: false,
@@ -608,6 +612,7 @@ impl HeadlessSession {
             window_size: None,
             notify_on_success: self.notify_on_success,
             notify_volume: self.notify_volume,
+            ui_scale: self.ui_scale,
         };
         let map = rec.to_map();
         let _ = settings::save_settings(&map, &self.config_path);

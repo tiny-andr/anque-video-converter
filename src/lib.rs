@@ -19,6 +19,7 @@ pub mod merge;
 pub mod naming;
 pub mod notifications;
 pub mod p0;
+pub mod platform;
 pub mod presets;
 pub mod preview;
 pub mod progress;

@@ -125,6 +125,11 @@ pub fn saved_string(settings: &Map<String, Value>, key: &str, choices: &[&str]) 
 /// rejects corrupt settings (the OS still clamps the request to the monitor).
 pub const MIN_WINDOW_SIZE: [f32; 2] = [1040.0, 660.0];
 pub const MAX_WINDOW_SIDE: f32 = 32_768.0;
+/// Room kept free around a magnified window inside the usable work area
+/// (which already excludes the taskbar), in native zoom-independent logical
+/// points: window borders and title bar plus a small breathing margin. A
+/// larger preset may grow only up to the work area minus these margins.
+pub const WINDOW_GROWTH_SAFE_MARGINS: [f32; 2] = [32.0, 64.0];
 pub const WINDOW_SIZE_KEY: &str = "window_size";
 /// Long-lived preference: show a desktop notification and play the bundled
 /// completion chime when a task succeeds. Absent in older settings files and
@@ -134,6 +139,17 @@ pub const NOTIFY_ON_SUCCESS_KEY: &str = "notify_on_success";
 /// valid; missing or malformed settings use the product default (75%).
 pub const NOTIFY_VOLUME_KEY: &str = "notify_volume";
 pub const DEFAULT_NOTIFY_VOLUME: u8 = crate::notifications::DEFAULT_VOLUME;
+/// Interface magnification preset: `standard`, `large` or `extra_large`.
+/// Missing in older files, so existing installations start at Standard.
+pub const UI_SCALE_KEY: &str = "ui_scale";
+
+pub fn saved_ui_scale(settings: &Map<String, Value>) -> crate::theme::UiScale {
+    settings
+        .get(UI_SCALE_KEY)
+        .and_then(Value::as_str)
+        .and_then(crate::theme::UiScale::from_key)
+        .unwrap_or_default()
+}
 
 fn notify_volume_value(percent: u8) -> u8 {
     if crate::notifications::VOLUME_STEPS.contains(&percent) {
@@ -187,8 +203,10 @@ pub fn saved_window_size(settings: &Map<String, Value>) -> Option<[f32; 2]> {
 /// Only long-lived app preferences are remembered: where finished files go,
 /// how many files may encode at once, the UI language/theme, whether a
 /// successful task shows a notification and plays the completion chime, the
-/// chime volume (35/50/75/100%, default 75%), and the last observed normal
-/// window size (never its position, and never a maximized, minimized or
+/// chime volume (35/50/75/100%, default 75%), the interface magnification
+/// preset (standard/large/extra large, default standard), and the last
+/// observed normal effective workspace size at that zoom (never its position,
+/// and never a maximized, minimized or
 /// fullscreen geometry). Everything that describes what a conversion produces —
 /// task kind, output content, audio format, remux switch, loudness, output
 /// template, encoder, quality, resolution, ProRes profile and filename mode —
@@ -207,6 +225,9 @@ pub struct SavedState {
     pub notify_on_success: bool,
     /// Completion-chime loudness: one of 35, 50, 75 or 100. Defaults to 75%.
     pub notify_volume: u8,
+    /// Interface magnification preset. Independent of the OS DPI and of the
+    /// task recipe; Standard is the original 100% layout.
+    pub ui_scale: crate::theme::UiScale,
 }
 
 impl SavedState {
@@ -220,6 +241,7 @@ impl SavedState {
             window_size: saved_window_size(settings),
             notify_on_success: saved_bool(settings, NOTIFY_ON_SUCCESS_KEY, true),
             notify_volume: saved_notify_volume(settings),
+            ui_scale: saved_ui_scale(settings),
         }
     }
 
@@ -241,6 +263,7 @@ pub struct SettingsRecord<'a> {
     pub window_size: Option<[f32; 2]>,
     pub notify_on_success: bool,
     pub notify_volume: u8,
+    pub ui_scale: crate::theme::UiScale,
 }
 
 impl SettingsRecord<'_> {
@@ -252,6 +275,7 @@ impl SettingsRecord<'_> {
         map.insert("theme".into(), Value::String(self.theme.to_string()));
         map.insert(NOTIFY_ON_SUCCESS_KEY.into(), Value::Bool(self.notify_on_success));
         map.insert(NOTIFY_VOLUME_KEY.into(), Value::from(notify_volume_value(self.notify_volume)));
+        map.insert(UI_SCALE_KEY.into(), Value::String(self.ui_scale.key().to_string()));
         if let Some(size) = self.window_size.and_then(|s| normalize_window_size(s[0], s[1])) {
             map.insert(WINDOW_SIZE_KEY.into(), window_size_value(size));
         }
@@ -299,5 +323,15 @@ pub fn save_notify_volume_preference(percent: u8) -> bool {
     let Some(path) = settings_path() else { return false };
     let mut map = load_settings(&path);
     map.insert(NOTIFY_VOLUME_KEY.into(), Value::from(percent));
+    save_settings(&map, &path)
+}
+
+/// Update only the interface-scale preset. Safe while editing a snapshot for
+/// the same reason as the notification helpers: appearance is independent of
+/// the task recipe held in the sidebar working copy.
+pub fn save_ui_scale_preference(scale: crate::theme::UiScale) -> bool {
+    let Some(path) = settings_path() else { return false };
+    let mut map = load_settings(&path);
+    map.insert(UI_SCALE_KEY.into(), Value::String(scale.key().to_string()));
     save_settings(&map, &path)
 }

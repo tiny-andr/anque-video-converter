@@ -13,8 +13,11 @@ impl ConverterApp {
         let volume_label = tr(lang, "settings_notify_volume").to_string();
         let volume_tip = tr(lang, "tip_notify_volume").to_string();
         let done_label = tr(lang, "done").to_string();
+        let scale_label = tr(lang, "settings_ui_scale").to_string();
+        let scale_tip = tr(lang, "tip_ui_scale").to_string();
         let mut toggled: Option<bool> = None;
         let mut volume_choice: Option<u8> = None;
+        let mut scale_choice: Option<theme::UiScale> = None;
         let mut close = false;
 
         egui::Window::new(RichText::new(title).font(theme::font_semibold(theme::scale::TITLE)).color(p.text))
@@ -23,13 +26,86 @@ impl ConverterApp {
             .resizable(false)
             .movable(false)
             .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            // Two compact preference cards and the Done button, no blank
-            // resizable panel below them.
-            .fixed_size([446.0, 242.0])
+            // Three compact preference rows and the Done button, no blank
+            // resizable panel below them. Widths are logical points and zoom
+            // with the interface, so every preset keeps the same proportions.
+            .fixed_size([446.0, 308.0])
             .show(ctx, |ui| {
                 ui.set_width(430.0);
                 ui.add_space(8.0);
                 let row_w = ui.available_width();
+
+                // ---- interface magnification: Standard / Large / Extra Large
+                {
+                    let (scale_row, _) = ui.allocate_exact_size(vec2(row_w, 54.0), Sense::hover());
+                    let painter = ui.painter();
+                    painter.rect_filled(scale_row, CornerRadius::same(10), p.raised);
+                    painter.rect_stroke(scale_row, CornerRadius::same(10), Stroke::new(1.0, p.line), StrokeKind::Inside);
+                    painter.text(
+                        pos2(scale_row.left() + 16.0, scale_row.center().y),
+                        Align2::LEFT_CENTER,
+                        &scale_label,
+                        theme::font(theme::scale::BODY),
+                        p.text,
+                    );
+                    // Wide enough for the longest locale label ("Extra Large").
+                    // The selected option is shown by the amber sliding thumb
+                    // and accent text, never by extra weight or a new hue.
+                    const SCALE_SEG_W: f32 = 240.0;
+                    const SCALE_SEG_H: f32 = 30.0;
+                    let seg = Rect::from_min_size(
+                        pos2(scale_row.right() - 16.0 - SCALE_SEG_W, scale_row.center().y - SCALE_SEG_H * 0.5),
+                        vec2(SCALE_SEG_W, SCALE_SEG_H),
+                    );
+                    painter.rect_filled(seg, CornerRadius::same(9), p.well);
+                    painter.rect_stroke(seg, CornerRadius::same(9), Stroke::new(1.0, p.line), StrokeKind::Inside);
+                    let steps = theme::UiScale::ALL;
+                    let cell_w = (SCALE_SEG_W - 6.0) / steps.len() as f32;
+                    let active_idx = steps.iter().position(|s| *s == self.ui_scale).unwrap_or(0);
+                    self.seg_anim.ui_scale.approach(
+                        [3.0 + active_idx as f32 * cell_w, 3.0, cell_w, 24.0],
+                        self.frame_dt,
+                    );
+                    if self.seg_anim.ui_scale.moving {
+                        ctx.request_repaint();
+                    }
+                    let thumb = self.seg_anim.ui_scale.rect_in(seg);
+                    if self.seg_anim.ui_scale.valid {
+                        painter.rect_filled(thumb, CornerRadius::same(7), p.accent_tint);
+                        painter.rect_stroke(thumb, CornerRadius::same(7), Stroke::new(1.0, p.accent_border), StrokeKind::Inside);
+                    }
+                    let option_font = theme::font(theme::scale::CAPTION);
+                    for (i, step) in steps.iter().enumerate() {
+                        let cell = Rect::from_min_size(
+                            pos2(seg.left() + 3.0 + i as f32 * cell_w, seg.top() + 3.0),
+                            vec2(cell_w, 24.0),
+                        );
+                        let r = ui
+                            .interact(cell, Id::new(("ui_scale_step", step.key())), Sense::click())
+                            .on_hover_cursor(CursorIcon::PointingHand);
+                        let active = *step == self.ui_scale;
+                        let text = tr(lang, step.label_key());
+                        if active {
+                            painter.text(cell.center(), Align2::CENTER_CENTER, text, option_font.clone(), p.accent_text);
+                        } else {
+                            if r.hovered() && !thumb.intersects(cell) {
+                                painter.rect_filled(cell, CornerRadius::same(6), p.raised_hover);
+                            }
+                            let col = if r.hovered() { p.text } else { p.muted };
+                            painter.text(cell.center(), Align2::CENTER_CENTER, text, option_font.clone(), col);
+                        }
+                        if r.has_focus() {
+                            painter.rect_stroke(cell.expand(1.0), CornerRadius::same(8), Stroke::new(1.5, p.accent), StrokeKind::Inside);
+                        }
+                        let key = r.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space));
+                        let r = r.on_hover_text(scale_tip.as_str());
+                        if r.clicked() || key {
+                            scale_choice = Some(*step);
+                        }
+                    }
+                }
+                ui.add_space(12.0);
+
                 let (row, resp) = ui.allocate_exact_size(vec2(row_w, 68.0), Sense::click());
                 let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
                 let hovered = resp.hovered();
@@ -182,6 +258,9 @@ impl ConverterApp {
         }
         if let Some(percent) = volume_choice {
             self.apply_action(Action::SetNotifyVolume(percent), ctx);
+        }
+        if let Some(scale) = scale_choice {
+            self.apply_action(Action::SetUiScale(scale), ctx);
         }
         if close {
             self.apply_action(Action::CloseSettings, ctx);

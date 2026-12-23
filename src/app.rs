@@ -19,7 +19,7 @@ use crate::formats::{
     staged_common_args, Backend, FileNameMode, OutputTemplate, ProResProfile, Quality, Resolution, VideoCodec,
     ALL_BACKENDS, OUTPUT_TEMPLATES,
 };
-use crate::theme::{self, Palette, ThemeKind};
+use crate::theme::{self, Palette, ThemeKind, UiScale};
 use crate::update::{self, ReleaseManifest, UpdateReport, UpdateStage, UpdaterEvent};
 use crate::p0::{self, AudioFormat, OutputContent, TaskExtras};
 use crate::preview::PreviewEngine;
@@ -32,7 +32,7 @@ use crate::task_model::{
 };
 use crate::worker::{BatchControl, BatchJob, FailKind, FileOutcome, WorkerEvent};
 use crate::target_size::{self, TargetSizeInputError};
-use crate::{explorer, ffmpeg, icons, naming, notifications, progress, settings, worker};
+use crate::{explorer, ffmpeg, icons, naming, notifications, platform, progress, settings, worker};
 
 const HEADER_H: f32 = 62.0;
 /// Footer: 84 px transport/readout row + 28 px lifecycle status strip.
@@ -44,6 +44,59 @@ const PAD_X: f32 = 24.0;
 /// a dozen tasks in the default window.
 const ROW_H: f32 = 42.0;
 
+/// Logical egui-point inner size for a magnified window. Enlarging the preset
+/// magnifies every point, so keeping the same physical window would silently
+/// shrink the workspace. Instead ask for a window `new_factor / old_factor`
+/// wider and taller, capped to the usable monitor area. Returns the target in
+/// the *new* zoom's egui points, or None when already maximized/fullscreen or
+/// when there is no room to grow.
+/// `usable_native` is the monitor work area (taskbar excluded) in native
+/// zoom-independent logical points.
+fn magnified_window_target(
+    current_logical: [f32; 2],
+    usable_native: Option<[f32; 2]>,
+    old_factor: f32,
+    new_factor: f32,
+) -> Option<[f32; 2]> {
+    let valid = current_logical.iter().all(|v| v.is_finite() && *v > 0.0)
+        && old_factor.is_finite()
+        && new_factor.is_finite()
+        && old_factor > 0.0
+        && new_factor > old_factor;
+    if !valid {
+        return None;
+    }
+    let usable_native = usable_native?;
+    if !usable_native.iter().all(|v| v.is_finite() && *v > 0.0) {
+        return None;
+    }
+    let current_native = [current_logical[0] * old_factor, current_logical[1] * old_factor];
+    let desired_native = [current_logical[0] * new_factor, current_logical[1] * new_factor];
+    let mut target_native = [0.0f32; 2];
+    let mut grows = false;
+    for axis in 0..2 {
+        let usable = (usable_native[axis] - settings::WINDOW_GROWTH_SAFE_MARGINS[axis]).max(current_native[axis]);
+        let asked = desired_native[axis].min(usable);
+        target_native[axis] = asked;
+        if asked > current_native[axis] + 0.5 {
+            grows = true;
+        }
+    }
+    grows.then(|| [target_native[0] / new_factor, target_native[1] / new_factor])
+}
+
+/// A native window-size request issued once egui has committed a new zoom
+/// factor. Viewport commands are converted to physical pixels with the zoom
+/// active at the end of that pass, so the request has to wait for the pass
+/// after `set_zoom_factor` rather than using the outgoing zoom's units.
+#[derive(Clone, Copy, Debug)]
+struct PendingScaleResize {
+    /// Inner size in the new zoom's egui points. None for a zoom-out, a
+    /// maximized window, or a window already filling the usable monitor.
+    target: Option<[f32; 2]>,
+    sent_at: Option<Instant>,
+}
+
 /// Top-left outer position that centers a decorated window on a primary
 /// monitor whose logical origin is (0, 0). eframe's own `centered` option
 /// places the *inner* size at a position halfway across the monitor, which
@@ -51,21 +104,38 @@ const ROW_H: f32 = 42.0;
 /// uses the real outer rect reported by the windowing backend, including
 /// decorations, and never remembers or restores any previous x/y.
 fn centered_outer_position(monitor_size: Vec2, outer_size: Vec2) -> Option<Pos2> {
-    if !monitor_size.x.is_finite()
-        || !monitor_size.y.is_finite()
-        || !outer_size.x.is_finite()
-        || !outer_size.y.is_finite()
-        || monitor_size.x <= 0.0
-        || monitor_size.y <= 0.0
-        || outer_size.x <= 0.0
-        || outer_size.y <= 0.0
-    {
+    centered_outer_position_in(pos2(0.0, 0.0), monitor_size, outer_size)
+}
+
+/// Center a decorated outer frame inside an arbitrary usable area (egui
+/// points), never pushing its top-left above the area origin when the frame
+/// is larger than the area.
+fn centered_outer_position_in(area_min: Pos2, area_size: Vec2, outer_size: Vec2) -> Option<Pos2> {
+    let finite = area_min.x.is_finite()
+        && area_min.y.is_finite()
+        && area_size.x.is_finite()
+        && area_size.y.is_finite()
+        && outer_size.x.is_finite()
+        && outer_size.y.is_finite();
+    if !finite || area_size.x <= 0.0 || area_size.y <= 0.0 || outer_size.x <= 0.0 || outer_size.y <= 0.0 {
         return None;
     }
-    Some(pos2(
-        ((monitor_size.x - outer_size.x).max(0.0) * 0.5).floor(),
-        ((monitor_size.y - outer_size.y).max(0.0) * 0.5).floor(),
-    ))
+    let offset = ((area_size - outer_size).max(Vec2::ZERO)) * 0.5;
+    Some(pos2((area_min.x + offset.x).floor(), (area_min.y + offset.y).floor()))
+}
+
+/// Center an outer window frame in the native work area at a given interface
+/// zoom. Egui's screen/outer coordinates are effective points, so the native
+/// work area is divided by the zoom before centering.
+fn centered_in_work_area(work_area_native: [f32; 4], zoom: f32, outer_size: Vec2) -> Option<Pos2> {
+    if !zoom.is_finite() || zoom <= 0.0 || !work_area_native.iter().all(|v| v.is_finite()) {
+        return None;
+    }
+    centered_outer_position_in(
+        pos2(work_area_native[0] / zoom, work_area_native[1] / zoom),
+        vec2(work_area_native[2] / zoom, work_area_native[3] / zoom),
+        outer_size,
+    )
 }
 
 // ------------------------------------------------------------------ state types
@@ -448,6 +518,7 @@ struct SegmentAnimations {
     loudness: SlideAnim,
     notifications: SlideAnim,
     notification_volume: SlideAnim,
+    ui_scale: SlideAnim,
 }
 
 impl SegmentAnimations {
@@ -470,6 +541,7 @@ impl SegmentAnimations {
             &mut self.loudness,
             &mut self.notifications,
             &mut self.notification_volume,
+            &mut self.ui_scale,
         ] {
             a.moving = false;
         }
@@ -489,6 +561,7 @@ impl SegmentAnimations {
             self.loudness,
             self.notifications,
             self.notification_volume,
+            self.ui_scale,
         ]
         .iter()
         .any(|a| a.moving)
@@ -604,6 +677,8 @@ enum Action {
     SetNotifyOnSuccess(bool),
     /// Persisted chime loudness, one of 35 / 50 / 75 / 100.
     SetNotifyVolume(u8),
+    /// Persisted interface magnification preset: standard / large / extra large.
+    SetUiScale(UiScale),
     CopyLog,
     ClearLog,
     DismissNotice,
@@ -793,6 +868,12 @@ pub struct ConverterApp {
     notify_on_success: bool,
     /// Completion-chime volume percent: always one of 35, 50, 75 or 100.
     notify_volume: u8,
+    /// Interface magnification preset, persisted independently of task recipes.
+    /// Applied as egui's whole-interface zoom so typography and painted chrome
+    /// enlarge as one system.
+    ui_scale: UiScale,
+    /// Native resize/min-size hand-off for a just-changed magnification.
+    scale_resize: Option<PendingScaleResize>,
     /// Whether the compact settings dialog opened from the header is visible.
     settings_dialog: bool,
     /// Desktop success-notification sink (title, body, volume percent).
@@ -971,9 +1052,12 @@ pub struct ConverterApp {
     /// Trailing-edge debounce after the latest resize. The window is saved
     /// once resizing pauses, and immediately on close if it happens sooner.
     window_resize_due: Option<Instant>,
-    /// One-shot startup centering against the real decorated outer rect. Only
-    /// armed by `new` for a real native viewport; headless unit apps leave it off.
-    center_on_startup: bool,
+    /// Countdown to the one-shot startup centering against the real decorated
+    /// outer rect. Only armed by `new` for a real native viewport; headless
+    /// unit apps leave it at zero. A value above one waits one extra frame so
+    /// viewport geometry is reported at the committed launch zoom instead of
+    /// the native zoom used to create the window.
+    center_on_startup: u8,
     /// When to re-send the saved native window theme after launch.
     theme_sync_at: Option<Instant>,
 
@@ -1003,6 +1087,11 @@ impl ConverterApp {
         let lang = saved.language.as_deref().and_then(Lang::from_key).unwrap_or_else(system_language);
         let th = saved.theme.as_deref().and_then(ThemeKind::from_key).unwrap_or(ThemeKind::Dark);
         let ctx = &cc.egui_ctx;
+        // Apply the remembered magnification before the first frame and make
+        // the three settings presets the single source of truth: egui's own
+        // Ctrl+/Ctrl- path would otherwise desynchronise the visible choice.
+        ctx.set_zoom_factor(saved.ui_scale.factor());
+        ctx.options_mut(|o| o.zoom_with_keyboard = false);
         theme::install_fonts(ctx, lang);
         theme::install_style(ctx, th);
         ctx.send_viewport_cmd(ViewportCommand::SetTheme(match th {
@@ -1012,7 +1101,7 @@ impl ConverterApp {
 
         let (ffmpeg_cmd, ffmpeg_source) = ffmpeg::resolve_ffmpeg();
         let mut app = Self::from_saved(saved, ffmpeg_cmd, ffmpeg_source, restored_report, lang, th);
-        app.center_on_startup = true;
+        app.center_on_startup = 2;
         app.log_ffmpeg_source();
         // Probe the restored template's codec at launch (H.264/AVC on a fresh
         // config). Other codecs wait until a template asks for them, so their
@@ -1050,6 +1139,8 @@ impl ConverterApp {
             concurrency: saved.concurrency,
             notify_on_success: saved.notify_on_success,
             notify_volume: notifications::normalize_volume(saved.notify_volume),
+            ui_scale: saved.ui_scale,
+            scale_resize: None,
             settings_dialog: false,
             notify_success: notifications::notify_task_success,
             play_sound_preview: notifications::play_completion_sound,
@@ -1142,7 +1233,7 @@ impl ConverterApp {
             window_size: saved.window_size,
             saved_window_size: saved.window_size,
             window_resize_due: None,
-            center_on_startup: false,
+            center_on_startup: 0,
             theme_sync_at: Some(Instant::now()),
             update_phase: UpdatePhase::Idle,
             update_rx: None,
@@ -1196,6 +1287,7 @@ impl ConverterApp {
             window_size: self.window_size,
             notify_on_success: self.notify_on_success,
             notify_volume: self.notify_volume,
+            ui_scale: self.ui_scale,
         };
         if settings::save_current(&rec) {
             self.saved_window_size = self.window_size;
@@ -1226,6 +1318,120 @@ impl ConverterApp {
         let play_preview = self.play_sound_preview;
         let _ = play_preview(percent);
         true
+    }
+
+    /// Preferred workspace size for enlarging magnification. `window_size`
+    /// is the last settled normal window size in the outgoing zoom's points;
+    /// using it instead of a mid-transition frame prevents repeated clicks
+    /// from compounding a temporary size.
+    fn magnification_target(&self, ctx: &egui::Context, old_factor: f32, new_factor: f32) -> Option<[f32; 2]> {
+        let work_area = platform::primary_work_area_native()?;
+        let (current, on_primary) = ctx.input(|i| {
+            let vp = i.viewport();
+            let normal = vp.minimized != Some(true) && vp.maximized != Some(true) && vp.fullscreen != Some(true);
+            if !normal {
+                return (None, false);
+            }
+            let current = self.window_size.or_else(|| vp.inner_rect.map(|r| [r.width(), r.height()]));
+            // Only a window living on the primary display is grown/recentered
+            // here. A window on another monitor keeps its position and simply
+            // lets the content reflow rather than jumping screens on a zoom.
+            let bounds_ok = vp.outer_rect.is_some_and(|r| {
+                let right = (work_area[0] + work_area[2]) / old_factor;
+                let bottom = (work_area[1] + work_area[3]) / old_factor;
+                r.min.x >= work_area[0] / old_factor && r.min.x < right && r.min.y >= work_area[1] / old_factor && r.min.y < bottom
+            });
+            (current, bounds_ok)
+        });
+        if !on_primary {
+            return None;
+        }
+        magnified_window_target(current?, Some([work_area[2], work_area[3]]), old_factor, new_factor)
+    }
+
+    /// Finish applying a magnification change. Egui commits the new zoom at
+    /// the start of the next pass; only then can ViewportCommand::InnerSize be
+    /// expressed in the new points and converted to the intended physical
+    /// pixels. While the native resize is in flight, window-size observation
+    /// pauses so the transient smaller logical rect is never saved.
+    fn commit_ui_scale(&mut self, ctx: &egui::Context) {
+        let Some(pending) = self.scale_resize else { return };
+        let wanted = self.ui_scale.factor();
+        if (ctx.zoom_factor() - wanted).abs() > 0.001 {
+            // First pass after the click still reports the outgoing zoom.
+            ctx.request_repaint();
+            return;
+        }
+        if pending.sent_at.is_none() {
+            // Min size is specified in effective egui points and converted by
+            // egui-winit with the new zoom, so the workspace floor stays the
+            // same size relative to the magnified interface.
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(vec2(
+                settings::MIN_WINDOW_SIZE[0],
+                settings::MIN_WINDOW_SIZE[1],
+            )));
+            if let Some([w, h]) = pending.target {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(vec2(w, h)));
+            }
+            if let Some(state) = self.scale_resize.as_mut() {
+                state.sent_at = Some(Instant::now());
+            }
+            // A zoom-out or maximized window has no size request to wait for.
+            if pending.target.is_none() {
+                self.scale_resize = None;
+            }
+            ctx.request_repaint();
+            return;
+        }
+        const ACK_TIMEOUT: Duration = Duration::from_millis(450);
+        let elapsed = pending.sent_at.map(|at| at.elapsed()).unwrap_or_default();
+        let reached = pending.target.is_some_and(|[tw, th]| {
+            ctx.input(|i| {
+                i.viewport()
+                    .inner_rect
+                    .is_some_and(|r| (r.width() - tw).abs() <= 2.0 && (r.height() - th).abs() <= 2.0)
+            })
+        });
+        if reached || elapsed >= ACK_TIMEOUT {
+            if pending.target.is_some() {
+                // The grow was anchored at the old top-left, which would push
+                // the bottom/right through the taskbar or off-screen. Center
+                // the larger outer frame inside the real work area.
+                self.recenter_magnified_window(ctx);
+            }
+            // Let the next lines observe the settled native rect. If the OS
+            // clamped tighter than requested, that real size becomes the new
+            // remembered workspace instead of the requested ideal.
+            self.scale_resize = None;
+            ctx.request_repaint();
+        } else {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        }
+    }
+
+    /// Bring a window enlarged on the primary display back inside the usable
+    /// area. A window on another monitor, or with no primary work-area metric,
+    /// is left exactly where the user put it.
+    fn recenter_magnified_window(&self, ctx: &egui::Context) {
+        let zoom = ctx.zoom_factor();
+        if zoom <= 1.0 {
+            return;
+        }
+        let Some(work_area) = platform::primary_work_area_native() else { return };
+        let (outer, monitor) = ctx.input(|i| {
+            let vp = i.viewport();
+            (vp.outer_rect, vp.monitor_size)
+        });
+        let (Some(outer), Some(monitor)) = (outer, monitor) else { return };
+        // On a secondary display outer.min is outside this primary monitor's
+        // [0, monitor_size) egui-point range; only reposition our own primary.
+        let on_primary = outer.min.x >= 0.0 && outer.min.y >= 0.0 && outer.min.x < monitor.x && outer.min.y < monitor.y;
+        if !on_primary {
+            return;
+        }
+        if let Some(pos) = centered_in_work_area(work_area, zoom, outer.size()) {
+            ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
+        }
     }
 
     /// Persist just the remembered size (used while editing a snapshot).
@@ -1282,7 +1488,15 @@ impl ConverterApp {
     /// resizing later never moves the window, and moving it never changes what
     /// is saved. The command is sent only once, before eframe shows the window.
     fn center_window_once(&mut self, ctx: &egui::Context) {
-        if !self.center_on_startup {
+        if self.center_on_startup == 0 {
+            return;
+        }
+        if self.center_on_startup > 1 {
+            // First pass still carries geometry measured with the window's
+            // creation zoom (1.0). Wait until winit reports it with the
+            // committed launch zoom before converting work-area units.
+            self.center_on_startup -= 1;
+            ctx.request_repaint();
             return;
         }
         let geometry = ctx.input(|i| {
@@ -1298,13 +1512,24 @@ impl ConverterApp {
                     ctx.request_repaint();
                     return;
                 };
-                if let Some(pos) = centered_outer_position(monitor, outer) {
+                let zoom = ctx.zoom_factor();
+                // Standard keeps its historical full-monitor centering.
+                // Enlarged interfaces are centered in the usable work area so
+                // the grown bottom edge never hides behind the taskbar.
+                let centered = if zoom > 1.0 {
+                    platform::primary_work_area_native()
+                        .and_then(|area| centered_in_work_area(area, zoom, outer))
+                        .or_else(|| centered_outer_position(monitor, outer))
+                } else {
+                    centered_outer_position(monitor, outer)
+                };
+                if let Some(pos) = centered {
                     ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
                 }
-                self.center_on_startup = false;
+                self.center_on_startup = 0;
             }
             // Never fight an OS start state such as minimized or maximized.
-            (_, _, true) => self.center_on_startup = false,
+            (_, _, true) => self.center_on_startup = 0,
         }
     }
 
@@ -3309,6 +3534,29 @@ impl ConverterApp {
                     ctx.request_repaint();
                 }
             }
+            Action::SetUiScale(scale) => {
+                if self.ui_scale == scale {
+                    return;
+                }
+                let old_factor = self.ui_scale.factor();
+                let new_factor = scale.factor();
+                let target = if new_factor > old_factor {
+                    self.magnification_target(ctx, old_factor, new_factor)
+                } else {
+                    None
+                };
+                self.ui_scale = scale;
+                ctx.set_zoom_factor(new_factor);
+                self.scale_resize = Some(PendingScaleResize { target, sent_at: None });
+                if self.editing.is_some() {
+                    // The sidebar holds a snapshot working copy; appearance is
+                    // an independent preference and only its key may change.
+                    let _ = settings::save_ui_scale_preference(scale);
+                } else {
+                    self.save_now();
+                }
+                ctx.request_repaint();
+            }
             Action::CopyLog => {
                 let text: String = self.log.iter().map(LogLine::plain).collect::<Vec<_>>().join("\n");
                 ctx.copy_text(text);
@@ -3790,9 +4038,15 @@ impl ConverterApp {
         let dt = ((now - self.last_frame) as f32).clamp(0.0, 0.25);
         self.last_frame = now;
         self.frame_dt = dt;
-        // Track the main window's normal inner size before handling a possible
-        // close later in this frame, so the latest resize is never lost.
-        self.observe_window_size(ctx);
+        // Commit any pending magnification geometry hand-off first. Only a
+        // settled window reports its normal inner size; transient frames while
+        // egui zoom and the native resize cross over must not be remembered.
+        self.commit_ui_scale(ctx);
+        if self.scale_resize.is_none() {
+            // Track the main window's normal inner size before handling a
+            // possible close later in this frame, so no resize is lost.
+            self.observe_window_size(ctx);
+        }
         // First native frame only: center the restored/default-size window.
         self.center_window_once(ctx);
         self.seg_anim.begin_frame();
@@ -5157,7 +5411,7 @@ mod task_ui_state_tests {
         assert_eq!(app.file_name_mode, FileNameMode::Original, "RandomSuffix is per-task draft too");
         assert!(app.custom_name.is_empty());
 
-        let record = settings::SettingsRecord { output_dir: "D:/out", concurrency: 1, language: "zh", theme: "light", window_size: None, notify_on_success: true, notify_volume: 75 };
+        let record = settings::SettingsRecord { output_dir: "D:/out", concurrency: 1, language: "zh", theme: "light", window_size: None, notify_on_success: true, notify_volume: 75, ui_scale: UiScale::Standard };
         let persisted = record.to_map();
         assert!(!persisted.contains_key("custom_name") && !persisted.contains_key("file_name_mode"));
     }
@@ -6211,6 +6465,73 @@ mod task_ui_state_tests {
             assert_eq!(centered_outer_position(bad, vec2(1296.0, 819.0)), None);
             assert_eq!(centered_outer_position(vec2(2560.0, 1440.0), bad), None);
         }
+    }
+
+    #[test]
+    fn magnified_presets_preserve_workspace_until_the_work_area_cap() {
+        // Work area of the 2560×1440 test display with its 48-point taskbar.
+        let work = Some([2560.0, 1392.0]);
+        let standard = [1913.0, 988.0];
+        // Large fits comfortably: its target is the same logical workspace at
+        // 1.25× the physical pixels.
+        let large = magnified_window_target(standard, work, 1.0, 1.25).unwrap();
+        assert!((large[0] - 1913.0).abs() < 0.001 && (large[1] - 988.0).abs() < 0.001);
+        // Extra Large wants 1.5× but is capped inside the work area minus
+        // frame/padding margins, never requesting a window behind the taskbar.
+        let xl = magnified_window_target(standard, work, 1.0, 1.5).unwrap();
+        let usable = [2560.0 - settings::WINDOW_GROWTH_SAFE_MARGINS[0], 1392.0 - settings::WINDOW_GROWTH_SAFE_MARGINS[1]];
+        assert_eq!(usable, [2528.0, 1328.0]);
+        assert!((xl[0] - usable[0] / 1.5).abs() < 0.001 && (xl[1] - usable[1] / 1.5).abs() < 0.001);
+        assert!(xl[0] * 1.5 <= 2528.0 && xl[1] * 1.5 <= 1328.0);
+        // A small window has room to grow by the full ratio, so its entire
+        // logical workspace survives both larger presets.
+        for new_factor in [1.25, 1.5] {
+            let target = magnified_window_target([1040.0, 660.0], work, 1.0, new_factor).unwrap();
+            assert!((target[0] - 1040.0).abs() < 0.001 && (target[1] - 660.0).abs() < 0.001);
+        }
+        // Reducing magnification never requests a shrink; a maximized-sized
+        // window already at the cap has nowhere useful to grow; malformed
+        // metrics are ignored rather than producing a NaN window size.
+        assert_eq!(magnified_window_target(standard, work, 1.25, 1.0), None);
+        assert_eq!(magnified_window_target(standard, work, 1.25, 1.25), None);
+        assert_eq!(magnified_window_target([2540.0, 1350.0], work, 1.0, 1.25), None);
+        for bad in [None, Some([0.0, 1392.0]), Some([f32::NAN, 1392.0]), Some([2560.0, f32::INFINITY])] {
+            assert_eq!(magnified_window_target(standard, bad, 1.0, 1.25), None);
+        }
+        assert_eq!(magnified_window_target([f32::NAN, 988.0], work, 1.0, 1.25), None);
+    }
+
+    #[test]
+    fn enlarged_windows_recenter_inside_the_work_area_not_behind_the_taskbar() {
+        // 2560×1392 work area. Viewport geometry is already in effective egui
+        // points: a 2530×1360 native outer frame at Extra Large reports as
+        // 1686.67×906.67 points, which is what the runtime passes here.
+        let work = [0.0, 0.0, 2560.0, 1392.0];
+        let outer = vec2(1686.6, 906.6);
+        let pos = centered_in_work_area(work, 1.5, outer).unwrap();
+        // Returned in effective egui points; multiplying by zoom gives native
+        // logical placement. Left/top margins remain, right and bottom fit.
+        assert_eq!(pos, pos2(10.0, 10.0));
+        let native = pos * 1.5;
+        assert!(native.x >= 0.0 && native.x + 2530.0 <= 2560.0, "horizontal fit: {native:?}");
+        assert!(native.y >= 0.0 && native.y + 1360.0 <= 1392.0, "vertical fit above taskbar: {native:?}");
+        // Large: a 2393×1267 native outer frame reports as 1914.4×1013.6
+        // points at 125% and sits centred with room on all sides.
+        let large = centered_in_work_area(work, 1.25, vec2(1914.4, 1013.6)).unwrap();
+        let native = large * 1.25;
+        assert_eq!(large, pos2(66.0, 50.0));
+        assert!(native.x >= 0.0 && native.x + 2393.0 <= 2560.0 && native.y >= 0.0 && native.y + 1267.0 <= 1392.0, "{native:?}");
+        // A top/left dock simply shifts the area origin; it stays honoured.
+        let shifted = centered_in_work_area([0.0, 48.0, 2560.0, 1344.0], 1.5, vec2(1680.0, 852.0)).unwrap();
+        assert_eq!(shifted, pos2(13.0, 54.0));
+        // Frames larger than the area pin to its origin rather than going negative.
+        assert_eq!(centered_in_work_area(work, 1.5, vec2(2000.0, 1000.0)), Some(pos2(0.0, 0.0)));
+        for bad_work in [[f32::NAN, 0.0, 2560.0, 1392.0], [0.0, 0.0, 0.0, 1392.0], [0.0, 0.0, 2560.0, -1.0]] {
+            assert_eq!(centered_in_work_area(bad_work, 1.5, outer), None);
+        }
+        assert_eq!(centered_in_work_area(work, 0.0, outer), None);
+        assert_eq!(centered_in_work_area(work, f32::INFINITY, outer), None);
+        assert_eq!(centered_in_work_area(work, 1.5, vec2(f32::NAN, 1360.0)), None);
     }
 
     #[test]
