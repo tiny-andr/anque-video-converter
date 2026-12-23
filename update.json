@@ -1,18 +1,18 @@
 {
   "schema": 1,
-  "version": "1.0.5",
+  "version": "1.1.0",
   "channel": "stable",
-  "published_at": "2026-12-21T19:12:12Z",
+  "published_at": "2026-12-23T03:45:30Z",
   "notes": {
-    "zh": "• 产品更名为 Anque Video Converter，仓库与可执行文件名同步更新。\n• 新增 H.264 / H.265 / AV1 / VP9 / Apple ProRes 多格式输出模板，默认 H.264 MP4，并加入编码器重新检测。\n• 新增标准 Windows 安装器；已安装用户仍可在应用内一键更新。",
-    "ja": "• 製品名を Anque Video Converter に変更し、リポジトリ名と実行ファイル名も更新しました。\n• H.264 / H.265 / AV1 / VP9 / Apple ProRes の出力テンプレートを追加し、既定を H.264 MP4 に変更。エンコーダーの再検出にも対応しました。\n• 標準 Windows インストーラーを追加しました。インストール済みのユーザーは引き続きアプリ内からワンクリックで更新できます。",
-    "en": "• Renamed to Anque Video Converter, with the repository and executable updated to match.\n• Added output templates for H.264, H.265, AV1, VP9 and Apple ProRes (H.264 MP4 is the new default), plus manual encoder re-detection.\n• Added a standard Windows installer; existing users can still update in one click from inside the app."
+    "zh": "• 新增仅复制视频流的高速分离导出、帧精确剪辑、音频提取、独立音轨、仅换封装与可选响度标准化。\n• 新增目标大小编码、多视频有序合并、自定义输出文件名，以及软字幕与统一样式的硬字幕烧录。\n• 新增任务成功通知与四档提示音音量；设置中提供标准 / 大 / 特大界面缩放，并优化字体层级、窗口居中与跨显示器拖动。\n• 资源管理器视频右键菜单新增带 Anque 图标的「使用 Anque Video Converter 打开」，多选视频会汇入同一窗口。\n• 安装包已内置 libmpv 预览运行库；从 1.0.5 应用内更新只替换主程序，若要使用新增的剪辑画面预览，请再运行 v1.1.0 安装包。",
+    "ja": "• Separate の映像ストリームをコピーする高速書き出し、フレーム単位のトリム、音声のみの抽出、独立した音声トラック、コンテナ変換のみ、任意のラウドネス正規化を追加しました。\n• 目標サイズ指定エンコード、複数動画の順序付き結合、カスタム出力名、ソフト字幕と統一スタイルのハード字幕焼き込みを追加しました。\n• タスク成功通知と 4 段階の通知音音量を追加しました。設定で UI 拡縮（標準／大／特大）を選べ、文字の階層、ウィンドウの中央配置、モニターをまたぐドラッグも改善しました。\n• エクスプローラーの動画右クリックメニューに Anque のアイコン付きで「使用 Anque Video Converter 打开」を追加し、複数選択した動画も同じウィンドウにまとめて開けるようになりました。\n• インストーラーに libmpv プレビュー ランタイムを同梱しました。1.0.5 からのアプリ内更新は実行ファイルだけを置き換えるため、新しいトリム プレビューを使うには v1.1.0 インストーラーを実行してください。",
+    "en": "• Fast video stream-copy exports for Separate, frame-exact trim ranges, audio-only extraction, separate audio tracks, remux-only output and optional loudness normalization.\n• Target-size encoding, ordered merge for multiple videos, custom output names, soft subtitles and unified hard-subtitle burn-in styling.\n• Task-success notifications with four chime volume levels; interface scale presets (Standard, Large, Extra Large), clearer typography hierarchy, centered windows and smoother dragging across monitors.\n• Explorer's video right-click menu now opens one or several selected videos in the same Anque window, with the Anque icon.\n• The installer now bundles the libmpv preview runtime. An in-app update from 1.0.5 replaces only the main executable; to use the new trim preview, run the v1.1.0 installer once."
   },
   "downloads": {
     "windows-x86_64": {
-      "url": "https://github.com/tiny-andr/anque-video-converter/releases/download/v1.0.5/anque_video_converter.exe",
-      "sha256": "4c4a79ccf861094bd9160027fbdc0bcb221bb84aa281733de92f4862677fff1b",
-      "size": 118383616
+      "url": "https://github.com/tiny-andr/anque-video-converter/releases/download/v1.1.0/anque_video_converter.exe",
+      "sha256": "083df4328b5a9d79ff9ad224a9fb9f76d7b342e0675e7323afaa0c56ded76650",
+      "size": 119304704
     }
   }
 }
