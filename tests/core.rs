@@ -564,10 +564,12 @@ fn settings_record_persists_only_long_lived_preferences() {
         language: "zh",
         theme: "dark",
         window_size: Some([1380.0, 810.0]),
+        notify_on_success: false,
+        notify_volume: 50,
     };
     let map = rec.to_map();
     let keys: HashSet<&str> = map.keys().map(|k| k.as_str()).collect();
-    assert_eq!(keys, HashSet::from(["output_dir", "concurrency", "language", "theme", "window_size"]));
+    assert_eq!(keys, HashSet::from(["output_dir", "concurrency", "language", "theme", "window_size", "notify_on_success", "notify_volume"]));
     for recipe in [
         "output_template", "encoder", "quality", "resolution", "file_name_mode", "prores_profile",
         "output_content", "audio_format", "remux_only", "loudness",
@@ -582,6 +584,43 @@ fn settings_record_persists_only_long_lived_preferences() {
     assert_eq!(restored.theme.as_deref(), Some("dark"));
     assert_eq!(restored.window_size, Some([1380.0, 810.0]), "the adjusted size is the only window geometry remembered");
     assert_eq!(map.get("window_position"), None, "startup centers instead of restoring an old position");
+    assert_eq!(map.get("notify_on_success"), Some(&json!(false)), "the notification switch is saved when explicitly turned off");
+    assert!(!restored.notify_on_success, "the opt-out survives relaunch");
+    assert_eq!(map.get("notify_volume"), Some(&json!(50)), "chosen chime volume is persisted in whole percent");
+    assert_eq!(restored.notify_volume, 50, "the chosen volume survives relaunch");
+}
+
+#[test]
+fn chime_volume_defaults_to_75_and_accepts_only_the_four_offered_steps() {
+    let fresh = SavedState::from_map(&serde_json::Map::new());
+    assert_eq!(fresh.notify_volume, 75, "requested product default");
+    for valid in [35u64, 50, 75, 100] {
+        let saved: Map<String, Value> = json!({"notify_volume": valid}).as_object().unwrap().clone();
+        assert_eq!(SavedState::from_map(&saved).notify_volume, valid as u8);
+    }
+    for junk in [json!(null), json!(0), json!(1), json!(34), json!(36), json!(51), json!(76), json!(99), json!(101), json!(150), json!(-35), json!(50.5), json!("50"), json!(true), json!([])] {
+        let saved: Map<String, Value> = json!({"notify_volume": junk}).as_object().unwrap().clone();
+        assert_eq!(SavedState::from_map(&saved).notify_volume, 75, "unsupported volume {junk} falls back to the 75% default");
+    }
+    // SettingsRecord also refuses to write an unoffered level.
+    let rec = SettingsRecord { output_dir: "E:/out", concurrency: 1, language: "en", theme: "dark", window_size: None, notify_on_success: true, notify_volume: 60 };
+    assert_eq!(rec.to_map().get("notify_volume"), Some(&json!(75)));
+}
+
+#[test]
+fn success_notification_preference_defaults_on_and_only_a_real_false_disables_it() {
+    let fresh = SavedState::from_map(&serde_json::Map::new());
+    assert!(fresh.notify_on_success, "success notifications are on by default for fresh installs");
+    let legacy: Map<String, Value> = json!({"language": "zh", "theme": "light"}).as_object().unwrap().clone();
+    assert!(SavedState::from_map(&legacy).notify_on_success, "existing configs without the key migrate to on");
+    let off: Map<String, Value> = json!({"notify_on_success": false}).as_object().unwrap().clone();
+    assert!(!SavedState::from_map(&off).notify_on_success);
+    let on: Map<String, Value> = json!({"notify_on_success": true}).as_object().unwrap().clone();
+    assert!(SavedState::from_map(&on).notify_on_success);
+    for junk in [json!(null), json!(0), json!(1), json!("false"), json!("off"), json!([]), json!({})] {
+        let saved: Map<String, Value> = json!({"notify_on_success": junk}).as_object().unwrap().clone();
+        assert!(SavedState::from_map(&saved).notify_on_success, "malformed {junk} must not silently disable notifications");
+    }
 }
 
 #[test]

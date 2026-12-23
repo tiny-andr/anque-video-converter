@@ -115,6 +115,25 @@ pub fn pencil(p: &Painter, r: Rect, color: Color32, w: f32) {
     }
 }
 
+/// Settings cog: a compact ring with eight rounded teeth and a centre pin.
+/// Uses the same medium stroke as the other header icons, scaled with the box.
+pub fn gear(p: &Painter, r: Rect, color: Color32, w: f32) {
+    let c = r.center();
+    let unit = r.width().min(r.height());
+    let stroke = Stroke::new(w, color);
+    // Ring and hub.
+    p.circle_stroke(c, unit * 0.255, stroke);
+    p.circle_filled(c, unit * 0.085, color);
+    // Eight short radial teeth, rotated so the silhouette reads as a cog even
+    // at 15 px. The taller strokes give the teeth a slightly heavier weight.
+    let tooth = Stroke::new(w * 1.35, color);
+    for i in 0..8 {
+        let angle = std::f32::consts::TAU * i as f32 / 8.0 + std::f32::consts::FRAC_PI_8;
+        let dir = Vec2::angled(angle);
+        p.line_segment([c + dir * unit * 0.285, c + dir * unit * 0.455], tooth);
+    }
+}
+
 pub fn check(p: &Painter, r: Rect, color: Color32, w: f32) {
     let pts = [at(r, 0.18, 0.54), at(r, 0.41, 0.76), at(r, 0.84, 0.25)];
     for pair in pts.windows(2) {

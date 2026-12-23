@@ -242,6 +242,32 @@ strings! {
     "output_missing_hint" => { en: "Folder not found — it will be created when conversion starts.", zh: "目录尚不存在 —— 开始转换时会自动创建。", ja: "フォルダがありません —— 変換開始時に作成します。" },
     "output_naming_note" => { en: "Originals are never changed or deleted.", zh: "原文件永远不会被修改或删除。", ja: "元のファイルは変更も削除もされません。" },
     "show_log" => { en: "Show log", zh: "显示日志", ja: "ログを表示" },
+    // ------------------------------------------------------------ settings & success notifications
+    "settings_title" => { en: "Settings", zh: "设置", ja: "設定" },
+    "tip_settings" => { en: "Open settings", zh: "打开设置", ja: "設定を開く" },
+    "settings_notify_success" => { en: "Notify me when a task succeeds", zh: "打开任务执行成功的通知", ja: "タスク成功時に通知する" },
+    "tip_notify_success" => {
+        en: "Show a system notification and play a completion chime when a task succeeds",
+        zh: "任务执行成功后发送系统通知并播放提示音",
+        ja: "タスク成功時にシステム通知を表示し、完了音を鳴らします"
+    },
+    "settings_notify_volume" => { en: "Chime volume", zh: "提示音音量", ja: "通知音の音量" },
+    "tip_notify_volume" => {
+        en: "Volume of the bundled completion chime, default 75%. Selecting a level plays it once at that volume.",
+        zh: "完成提示音的音量，默认 75%；调节时会按所选音量试听一次。",
+        ja: "完了通知音の音量です。既定は 75%。選ぶとその音量で一度試聴できます。"
+    },
+    "settings_notify_success_desc" => {
+        en: "System notice + completion chime. Off means silent.",
+        zh: "发送系统通知并播放完成提示音；关闭后不提醒。",
+        ja: "システム通知と完了音を鳴らします。オフで無効。"
+    },
+    "notify_success_title" => { en: "Conversion complete", zh: "转换成功", ja: "変換完了" },
+    "notify_success_body" => {
+        en: "Task completed successfully · {done} file(s) saved.",
+        zh: "任务执行成功 · 已输出 {done} 个文件。",
+        ja: "タスクが正常に完了 · {done} 件のファイルを書き出しました。"
+    },
     "log_window_title" => { en: "Conversion log — Anque Video Converter", zh: "转换日志 — Anque Video Converter", ja: "変換ログ — Anque Video Converter" },
     "log_window_focus_tip" => { en: "Log window is open — click to bring it to the front", zh: "日志窗口已打开，点击切换到日志窗口", ja: "ログウィンドウは開いています。クリックで前面に表示" },
     "copy_log" => { en: "Copy all logs", zh: "复制全部日志", ja: "ログをすべてコピー" },

@@ -17,6 +17,7 @@ pub mod i18n;
 pub mod icons;
 pub mod merge;
 pub mod naming;
+pub mod notifications;
 pub mod p0;
 pub mod presets;
 pub mod preview;

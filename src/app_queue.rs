@@ -40,6 +40,7 @@ fn had_modal_overlay(app: &ConverterApp) -> bool {
         || app.subtitle_dialog.is_some()
         || app.close_dialog
         || app.discard_edit_dialog
+        || app.settings_dialog
         || app.is_updating()
 }
 

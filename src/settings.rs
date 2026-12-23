@@ -94,6 +94,16 @@ pub fn saved_int(settings: &Map<String, Value>, key: &str, fallback: i64, low: i
     value.unwrap_or(fallback).clamp(low, high)
 }
 
+/// A saved boolean preference; missing, malformed or wrong-typed values use
+/// the product default. Only real JSON booleans count, so a typo such as
+/// `"false"` cannot accidentally disable a notification the user expects on.
+pub fn saved_bool(settings: &Map<String, Value>, key: &str, fallback: bool) -> bool {
+    match settings.get(key) {
+        Some(Value::Bool(value)) => *value,
+        _ => fallback,
+    }
+}
+
 /// A saved directory, kept only if it still exists.
 pub fn saved_path(settings: &Map<String, Value>, key: &str) -> String {
     match settings.get(key) {
@@ -116,6 +126,31 @@ pub fn saved_string(settings: &Map<String, Value>, key: &str, choices: &[&str]) 
 pub const MIN_WINDOW_SIZE: [f32; 2] = [1040.0, 660.0];
 pub const MAX_WINDOW_SIDE: f32 = 32_768.0;
 pub const WINDOW_SIZE_KEY: &str = "window_size";
+/// Long-lived preference: show a desktop notification and play the bundled
+/// completion chime when a task succeeds. Absent in older settings files and
+/// enabled by default.
+pub const NOTIFY_ON_SUCCESS_KEY: &str = "notify_on_success";
+/// Completion-chime volume in whole percent. Only the four offered steps are
+/// valid; missing or malformed settings use the product default (75%).
+pub const NOTIFY_VOLUME_KEY: &str = "notify_volume";
+pub const DEFAULT_NOTIFY_VOLUME: u8 = crate::notifications::DEFAULT_VOLUME;
+
+fn notify_volume_value(percent: u8) -> u8 {
+    if crate::notifications::VOLUME_STEPS.contains(&percent) {
+        percent
+    } else {
+        DEFAULT_NOTIFY_VOLUME
+    }
+}
+
+pub fn saved_notify_volume(settings: &Map<String, Value>) -> u8 {
+    settings
+        .get(NOTIFY_VOLUME_KEY)
+        .and_then(Value::as_u64)
+        .filter(|v| u8::try_from(*v).map(|p| crate::notifications::VOLUME_STEPS.contains(&p)).unwrap_or(false))
+        .map(|v| v as u8)
+        .unwrap_or(DEFAULT_NOTIFY_VOLUME)
+}
 
 /// Validate and round a window inner size in logical points. Position is
 /// deliberately not part of the preference: startup always centers the window.
@@ -150,9 +185,11 @@ pub fn saved_window_size(settings: &Map<String, Value>) -> Option<[f32; 2]> {
 /// Everything the settings file can restore, already validated.
 ///
 /// Only long-lived app preferences are remembered: where finished files go,
-/// how many files may encode at once, the UI language/theme and the last
-/// observed normal window size (never its position, and never a maximized,
-/// minimized or fullscreen geometry). Everything that describes what a conversion produces —
+/// how many files may encode at once, the UI language/theme, whether a
+/// successful task shows a notification and plays the completion chime, the
+/// chime volume (35/50/75/100%, default 75%), and the last observed normal
+/// window size (never its position, and never a maximized, minimized or
+/// fullscreen geometry). Everything that describes what a conversion produces —
 /// task kind, output content, audio format, remux switch, loudness, output
 /// template, encoder, quality, resolution, ProRes profile and filename mode —
 /// belongs to a task snapshot and starts fresh on every launch.
@@ -165,6 +202,11 @@ pub struct SavedState {
     /// Last normal main-window inner size in logical points. Startup requests
     /// this size again and centers the window instead of restoring its old x/y.
     pub window_size: Option<[f32; 2]>,
+    /// Success notifications (system notice + completion chime). Defaults on;
+    /// only an explicit saved `false` turns them off.
+    pub notify_on_success: bool,
+    /// Completion-chime loudness: one of 35, 50, 75 or 100. Defaults to 75%.
+    pub notify_volume: u8,
 }
 
 impl SavedState {
@@ -176,6 +218,8 @@ impl SavedState {
             language: saved_string(settings, "language", &["zh", "ja", "en"]),
             theme: saved_string(settings, "theme", &["dark", "light"]),
             window_size: saved_window_size(settings),
+            notify_on_success: saved_bool(settings, NOTIFY_ON_SUCCESS_KEY, true),
+            notify_volume: saved_notify_volume(settings),
         }
     }
 
@@ -195,6 +239,8 @@ pub struct SettingsRecord<'a> {
     pub language: &'a str,
     pub theme: &'a str,
     pub window_size: Option<[f32; 2]>,
+    pub notify_on_success: bool,
+    pub notify_volume: u8,
 }
 
 impl SettingsRecord<'_> {
@@ -204,6 +250,8 @@ impl SettingsRecord<'_> {
         map.insert("concurrency".into(), Value::from(self.concurrency));
         map.insert("language".into(), Value::String(self.language.to_string()));
         map.insert("theme".into(), Value::String(self.theme.to_string()));
+        map.insert(NOTIFY_ON_SUCCESS_KEY.into(), Value::Bool(self.notify_on_success));
+        map.insert(NOTIFY_VOLUME_KEY.into(), Value::from(notify_volume_value(self.notify_volume)));
         if let Some(size) = self.window_size.and_then(|s| normalize_window_size(s[0], s[1])) {
             map.insert(WINDOW_SIZE_KEY.into(), window_size_value(size));
         }
@@ -228,5 +276,28 @@ pub fn save_window_size_preference(size: [f32; 2]) -> bool {
     let Some(path) = settings_path() else { return false };
     let mut map = load_settings(&path);
     map.insert(WINDOW_SIZE_KEY.into(), window_size_value(size));
+    save_settings(&map, &path)
+}
+
+/// Update only the success-notification preference. Like the window-size
+/// helper this is safe while editing a task snapshot, when the rest of the
+/// sidebar belongs to the working copy and must not leak into settings.
+pub fn save_notify_on_success_preference(enabled: bool) -> bool {
+    let Some(path) = settings_path() else { return false };
+    let mut map = load_settings(&path);
+    map.insert(NOTIFY_ON_SUCCESS_KEY.into(), Value::Bool(enabled));
+    save_settings(&map, &path)
+}
+
+/// Update only the completion-chime volume (35/50/75/100). Invalid values are
+/// ignored rather than written; safe while editing a snapshot for the same
+/// reason as the other notification preference.
+pub fn save_notify_volume_preference(percent: u8) -> bool {
+    if !crate::notifications::VOLUME_STEPS.contains(&percent) {
+        return false;
+    }
+    let Some(path) = settings_path() else { return false };
+    let mut map = load_settings(&path);
+    map.insert(NOTIFY_VOLUME_KEY.into(), Value::from(percent));
     save_settings(&map, &path)
 }

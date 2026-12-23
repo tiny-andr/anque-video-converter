@@ -32,7 +32,7 @@ use crate::task_model::{
 };
 use crate::worker::{BatchControl, BatchJob, FailKind, FileOutcome, WorkerEvent};
 use crate::target_size::{self, TargetSizeInputError};
-use crate::{explorer, ffmpeg, icons, naming, progress, settings, worker};
+use crate::{explorer, ffmpeg, icons, naming, notifications, progress, settings, worker};
 
 const HEADER_H: f32 = 62.0;
 /// Footer: 84 px transport/readout row + 28 px lifecycle status strip.
@@ -446,6 +446,8 @@ struct SegmentAnimations {
     file_name: SlideAnim,
     language: SlideAnim,
     loudness: SlideAnim,
+    notifications: SlideAnim,
+    notification_volume: SlideAnim,
 }
 
 impl SegmentAnimations {
@@ -466,6 +468,8 @@ impl SegmentAnimations {
             &mut self.file_name,
             &mut self.language,
             &mut self.loudness,
+            &mut self.notifications,
+            &mut self.notification_volume,
         ] {
             a.moving = false;
         }
@@ -483,6 +487,8 @@ impl SegmentAnimations {
             self.file_name,
             self.language,
             self.loudness,
+            self.notifications,
+            self.notification_volume,
         ]
         .iter()
         .any(|a| a.moving)
@@ -591,6 +597,13 @@ enum Action {
     SetLang(Lang),
     /// Open the log window, or raise/focus it when it is already open.
     ShowLog,
+    /// Open the small settings dialog from the header.
+    ShowSettings,
+    CloseSettings,
+    /// Persisted preference for the system notice + bundled completion chime.
+    SetNotifyOnSuccess(bool),
+    /// Persisted chime loudness, one of 35 / 50 / 75 / 100.
+    SetNotifyVolume(u8),
     CopyLog,
     ClearLog,
     DismissNotice,
@@ -671,6 +684,7 @@ enum Icon {
     Copy,
     Refresh,
     Pencil,
+    Gear,
 }
 
 impl Icon {
@@ -687,6 +701,7 @@ impl Icon {
             Icon::Copy => icons::copy(p, rect, color, w),
             Icon::Refresh => icons::refresh(p, rect, color, w),
             Icon::Pencil => icons::pencil(p, rect, color, w),
+            Icon::Gear => icons::gear(p, rect, color, w),
         }
     }
 }
@@ -771,6 +786,24 @@ pub struct ConverterApp {
 
     output_text: String,
     concurrency: i64,
+    /// User preference, on by default and persisted across launches: after a
+    /// task finishes with every file published, show a desktop notification
+    /// and play the bundled completion chime. Failures and cancellation never
+    /// use the success notification.
+    notify_on_success: bool,
+    /// Completion-chime volume percent: always one of 35, 50, 75 or 100.
+    notify_volume: u8,
+    /// Whether the compact settings dialog opened from the header is visible.
+    settings_dialog: bool,
+    /// Desktop success-notification sink (title, body, volume percent).
+    /// Injectable so unit tests can assert exactly when it fires without
+    /// showing toasts or playing audio.
+    notify_success: fn(&str, &str, u8) -> bool,
+    /// Plays one audible preview at the newly selected chime volume. Separate
+    /// from the success sink so unit tests can observe volume changes without
+    /// producing sound, and so changing volume previews even while the master
+    /// success-notification switch is off.
+    play_sound_preview: fn(u8) -> bool,
     quality: Quality,
     /// Target-size mode (session draft only, frozen into tasks on enqueue).
     /// `Some` means the editable size field has been changed and video is
@@ -1015,6 +1048,11 @@ impl ConverterApp {
             pal: theme::palette(th),
             output_text: saved.output_dir.clone(),
             concurrency: saved.concurrency,
+            notify_on_success: saved.notify_on_success,
+            notify_volume: notifications::normalize_volume(saved.notify_volume),
+            settings_dialog: false,
+            notify_success: notifications::notify_task_success,
+            play_sound_preview: notifications::play_completion_sound,
             // Every launch opens a fresh task draft with product defaults.
             // Recipe choices only live on this session's draft and snapshots.
             quality: Quality::DEFAULT,
@@ -1156,11 +1194,38 @@ impl ConverterApp {
             language: self.lang.key(),
             theme: self.theme.key(),
             window_size: self.window_size,
+            notify_on_success: self.notify_on_success,
+            notify_volume: self.notify_volume,
         };
         if settings::save_current(&rec) {
             self.saved_window_size = self.window_size;
         }
         self.output_dirty_at = None;
+    }
+
+    /// Apply a user-selected chime volume. Only the four offered steps can be
+    /// chosen; choosing the already-active level is not an adjustment and stays
+    /// silent. A real change updates the preference, then plays exactly one
+    /// preview at that level even if the master success-notification switch is
+    /// off. `persist` is false only for deterministic unit tests of the state
+    /// transition and preview callback.
+    fn set_notify_volume(&mut self, percent: u8, persist: bool) -> bool {
+        if !notifications::VOLUME_STEPS.contains(&percent) || self.notify_volume == percent {
+            return false;
+        }
+        self.notify_volume = percent;
+        if persist {
+            if self.editing.is_some() {
+                // Snapshot working copy is not a settings draft; touch only
+                // this independent preference on disk.
+                let _ = settings::save_notify_volume_preference(percent);
+            } else {
+                self.save_now();
+            }
+        }
+        let play_preview = self.play_sound_preview;
+        let _ = play_preview(percent);
+        true
     }
 
     /// Persist just the remembered size (used while editing a snapshot).
@@ -2174,6 +2239,18 @@ impl ConverterApp {
                 })
                 .unwrap_or((0, 0));
             self.tasks.mark_completed(task_id, done, failed);
+            // One user-facing success notice per task, never per file and
+            // never for a stopped, failed or partially failed task. The
+            // preference is checked at completion time so turning it off in
+            // Settings immediately silences later tasks. The sink is
+            // injectable for deterministic tests; production plays the
+            // bundled completion chime and shows a native desktop notice.
+            if done > 0 && failed == 0 && !stopped && self.notify_on_success {
+                let title = self.t("notify_success_title").to_string();
+                let body = tf(self.lang, "notify_success_body", &[("done", &done.to_string())]);
+                let notify = self.notify_success;
+                let _ = notify(&title, &body, self.notify_volume);
+            }
         }
     }
 
@@ -3205,6 +3282,33 @@ impl ConverterApp {
                 }
                 ctx.request_repaint();
             }
+            Action::ShowSettings => {
+                self.settings_dialog = true;
+                ctx.request_repaint();
+            }
+            Action::CloseSettings => {
+                self.settings_dialog = false;
+                ctx.request_repaint();
+            }
+            Action::SetNotifyOnSuccess(enabled) => {
+                if self.notify_on_success == enabled {
+                    return;
+                }
+                self.notify_on_success = enabled;
+                if self.editing.is_some() {
+                    // The sidebar is a snapshot working copy right now; update
+                    // only this independent preference on disk.
+                    let _ = settings::save_notify_on_success_preference(enabled);
+                } else {
+                    self.save_now();
+                }
+                ctx.request_repaint();
+            }
+            Action::SetNotifyVolume(percent) => {
+                if self.set_notify_volume(percent, true) {
+                    ctx.request_repaint();
+                }
+            }
             Action::CopyLog => {
                 let text: String = self.log.iter().map(LogLine::plain).collect::<Vec<_>>().join("\n");
                 ctx.copy_text(text);
@@ -3813,6 +3917,7 @@ impl ConverterApp {
             || self.subtitle_dialog.is_some()
             || self.close_dialog
             || self.discard_edit_dialog
+            || self.settings_dialog
             || self.is_updating();
 
         // Files dropped onto the window. OS drop events bypass widget hit-testing,
@@ -3894,6 +3999,9 @@ impl ConverterApp {
         }
         if self.discard_edit_dialog {
             self.draw_discard_edit_dialog(ctx);
+        }
+        if self.settings_dialog {
+            self.draw_settings_dialog(ctx);
         }
         self.draw_update_dialogs(ctx);
         self.draw_p0_dialogs(ui, ctx, gl);
@@ -4066,6 +4174,48 @@ impl ConverterApp {
             if r.clicked() || key_click {
                 actions.push(Action::SetLang(*l));
             }
+        }
+
+        // Settings button. Same tonal pill as Show log, placed immediately to
+        // its right (the header is laid out from the right edge inward, so it
+        // is drawn before the log button). Active/open uses the same accent
+        // tint as an open log window.
+        let settings_open = self.settings_dialog;
+        let settings_label = tr(lang, "settings_title");
+        let settings_font = theme::font_semibold(12.5);
+        let sw = self.measure_button(ui, settings_label, Some(Icon::Gear), settings_font.clone(), 11.0);
+        let settings_rect = Rect::from_center_size(pos2(x - sw / 2.0, cy), vec2(sw, 32.0));
+        x -= sw + 8.0;
+        let sr = ui
+            .interact(settings_rect, Id::new("btn_settings"), Sense::click())
+            .on_hover_cursor(CursorIcon::PointingHand);
+        let skey = sr.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space));
+        let shov = sr.hovered();
+        let (sfill, sstroke, sfg) = if settings_open {
+            (p.accent_tint, Stroke::new(1.0, p.accent_border), p.accent_text)
+        } else if shov {
+            (p.raised_hover, Stroke::new(1.0, p.line_strong), p.text)
+        } else {
+            (p.raised, Stroke::new(1.0, p.line), p.muted)
+        };
+        painter.rect_filled(settings_rect, CornerRadius::same(9), sfill);
+        painter.rect_stroke(settings_rect, CornerRadius::same(9), sstroke, StrokeKind::Inside);
+        if sr.has_focus() {
+            painter.rect_stroke(settings_rect.expand(2.0), CornerRadius::same(11), Stroke::new(1.5, p.accent), StrokeKind::Inside);
+        }
+        let stw = painter.layout_no_wrap(settings_label.to_string(), settings_font.clone(), sfg).size().x;
+        let total_w = 15.0 + 7.0 + stw;
+        let start_x = settings_rect.center().x - total_w / 2.0;
+        icons::gear(
+            &painter,
+            Rect::from_min_size(pos2(start_x, settings_rect.center().y - 7.5), Vec2::splat(15.0)),
+            sfg,
+            1.55,
+        );
+        painter.text(pos2(start_x + 22.0, settings_rect.center().y), Align2::LEFT_CENTER, settings_label, settings_font, sfg);
+        let sr = sr.on_hover_text(tr(lang, "tip_settings"));
+        if sr.clicked() || skey {
+            actions.push(Action::ShowSettings);
         }
 
         // Log window button. It always opens or raises the separate native log
@@ -4781,6 +4931,37 @@ mod task_ui_state_tests {
 
     static OPENED_FOLDERS: Mutex<Vec<String>> = Mutex::new(Vec::new());
     static REVEALED_FILES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    static SUCCESS_NOTICES: Mutex<Vec<(String, String, u8)>> = Mutex::new(Vec::new());
+
+    /// Default sink for unrelated state tests: never show real OS notices or
+    /// touch the shared recorder another test may be asserting.
+    fn ignore_success_notice(_title: &str, _body: &str, _volume: u8) -> bool {
+        false
+    }
+
+    fn record_success_notice(title: &str, body: &str, volume: u8) -> bool {
+        SUCCESS_NOTICES.lock().unwrap().push((title.to_string(), body.to_string(), volume));
+        true
+    }
+
+    fn success_notices() -> Vec<(String, String, u8)> {
+        SUCCESS_NOTICES.lock().unwrap().clone()
+    }
+
+    static VOLUME_PREVIEWS: Mutex<Vec<u8>> = Mutex::new(Vec::new());
+
+    fn ignore_sound_preview(_volume: u8) -> bool {
+        false
+    }
+
+    fn record_sound_preview(volume: u8) -> bool {
+        VOLUME_PREVIEWS.lock().unwrap().push(volume);
+        true
+    }
+
+    fn volume_previews() -> Vec<u8> {
+        VOLUME_PREVIEWS.lock().unwrap().clone()
+    }
 
     fn record_opened_folder(path: &str) {
         OPENED_FOLDERS.lock().unwrap().push(path.to_string());
@@ -4815,6 +4996,8 @@ mod task_ui_state_tests {
         app.selected_backend = Some("h264_cpu");
         app.output_text = "H:/anque-task-tests/out".to_string();
         app.reveal_result = record_revealed_file;
+        app.notify_success = ignore_success_notice;
+        app.play_sound_preview = ignore_sound_preview;
         app
     }
 
@@ -4974,7 +5157,7 @@ mod task_ui_state_tests {
         assert_eq!(app.file_name_mode, FileNameMode::Original, "RandomSuffix is per-task draft too");
         assert!(app.custom_name.is_empty());
 
-        let record = settings::SettingsRecord { output_dir: "D:/out", concurrency: 1, language: "zh", theme: "light", window_size: None };
+        let record = settings::SettingsRecord { output_dir: "D:/out", concurrency: 1, language: "zh", theme: "light", window_size: None, notify_on_success: true, notify_volume: 75 };
         let persisted = record.to_map();
         assert!(!persisted.contains_key("custom_name") && !persisted.contains_key("file_name_mode"));
     }
@@ -5423,6 +5606,120 @@ mod task_ui_state_tests {
         assert_eq!(app.task_error_open, Some(id));
         app.apply_action(Action::ToggleTaskError(id), &ctx);
         assert_eq!(app.task_error_open, None);
+    }
+
+    #[test]
+    fn changing_chime_volume_previews_exactly_once_at_the_new_level() {
+        let mut app = test_app();
+        app.play_sound_preview = record_sound_preview;
+        VOLUME_PREVIEWS.lock().unwrap().clear();
+        assert_eq!(app.notify_volume, 75, "default volume before any choice");
+        assert!(volume_previews().is_empty(), "launch/default never plays a preview");
+
+        // Each real change previews once at exactly that volume, even with
+        // the success-notification master switch off.
+        app.notify_on_success = false;
+        for (percent, expected) in [(35u8, vec![35u8]), (50, vec![35, 50]), (100, vec![35, 50, 100]), (75, vec![35, 50, 100, 75])] {
+            assert!(app.set_notify_volume(percent, false));
+            assert_eq!(app.notify_volume, percent);
+            assert_eq!(volume_previews(), expected, "one preview at the newly selected {percent}%");
+        }
+        // Clicking the already-active level or an invalid value is not an adjustment.
+        assert!(!app.set_notify_volume(75, false));
+        for invalid in [0u8, 25, 60, 101, 255] {
+            assert!(!app.set_notify_volume(invalid, false));
+            assert_eq!(app.notify_volume, 75, "invalid level is ignored");
+        }
+        assert_eq!(volume_previews(), vec![35, 50, 100, 75], "no duplicate preview on same or invalid selection");
+        VOLUME_PREVIEWS.lock().unwrap().clear();
+    }
+
+    #[test]
+    fn success_notification_is_on_by_default_fires_once_per_successful_task_and_respects_opt_out() {
+        let mut app = test_app();
+        app.notify_success = record_success_notice;
+        SUCCESS_NOTICES.lock().unwrap().clear();
+        assert!(app.notify_on_success, "fresh installs notify on task success by default");
+        assert_eq!(app.notify_volume, 75, "fresh installs default the completion chime to 75%");
+        assert_eq!(app.settings_dialog, false);
+        let ctx = egui::Context::default();
+        app.apply_action(Action::ShowSettings, &ctx);
+        assert!(app.settings_dialog && had_modal_overlay(&app), "settings opens as a modal");
+        app.apply_action(Action::CloseSettings, &ctx);
+        assert!(!app.settings_dialog && !had_modal_overlay(&app));
+
+        // One task containing two files that both publish => exactly one
+        // notification for the task, reporting the successful file count.
+        push_draft(&mut app, "H:/src/notice-a.mp4");
+        push_draft(&mut app, "H:/src/notice-b.mp4");
+        app.enqueue_draft_task();
+        let first = app.tasks.tasks()[0].id;
+        let inputs: Vec<u64> = app.tasks.tasks()[0].inputs.iter().map(|i| i.id).collect();
+        app.active_items = inputs
+            .iter()
+            .map(|id| {
+                let mut f = FileItem::from_path(*id, format!("H:/src/notice-{id}.mp4"));
+                f.status = RowStatus::Done { final_path: format!("H:/out/notice-{id}.mp4") };
+                f
+            })
+            .collect();
+        app.archive_active_task(first, false);
+        let notices = success_notices();
+        assert_eq!(notices.len(), 1, "one notice per successful task, not per output file");
+        assert_eq!(notices[0].0, "Conversion complete");
+        assert!(notices[0].1.contains("2 file(s)"), "body reports both published files: {}", notices[0].1);
+        assert_eq!(notices[0].2, 75, "the default 75% volume is forwarded to the sound sink");
+        assert_eq!(app.tasks.get(first).unwrap().state, TaskState::Completed { done: 2, failed: 0 });
+
+        // Preference off: a successful task still completes normally but is silent.
+        app.notify_on_success = false;
+        push_draft(&mut app, "H:/src/notice-c.mp4");
+        app.enqueue_draft_task();
+        let second = app.tasks.tasks().last().unwrap().id;
+        let input = app.tasks.tasks().last().unwrap().inputs[0].id;
+        let mut ok = FileItem::from_path(input, "H:/src/notice-c.mp4".to_string());
+        ok.status = RowStatus::Done { final_path: "H:/out/notice-c.mp4".into() };
+        app.active_items = vec![ok];
+        app.archive_active_task(second, false);
+        assert_eq!(success_notices().len(), 1, "turning the switch off silences success notifications");
+        assert_eq!(app.tasks.get(second).unwrap().state, TaskState::Completed { done: 1, failed: 0 });
+
+        // Even with notifications enabled again, partial failure, total
+        // failure and a user stop are not "task succeeded" events.
+        app.notify_on_success = true;
+        for (suffix, states, stopped) in [
+            ("partial", vec![true, false], false),
+            ("failed", vec![false], false),
+            ("stopped", vec![true], true),
+        ] {
+            push_draft(&mut app, &format!("H:/src/notice-{suffix}-a.mp4"));
+            if states.len() == 2 {
+                push_draft(&mut app, &format!("H:/src/notice-{suffix}-b.mp4"));
+            }
+            app.enqueue_draft_task();
+            let task = app.tasks.tasks().last().unwrap();
+            let id = task.id;
+            let ids: Vec<u64> = task.inputs.iter().map(|i| i.id).collect();
+            app.active_items = ids
+                .iter()
+                .zip(states.iter())
+                .map(|(input, good)| {
+                    let mut f = FileItem::from_path(*input, format!("H:/src/{suffix}.mp4"));
+                    f.status = if *good {
+                        RowStatus::Done { final_path: format!("H:/out/{suffix}.mp4") }
+                    } else {
+                        RowStatus::Failed { detail: "simulated failure".into(), reason: None }
+                    };
+                    f
+                })
+                .collect();
+            if stopped {
+                app.tasks.set_state(id, TaskState::Running);
+            }
+            app.archive_active_task(id, stopped);
+            assert_eq!(success_notices().len(), 1, "{suffix} completion must not play the success notice/sound");
+        }
+        SUCCESS_NOTICES.lock().unwrap().clear();
     }
 
     #[test]
@@ -6045,6 +6342,7 @@ include!("app_update.rs");
 
 include!("app_p0.rs");
 include!("app_merge.rs");
+include!("app_settings.rs");
 
 impl eframe::App for ConverterApp {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {

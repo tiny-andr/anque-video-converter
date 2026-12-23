@@ -510,6 +510,8 @@ pub struct HeadlessSession {
     concurrency: i64,
     language: Lang,
     theme: ThemeKind,
+    notify_on_success: bool,
+    notify_volume: u8,
     output_content: OutputContent,
     audio_format: AudioFormat,
     remux_only: bool,
@@ -563,6 +565,8 @@ impl HeadlessSession {
             concurrency: saved.concurrency,
             language,
             theme,
+            notify_on_success: saved.notify_on_success,
+            notify_volume: saved.notify_volume,
             output_content: OutputContent::DEFAULT,
             audio_format: AudioFormat::DEFAULT,
             remux_only: false,
@@ -602,6 +606,8 @@ impl HeadlessSession {
             // Headless test sessions have no native window; this also keeps
             // the API settings schema focused on recipe/preferences it owns.
             window_size: None,
+            notify_on_success: self.notify_on_success,
+            notify_volume: self.notify_volume,
         };
         let map = rec.to_map();
         let _ = settings::save_settings(&map, &self.config_path);

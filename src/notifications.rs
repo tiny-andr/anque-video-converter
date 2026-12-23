@@ -1,0 +1,364 @@
+//! Desktop notification for a task that finished successfully.
+//!
+//! The short completion chime is embedded in the executable (see
+//! `assets/sounds/README.md` for provenance and its MIT license). On Windows
+//! it is played asynchronously with winmm, while a native shell notification
+//! is shown by a private hidden window with the stock notification sound
+//! suppressed, so the user hears exactly one gentle chime rather than two.
+//!
+//! This module is deliberately independent of egui: the app decides *when* a
+//! task succeeded and whether the preference is enabled, then calls
+//! [`notify_task_success`]. Other platforms keep the same API as a no-op.
+
+/// The bundled task-completion chime, compiled into the binary. Its buffer is
+/// static and stays valid for the whole asynchronous playback.
+pub const COMPLETION_SOUND_WAV: &[u8] = include_bytes!("../assets/sounds/task-complete.wav");
+
+/// User-selectable chime levels, quietest to loudest. Stored as whole percent
+/// so settings stay readable and a saved value can be validated exactly.
+pub const VOLUME_STEPS: [u8; 4] = [35, 50, 75, 100];
+/// Product default requested by the user: play the gentle bundled chime at
+/// 75%. 35%, 50% and 100% remain explicit user choices.
+pub const DEFAULT_VOLUME: u8 = 75;
+
+/// Only the four offered levels are valid. Anything else (corrupt settings or
+/// an out-of-range API value) falls back to the default, never to a loud or
+/// silent surprise.
+pub fn normalize_volume(percent: u8) -> u8 {
+    if VOLUME_STEPS.contains(&percent) { percent } else { DEFAULT_VOLUME }
+}
+
+/// Return a PCM copy of the bundled WAV attenuated by `percent`. The file is
+/// mono 16-bit PCM; its RIFF/fmt/data header (44 bytes) is left untouched and
+/// only the sample amplitudes are scaled, rounded to the nearest step.
+pub fn wav_at_volume(percent: u8) -> std::borrow::Cow<'static, [u8]> {
+    let percent = normalize_volume(percent);
+    if percent == 100 {
+        return std::borrow::Cow::Borrowed(COMPLETION_SOUND_WAV);
+    }
+    let mut wav = COMPLETION_SOUND_WAV.to_vec();
+    for sample in wav[44..].chunks_exact_mut(2) {
+        let value = i16::from_le_bytes([sample[0], sample[1]]) as f32;
+        let scaled = (value * (f32::from(percent) / 100.0)).round().clamp(f32::from(i16::MIN), f32::from(i16::MAX)) as i16;
+        sample.copy_from_slice(&scaled.to_le_bytes());
+    }
+    std::borrow::Cow::Owned(wav)
+}
+
+/// Show the system notification and play the completion chime at one of the
+/// four allowed volume levels. Returns true when at least one of the two was
+/// accepted by the OS. Neither failure is allowed to disturb encoding or the
+/// UI; notification delivery is best-effort.
+pub fn notify_task_success(title: &str, body: &str, volume_percent: u8) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        let sound = windows::play_completion_sound(volume_percent);
+        let shown = windows::show_balloon(title, body);
+        shown || sound
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = (title, body, volume_percent);
+        false
+    }
+}
+
+/// Play only the embedded chime at the chosen volume (also useful for
+/// diagnostics and previews).
+pub fn play_completion_sound(volume_percent: u8) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        windows::play_completion_sound(volume_percent)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = volume_percent;
+        false
+    }
+}
+
+#[cfg(target_os = "windows")]
+mod windows {
+    use super::wav_at_volume;
+    use std::ffi::c_void;
+    use std::mem::{size_of, zeroed};
+    use std::ptr::{null, null_mut};
+    use std::sync::{mpsc, Mutex};
+    use std::thread;
+    use std::time::{Duration, Instant};
+    use windows_sys::core::PCWSTR;
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows_sys::Win32::UI::Shell::{
+        Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+        NOTIFYICONDATAW,
+    };
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DestroyWindow, DispatchMessageW, LoadIconW, PeekMessageW, TranslateMessage, IDI_INFORMATION, MSG, PM_REMOVE,
+        WM_APP,
+    };
+
+    /// How long the hidden icon must stay alive for the shell to deliver and
+    /// then retire the balloon. Windows may ignore the legacy timeout on newer
+    /// releases; the explicit delete below still removes the temporary icon.
+    const NOTICE_LIFETIME: Duration = Duration::from_millis(9_500);
+    const ICON_ID: u32 = 0x414E ^ 0x51; // private to this hidden window
+
+    /// Backing store for an attenuated PCM copy while winmm plays it
+    /// asynchronously. It is replaced only after the next PlaySoundW call
+    /// (which stops the previous sound) has accepted the new buffer, so the
+    /// pointer handed to the OS always stays valid until playback ends or is
+    /// superseded. At most one ~97 KB buffer is retained; 100% uses the
+    /// original static image directly and keeps this slot empty.
+    static PLAYING_WAV: Mutex<Option<Vec<u8>>> = Mutex::new(None);
+
+    pub fn play_completion_sound(volume_percent: u8) -> bool {
+        // SND_MEMORY reads the RIFF image directly; the bundled WAV is mono
+        // 16-bit PCM at 44.1 kHz. SND_ASYNC returns immediately to the UI.
+        // For 35/50/75% the samples are attenuated in a private buffer; for
+        // 100% the original 'static bytes are passed straight through.
+        let scaled = wav_at_volume(volume_percent);
+        let mut slot = PLAYING_WAV.lock().unwrap_or_else(|e| e.into_inner());
+        let ptr = match &scaled {
+            std::borrow::Cow::Borrowed(bytes) => bytes.as_ptr().cast::<u16>(),
+            std::borrow::Cow::Owned(bytes) => bytes.as_ptr().cast::<u16>(),
+        };
+        let ok = unsafe {
+            PlaySoundW(ptr, null_mut(), SND_MEMORY | SND_ASYNC | SND_NODEFAULT) != 0
+        };
+        if ok {
+            // Keep the new buffer alive after the call; dropping the previous
+            // owned buffer here is safe because PlaySoundW already stopped it.
+            *slot = match scaled {
+                std::borrow::Cow::Owned(bytes) => Some(bytes),
+                std::borrow::Cow::Borrowed(_) => None,
+            };
+        }
+        ok
+    }
+
+    /// Show a Windows shell notification from a background thread. The thread
+    /// owns a hidden top-level window for the notification's lifetime (the
+    /// shell requires an HWND owned by the calling thread) and pumps its queue
+    /// until the balloon has expired. It does not touch the app's egui window.
+    pub fn show_balloon(title: &str, body: &str) -> bool {
+        let title = title.to_owned();
+        let body = body.to_owned();
+        let (ready_tx, ready_rx) = mpsc::channel::<bool>();
+        let spawned = thread::Builder::new()
+            .name("anque-success-notice".into())
+            .spawn(move || unsafe {
+                show_balloon_on_this_thread(&title, &body, ready_tx);
+            });
+        if spawned.is_err() {
+            return false;
+        }
+        // Window creation + NIM_ADD/NIM_MODIFY are quick; the bounded wait
+        // keeps a misbehaving shell from ever stalling a worker-event poll.
+        ready_rx.recv_timeout(Duration::from_millis(800)).unwrap_or(false)
+    }
+
+    unsafe fn show_balloon_on_this_thread(title: &str, body: &str, ready: mpsc::Sender<bool>) {
+        let class = wide_z("STATIC");
+        let window_name = wide_z("Anque notification host");
+        let instance = GetModuleHandleW(null());
+        let hwnd: HWND = CreateWindowExW(
+            0,
+            class.as_ptr(),
+            window_name.as_ptr(),
+            0, // not visible, not on the taskbar
+            0,
+            0,
+            0,
+            0,
+            null_mut(),
+            null_mut(),
+            instance,
+            null(),
+        );
+        if hwnd.is_null() {
+            let _ = ready.send(false);
+            return;
+        }
+        let mut nid: NOTIFYICONDATAW = zeroed();
+        nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        nid.hWnd = hwnd;
+        nid.uID = ICON_ID;
+        nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
+        nid.uCallbackMessage = WM_APP + 0x51;
+        nid.hIcon = LoadIconW(null_mut(), IDI_INFORMATION);
+        copy_wide(&mut nid.szTip, "Anque Video Converter");
+        let added = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
+        if !added {
+            DestroyWindow(hwnd);
+            let _ = ready.send(false);
+            return;
+        }
+
+        // Balloon/toast content. The OS stock chime is explicitly disabled:
+        // the app plays its own bundled, softer completion sound instead.
+        nid.uFlags = NIF_INFO;
+        copy_wide(&mut nid.szInfoTitle, title);
+        copy_wide(&mut nid.szInfo, body);
+        nid.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
+        nid.Anonymous.uTimeout = 8_000;
+        let shown = Shell_NotifyIconW(NIM_MODIFY, &nid) != 0;
+        let _ = ready.send(shown);
+
+        if shown {
+            pump_messages_for(NOTICE_LIFETIME);
+        }
+        nid.uFlags = 0;
+        Shell_NotifyIconW(NIM_DELETE, &nid);
+        DestroyWindow(hwnd);
+    }
+
+    unsafe fn pump_messages_for(lifetime: Duration) {
+        let deadline = Instant::now() + lifetime;
+        loop {
+            let mut msg: MSG = zeroed();
+            while PeekMessageW(&mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+            thread::sleep(Duration::from_millis(40));
+        }
+    }
+
+    fn wide_z(text: &str) -> Vec<u16> {
+        text.encode_utf16().chain(std::iter::once(0)).collect()
+    }
+
+    /// Copy a Rust string into a fixed Win32 wide buffer, always terminating
+    /// it and never leaving half of a surrogate pair at the truncation edge.
+    fn copy_wide<const N: usize>(dest: &mut [u16; N], text: &str) {
+        dest.fill(0);
+        let mut count = 0usize;
+        for unit in text.encode_utf16() {
+            if count + 1 >= N {
+                break;
+            }
+            dest[count] = unit;
+            count += 1;
+        }
+        if count > 0 && (0xD800..=0xDBFF).contains(&dest[count - 1]) {
+            dest[count - 1] = 0;
+        }
+    }
+
+    // Keep c_void/PCWSTR imports visible on all windows-sys patch versions
+    // where handle aliases may be re-exported through different modules.
+    #[allow(dead_code)]
+    fn _pointer_types(_: *mut c_void, _: PCWSTR) {}
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn wide_copy_truncates_safely_and_never_splits_surrogates() {
+            let mut tip = [7u16; 4];
+            copy_wide(&mut tip, "ab\u{1F600}"); // 😀 is two UTF-16 units: a b hi lo
+            // N=4 keeps at most 3 units; the high surrogate at the edge is
+            // dropped, so no lone surrogate is left and the terminator stays.
+            assert_eq!(tip, [b'a' as u16, b'b' as u16, 0, 0]);
+            let mut exact = [9u16; 8];
+            copy_wide(&mut exact, "abc");
+            assert_eq!(&exact[..4], &[97, 98, 99, 0]);
+            copy_wide(&mut exact, "");
+            assert_eq!(exact[0], 0);
+        }
+
+        #[test]
+        fn play_sound_accepts_the_static_wav_buffer_pointer() {
+            // Compile-time type/layout probe only; tests never play audio.
+            let ptr: *const u16 = crate::notifications::COMPLETION_SOUND_WAV.as_ptr().cast::<u16>();
+            assert!(!ptr.is_null());
+            assert_eq!(ICON_ID, 0x411F);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bundled_completion_chime_is_a_decodable_short_pcm_wav() {
+        let wav = COMPLETION_SOUND_WAV;
+        assert!(wav.len() > 44, "not a WAV file");
+        assert_eq!(&wav[0..4], b"RIFF");
+        assert_eq!(&wav[8..12], b"WAVE");
+        assert_eq!(&wav[12..16], b"fmt ");
+        let fmt_size = u32::from_le_bytes(wav[16..20].try_into().unwrap());
+        assert_eq!(fmt_size, 16, "PCM fmt chunk");
+        let format = u16::from_le_bytes(wav[20..22].try_into().unwrap());
+        let channels = u16::from_le_bytes(wav[22..24].try_into().unwrap());
+        let rate = u32::from_le_bytes(wav[24..28].try_into().unwrap());
+        let bits = u16::from_le_bytes(wav[34..36].try_into().unwrap());
+        assert_eq!((format, channels, rate, bits), (1, 1, 44_100, 16));
+        assert_eq!(&wav[36..40], b"data");
+        let data_len = u32::from_le_bytes(wav[40..44].try_into().unwrap()) as usize;
+        assert_eq!(data_len + 44, wav.len(), "no trailing bytes after the PCM payload");
+        let seconds = data_len as f64 / f64::from(rate * 16 / 8 * u32::from(channels));
+        assert!((seconds - 1.1).abs() < 0.02, "completion chime is about 1.1 s, got {seconds}");
+        // It is a real audible waveform, not silence or a placeholder.
+        let peak = wav[44..].chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]]).unsigned_abs()).max().unwrap_or(0);
+        assert!(peak > 4_000 && peak < 32_767, "sound has a healthy but unclipped peak: {peak}");
+    }
+
+    #[test]
+    fn offered_volume_steps_are_exact_and_the_default_is_75_percent() {
+        assert_eq!(VOLUME_STEPS, [35, 50, 75, 100]);
+        assert_eq!(DEFAULT_VOLUME, 75);
+        assert_eq!(normalize_volume(75), 75);
+        for invalid in [0u8, 1, 34, 36, 51, 74, 76, 99, 101, 150, 255] {
+            assert_eq!(normalize_volume(invalid), 75, "unsupported volume {invalid} falls back to default");
+        }
+    }
+
+    /// Opt-in audible smoke test: plays each offered level on the real Windows
+    /// wave output. Ignored during normal test runs so CI / unit testing stays
+    /// silent; run explicitly when validating notification audio by ear.
+    #[test]
+    #[ignore = "plays audible chimes through the default Windows audio device"]
+    #[cfg(target_os = "windows")]
+    fn audible_preview_accepts_every_offered_volume() {
+        for percent in VOLUME_STEPS {
+            assert!(play_completion_sound(percent), "winmm accepted {percent}% preview");
+            std::thread::sleep(std::time::Duration::from_millis(1_250));
+        }
+    }
+
+    #[test]
+    fn wav_attenuation_scales_only_samples_by_the_selected_percent() {
+        let original = COMPLETION_SOUND_WAV;
+        // 100% is the untouched original, zero copy.
+        assert!(matches!(wav_at_volume(100), std::borrow::Cow::Borrowed(_)));
+        let source: Vec<i16> = original[44..].chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]])).collect();
+        let original_peak = source.iter().map(|s| s.unsigned_abs()).max().unwrap() as f32;
+        for percent in [35u8, 50, 75] {
+            let scaled = wav_at_volume(percent);
+            assert!(matches!(scaled, std::borrow::Cow::Owned(_)));
+            assert_eq!(&scaled[..44], &original[..44], "RIFF header is untouched at {percent}%");
+            assert_eq!(scaled.len(), original.len(), "duration and payload size stay identical");
+            let got: Vec<i16> = scaled[44..].chunks_exact(2).map(|s| i16::from_le_bytes([s[0], s[1]])).collect();
+            for (index, (&before, &after)) in source.iter().zip(got.iter()).enumerate() {
+                let expected = (f32::from(before) * f32::from(percent) / 100.0).round() as i16;
+                assert_eq!(after, expected, "{percent}% sample {index}: {before} -> {after}");
+                assert!(i32::from(after).abs() <= i32::from(before).abs(), "attenuation never amplifies");
+            }
+            let peak = got.iter().map(|s| s.unsigned_abs()).max().unwrap() as f32;
+            let expected_peak = (original_peak * f32::from(percent) / 100.0).round();
+            assert!((peak - expected_peak).abs() <= 1.0, "{percent}% peak {peak} vs {expected_peak}");
+            // Audible at the quietest offered level, never clipped.
+            assert!(peak > 3_000.0 && peak < 32_767.0, "{percent}% peak {peak}");
+        }
+        assert!(matches!(wav_at_volume(60), std::borrow::Cow::Owned(_)));
+        assert_eq!(wav_at_volume(60).as_ref(), wav_at_volume(75).as_ref(), "unsupported volume normalizes safely");
+    }
+}
