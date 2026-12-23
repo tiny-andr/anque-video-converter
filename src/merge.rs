@@ -25,8 +25,12 @@ pub struct MergeSegment {
     pub source_fps: Option<f64>,
     pub pixel_format: &'static str,
     /// `subtitles=burn_0.srt`-style filter relative to the work folder, applied
-    /// before the trim on the original timeline; never a soft track.
+    /// on the normalised canvas; never a soft track.
     pub burn_filter: Option<String>,
+    /// Automatic HDR→SDR chain for this segment, or `None` for ordinary SDR.
+    /// Runs right after the frame-exact trim and before canvas normalisation,
+    /// so scaling and burn-in both operate on the final SDR colours.
+    pub tone_map: Option<String>,
     /// `(start_frame, end_frame_inclusive)` for frame-exact trimming.
     pub frame_trim: Option<(u64, u64)>,
     /// Source timeline bounds for audio: `[start_sec, end_sec)`.
@@ -91,6 +95,22 @@ pub fn output_has_audio(segments: &[MergeSegment]) -> bool {
 /// analysis pass of target-size mode, which must not waste time or statistics
 /// on a soundtrack it will not deliver.
 pub fn merge_filtergraph(segments: &[MergeSegment], canvas: (u32, u32), fps: f64, include_audio: bool) -> Result<String, String> {
+    merge_filtergraph_with_sdr_output(segments, canvas, fps, include_audio, false)
+}
+
+/// Same graph with an optional final SDR stamp. `sdr_output` is true when at
+/// least one segment was automatic HDR→SDR: the concatenated picture is then
+/// explicitly tagged limited-range BT.709 primaries/matrix/transfer, so a
+/// sparse SDR first segment (or an untouched untagged SDR input) cannot leave
+/// the merged frames with unknown colour tags. Ordinary SDR merges keep the
+/// original graph byte-for-byte.
+pub fn merge_filtergraph_with_sdr_output(
+    segments: &[MergeSegment],
+    canvas: (u32, u32),
+    fps: f64,
+    include_audio: bool,
+    sdr_output: bool,
+) -> Result<String, String> {
     let (width, height) = canvas;
     if segments.len() < 2 {
         return Err("a merge needs at least two segments".into());
@@ -115,6 +135,13 @@ pub fn merge_filtergraph(segments: &[MergeSegment], canvas: (u32, u32), fps: f64
             v.push_str(&format!("trim=start_frame={start}:end_frame={},setpts=PTS-STARTPTS,", end + 1));
         } else {
             v.push_str("setpts=PTS-STARTPTS,");
+        }
+        // Mixed merges may contain both SDR and HDR segments. Each HDR input
+        // is mapped on its own timeline before normalisation; SDR inputs are
+        // left untouched and only share the final SDR encoder settings.
+        if let Some(map) = &seg.tone_map {
+            v.push_str(map);
+            v.push(',');
         }
         // Every clip is scaled proportionally in BOTH directions to cover the
         // common canvas: smaller sources are enlarged, larger sources reduced.
@@ -165,10 +192,14 @@ pub fn merge_filtergraph(segments: &[MergeSegment], canvas: (u32, u32), fps: f64
         }
     }
     let n = segments.len();
+    let (video_label, audio_tail) = if sdr_output { ("vcat", if audio_out { "[aout]" } else { "" }) } else { ("vout", if audio_out { "[aout]" } else { "" }) };
     if audio_out {
-        chains.push(format!("{inputs}concat=n={n}:v=1:a=1[vout][aout]"));
+        chains.push(format!("{inputs}concat=n={n}:v=1:a=1[{video_label}]{audio_tail}"));
     } else {
-        chains.push(format!("{inputs}concat=n={n}:v=1:a=0[vout]"));
+        chains.push(format!("{inputs}concat=n={n}:v=1:a=0[{video_label}]"));
+    }
+    if sdr_output {
+        chains.push("[vcat]setparams=range=limited:color_primaries=bt709:color_trc=bt709:colorspace=bt709[vout]".into());
     }
     Ok(chains.join(";"))
 }
@@ -300,6 +331,7 @@ mod tests {
             source_fps: Some(25.0),
             pixel_format: "yuv420p",
             burn_filter: if i == 1 { Some("subtitles=burn_1.srt".into()) } else { None },
+            tone_map: None,
             frame_trim: trim,
             audio_start_sec: 1.0,
             audio_end_sec: 2.0,
@@ -346,6 +378,26 @@ mod tests {
         assert!(links[1].contains("atrim=start=1.000000:end=2.000000") && links[1].contains("apad=whole_dur=2.000000") && links[1].contains("atrim=start=0:end=2.000000"), "{}", links[1]);
         assert!(links[3].contains("atrim=start=1.000000:end=2.000000") && links[3].contains("apad=whole_dur=1.240000"), "{}", links[3]);
         assert_eq!(links[4], "[v0][a0][v1][a1]concat=n=2:v=1:a=1[vout][aout]");
+    }
+
+    #[test]
+    fn hdr_segments_are_tone_mapped_after_trim_and_before_scaling_and_burn_in() {
+        let mut segs = vec![seg(0, 2.0, true, None), seg(1, 1.24, true, Some((10, 40)))];
+        segs[0].tone_map = Some("TMAP0".into());
+        segs[1].tone_map = Some("TMAP1".into());
+        let graph = merge_filtergraph(&segs, (640, 360), 25.0, true).unwrap();
+        let links: Vec<&str> = graph.split(';').collect();
+        assert!(links[0].starts_with("[0:v:0]setpts=PTS-STARTPTS,TMAP0,fps=25.000000,scale="), "{}", links[0]);
+        assert!(links[2].starts_with("[1:v:0]trim=start_frame=10:end_frame=41,setpts=PTS-STARTPTS,TMAP1,fps=25.000000,scale="), "{}", links[2]);
+        let burn_at = links[2].find("subtitles=burn_1.srt").unwrap();
+        let map_at = links[2].find("TMAP1").unwrap();
+        let trim_at = links[2].find("trim=start_frame=10").unwrap();
+        assert!(trim_at < map_at && map_at < burn_at, "trim → colour map → normalise → SDR subtitle burn: {}", links[2]);
+        let mut mixed = segs.clone();
+        mixed[1].tone_map = None;
+        let mixed_graph = merge_filtergraph(&mixed, (640, 360), 25.0, true).unwrap();
+        let mixed_links: Vec<&str> = mixed_graph.split(';').collect();
+        assert!(mixed_links[0].contains("TMAP0") && !mixed_links[2].contains("TMAP"), "{mixed_graph}");
     }
 
     #[test]

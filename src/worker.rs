@@ -27,12 +27,13 @@ use crate::ffmpeg::{
     parse_showinfo_color, remux_command, video_run_command_for, video_trim_command_for, MediaInfo, VideoColorInfo,
 };
 use crate::formats::{backend_by_key, build_video_args_for, scale_filter, FileNameMode, OutputTemplate, ProResProfile, Quality, Resolution};
+use crate::hdr2sdr::{self, HdrSource, HdrTreatment};
 use crate::naming;
-use crate::p0::{sidecar_audio_path, with_frame_filters, AudioFormat, OutputContent, TaskExtras};
+use crate::p0::{sidecar_audio_path, with_frame_filters_and_tone_map, AudioFormat, OutputContent, TaskExtras};
 use crate::subtitle_style::{effective_burn_frame, prepare_burn_subtitle, SubtitleStyle};
 use crate::merge::{
     choose_merge_canvas, choose_merge_fps, expected_merge_frames, merge_analysis_command, merge_audio_args, merge_encode_command,
-    merge_filtergraph, output_has_audio, strip_video_filter_args, MergeSegment, MERGE_SAMPLE_RATE,
+    merge_filtergraph_with_sdr_output, output_has_audio, strip_video_filter_args, MergeSegment, MERGE_SAMPLE_RATE,
 };
 use crate::progress::ProgressTracker;
 use crate::target_size::{
@@ -104,6 +105,10 @@ pub enum FileOutcome {
 #[derive(Clone, Debug)]
 pub enum WorkerEvent {
     FileStarted { batch_id: u64, idx: usize },
+    /// Automatic colour handling noticed an HDR source and is converting it
+    /// to ordinary SDR. Purely informational feedback for the task row/log;
+    /// the user never has to enable anything.
+    ColorAdapted { batch_id: u64, idx: usize, source: HdrSource },
     FileProgress { batch_id: u64, idx: usize, pct: Option<f64>, eta: Option<f64>, position: f64 },
     /// The video is complete and FFmpeg is assembling the final container.
     /// The task is not done until it is published and a `Done` outcome arrives.
@@ -240,6 +245,11 @@ struct Shared {
     active: Mutex<ActiveSet>,
     /// Workers wait here while paused or while deciding whether to claim work.
     gate: Condvar,
+    /// One flying tone-mapping encode per batch. HDR→SDR holds a float RGB
+    /// frame pipeline (about 95 MiB per 4K intermediate frame); automatic
+    /// behaviour must not multiply that by the batch concurrency and several
+    /// FFmpeg filter threads. SDR pass-through tasks never touch this lock.
+    hdr_slot: Mutex<()>,
     order: Vec<usize>,
     next: AtomicUsize,
     work_root: PathBuf,
@@ -467,6 +477,7 @@ pub fn spawn_batch(job: BatchJob) -> (BatchControl, Receiver<WorkerEvent>) {
         mode: AtomicU8::new(MODE_RUNNING),
         active: Mutex::new(ActiveSet::default()),
         gate: Condvar::new(),
+        hdr_slot: Mutex::new(()),
         order,
         next: AtomicUsize::new(0),
         work_root,
@@ -1057,18 +1068,45 @@ fn run_merge(shared: &Arc<Shared>) {
         return;
     }
 
-    // Colour metadata follows the first segment's picture. The graph converts
-    // to the matching 8/10-bit planar format; the final deliverable is checked
-    // against that first segment's declared properties before publish.
-    let first_color = match probe_video_color_tracked(shared, &sources[0]) {
-        Ok(info) => info.unwrap_or_default(),
-        Err(_) if shared.mode.load(Ordering::SeqCst) == MODE_STOP => {
+    // Automatic colour policy is per segment: a mixed merge may contain SDR
+    // and HDR clips in any order. Probe each input's real decoded colour, map
+    // every supported HDR segment to SDR, leave SDR segments untouched, and
+    // refuse an HDR variant the bundled engine cannot convert before any
+    // encoder starts. The final deliverable is always checked before publish.
+    let mut colors: Vec<VideoColorInfo> = Vec::with_capacity(sources.len());
+    for src in sources {
+        if shared.mode.load(Ordering::SeqCst) == MODE_STOP {
             canceled(shared, &task);
             return;
         }
-        Err(_) => VideoColorInfo::default(),
-    };
-    let pixel_format = if first_color.is_hdr() { "yuv420p10le" } else { "yuv420p" };
+        match probe_video_color_tracked(shared, src) {
+            Ok(info) => colors.push(info.unwrap_or_default()),
+            Err(_) if shared.mode.load(Ordering::SeqCst) == MODE_STOP => {
+                canceled(shared, &task);
+                return;
+            }
+            Err(_) => colors.push(VideoColorInfo::default()),
+        }
+    }
+    let mut mapped_any = false;
+    for color in &colors {
+        match hdr2sdr::treatment(color) {
+            HdrTreatment::PassThrough => {}
+            HdrTreatment::ToneMap(_) => mapped_any = true,
+            HdrTreatment::Unsupported(msg) => {
+                fail(msg);
+                return;
+            }
+        }
+    }
+    if let Some(source) = colors.iter().find_map(|color| match hdr2sdr::treatment(color) {
+        HdrTreatment::ToneMap(source) => Some(source),
+        _ => None,
+    }) {
+        let _ = shared.tx.send(WorkerEvent::ColorAdapted { batch_id, idx: slot, source });
+    }
+    let first_color = colors[0].clone();
+    let pixel_format = if mapped_any { "yuv420p" } else if first_color.is_hdr() { "yuv420p10le" } else { "yuv420p" };
     let fps = choose_merge_fps(infos.first().and_then(|i| i.fps));
 
     let mut segments: Vec<MergeSegment> = Vec::new();
@@ -1116,6 +1154,14 @@ fn run_merge(shared: &Arc<Shared>) {
             return;
         }
         total_duration += duration;
+        let tone_map = match hdr2sdr::treatment(&colors[i]) {
+            HdrTreatment::PassThrough => None,
+            HdrTreatment::ToneMap(source) => Some(hdr2sdr::tone_map_filter(source, &colors[i])),
+            HdrTreatment::Unsupported(msg) => {
+                fail(msg);
+                return;
+            }
+        };
         segments.push(MergeSegment {
             index: i,
             has_audio: info.audio_streams > 0,
@@ -1123,6 +1169,7 @@ fn run_merge(shared: &Arc<Shared>) {
             source_fps: info.fps,
             pixel_format,
             burn_filter: None,
+            tone_map,
             frame_trim,
             audio_start_sec: audio_start,
             audio_end_sec: audio_end,
@@ -1159,7 +1206,7 @@ fn run_merge(shared: &Arc<Shared>) {
         },
         None => None,
     };
-    let graph = match merge_filtergraph(&segments, canvas, fps, audio_out) {
+    let graph = match merge_filtergraph_with_sdr_output(&segments, canvas, fps, audio_out, mapped_any) {
         Ok(g) => g,
         Err(msg) => {
             fail(msg);
@@ -1181,7 +1228,11 @@ fn run_merge(shared: &Arc<Shared>) {
     } else {
         strip_video_filter_args(&shared.video_args)
     };
-    video_args.extend(color_tag_args(&first_color));
+    if mapped_any {
+        video_args.extend(hdr2sdr::sdr_output_tag_args());
+    } else {
+        video_args.extend(color_tag_args(&first_color));
+    }
 
     // Two-pass CPU target mode: analyse the exact same ordered, normalised,
     // trimmed picture-only graph first. Statistics live in the private work
@@ -1189,8 +1240,12 @@ fn run_merge(shared: &Arc<Shared>) {
     if let Some(plan) = target_plan {
         if let Some(backend) = backend_by_key(&job.backend_key).filter(|b| backend_runs_two_pass(b.key)) {
             let mut first_args = target_video_args(backend, plan.video_kbps, Some(1));
-            first_args.extend(color_tag_args(&first_color));
-            let video_graph = match merge_filtergraph(&segments, canvas, fps, false) {
+            if mapped_any {
+                first_args.extend(hdr2sdr::sdr_output_tag_args());
+            } else {
+                first_args.extend(color_tag_args(&first_color));
+            }
+            let video_graph = match merge_filtergraph_with_sdr_output(&segments, canvas, fps, false, mapped_any) {
                 Ok(g) => g,
                 Err(msg) => {
                     fail(msg);
@@ -1285,7 +1340,7 @@ fn run_merge(shared: &Arc<Shared>) {
             return;
         }
     }
-    if !first_color.is_empty() {
+    if mapped_any || !first_color.is_empty() {
         let output_color = match probe_video_color_tracked(shared, &task.work_path) {
             Ok(Some(info)) => info,
             Ok(None) => {
@@ -1301,10 +1356,18 @@ fn run_merge(shared: &Arc<Shared>) {
                 return;
             }
         };
-        let issues = color_fidelity_issues(&first_color, &output_color);
-        if !issues.is_empty() {
-            fail(format!("colour fidelity check failed: {}; the merged output could not preserve the first segment's colour/HDR properties and was not published", issues.join("; ")));
-            return;
+        if mapped_any {
+            let issues = hdr2sdr::sdr_output_issues(&output_color);
+            if !issues.is_empty() {
+                fail(format!("HDR → SDR colour check failed on the merged output: {}; output was not published", issues.join("; ")));
+                return;
+            }
+        } else {
+            let issues = color_fidelity_issues(&first_color, &output_color);
+            if !issues.is_empty() {
+                fail(format!("colour fidelity check failed: {}; the merged output could not preserve the first segment's colour/HDR properties and was not published", issues.join("; ")));
+                return;
+            }
         }
     }
     match publish_or_rename(shared, &task, Path::new(&task.work_path), &task.final_path, job.template.extension()) {
@@ -1665,6 +1728,38 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
         }
         Err(_) => VideoColorInfo::default(),
     };
+    // Automatic HDR → SDR: ordinary users never choose a colour mode. When
+    // the decoded source really declares PQ/HLG HDR, this re-encoding path
+    // maps it to BT.709 SDR; SDR sources keep the old pipeline and QC. HDR
+    // that cannot be converted safely (for example Dolby Vision Profile 5)
+    // fails loudly with a plain-language reason instead of mis-colouring.
+    let hdr_source: Option<HdrSource> = match hdr2sdr::treatment(&source_color) {
+        HdrTreatment::PassThrough => None,
+        HdrTreatment::ToneMap(source) => Some(source),
+        HdrTreatment::Unsupported(msg) => {
+            fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
+            return;
+        }
+    };
+    let tone_map_filter = hdr_source.map(|source| hdr2sdr::tone_map_filter(source, &source_color));
+    // Automatic must not mean "run every 4K film through a float-RGB filter
+    // at once". Serialize only the tone-mapped picture work in this batch;
+    // SDR files keep full configured concurrency. The guard drops on every
+    // return/cancel path and is released while the worker is idle.
+    let _hdr_slot = if hdr_source.is_some() {
+        let guard = shared.hdr_slot.lock().unwrap_or_else(|e| e.into_inner());
+        if shared.mode.load(Ordering::SeqCst) == MODE_STOP {
+            drop(guard);
+            canceled(shared, &task);
+            return;
+        }
+        Some(guard)
+    } else {
+        None
+    };
+    if let Some(source) = hdr_source {
+        let _ = shared.tx.send(WorkerEvent::ColorAdapted { batch_id, idx: slot, source });
+    }
     // Target-size mode replaces the quality tier with rate control aimed at
     // the computed video bitrate. CPU encoders really analyse the picture in
     // pass one (including the same trim/burn/scale filters); hardware
@@ -1691,7 +1786,13 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
     } else {
         shared.video_args.clone()
     };
-    per_file_video_args.extend(color_tag_args(&source_color));
+    if hdr_source.is_some() {
+        // The output is deliberately SDR now: stamp BT.709 instead of
+        // forwarding the BT.2020/PQ/HLG tags of the source.
+        per_file_video_args.extend(hdr2sdr::sdr_output_tag_args());
+    } else {
+        per_file_video_args.extend(color_tag_args(&source_color));
+    }
     // Hard subtitles: copy the chosen external subtitle beside the private
     // work files under a simple ASCII name, then render it with libass as one
     // more video filter. The relative filename keeps filter escaping out of
@@ -1713,8 +1814,8 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
     } else {
         None
     };
-    let filtered_video_args = if extras.trim.is_some() || burn_filter.is_some() {
-        with_frame_filters(&per_file_video_args, extras.trim, burn_filter.as_deref())
+    let filtered_video_args = if extras.trim.is_some() || burn_filter.is_some() || tone_map_filter.is_some() {
+        with_frame_filters_and_tone_map(&per_file_video_args, extras.trim, burn_filter.as_deref(), tone_map_filter.as_deref())
     } else {
         per_file_video_args
     };
@@ -1745,9 +1846,16 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
                 first_args.push("-vf".into());
                 first_args.push(vf);
             }
-            first_args.extend(color_tag_args(&source_color));
-            let first_filtered = if extras.trim.is_some() || burn_filter.is_some() {
-                with_frame_filters(&first_args, extras.trim, burn_filter.as_deref())
+            if hdr_source.is_some() {
+                first_args.extend(hdr2sdr::sdr_output_tag_args());
+            } else {
+                first_args.extend(color_tag_args(&source_color));
+            }
+            // The analysis pass must see the same mapped SDR frames and
+            // filters as the delivery pass, otherwise its bitrate analysis
+            // describes a different picture.
+            let first_filtered = if extras.trim.is_some() || burn_filter.is_some() || tone_map_filter.is_some() {
+                with_frame_filters_and_tone_map(&first_args, extras.trim, burn_filter.as_deref(), tone_map_filter.as_deref())
             } else {
                 first_args
             };
@@ -2068,7 +2176,41 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
     // HDR transfer must not have been reduced to an 8-bit picture. A backend
     // that cannot preserve them fails loudly instead of publishing a file
     // that only looks like HDR.
-    if !source_color.is_empty() {
+    if let Some(hdr) = hdr_source {
+        // Automatic HDR → SDR was applied. The old fidelity contract (same
+        // tags and bit depth as the source) no longer describes the desired
+        // output, so it is replaced by the SDR contract: the assembled
+        // container must really decode as ordinary 8-bit-or-deeper BT.709
+        // limited-range video and carry no leftover HDR static, dynamic or
+        // Dolby Vision metadata. Anything else blocks publication.
+        let output_color = match probe_video_color_tracked(shared, &task.work_path) {
+            Ok(Some(info)) => info,
+            Ok(None) => {
+                let msg = "HDR → SDR colour check failed: the assembled output exposed no video colour information; output was not published".to_string();
+                fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
+                return;
+            }
+            Err(_) if shared.mode.load(Ordering::SeqCst) == MODE_STOP => {
+                canceled(shared, &task);
+                return;
+            }
+            Err(err) => {
+                let msg = format!("HDR → SDR colour check failed: {err}; output was not published");
+                fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
+                return;
+            }
+        };
+        let issues = hdr2sdr::sdr_output_issues(&output_color);
+        if !issues.is_empty() {
+            let msg = format!(
+                "HDR → SDR colour check failed ({} source → SDR): {}; output was not published",
+                hdr.label(),
+                issues.join("; ")
+            );
+            fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
+            return;
+        }
+    } else if !source_color.is_empty() {
         let output_color = match probe_video_color_tracked(shared, &task.work_path) {
             Ok(Some(info)) => info,
             Ok(None) => {

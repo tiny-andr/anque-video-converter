@@ -88,15 +88,18 @@ mod windows {
     use std::time::{Duration, Instant};
     use windows_sys::core::PCWSTR;
     use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::Graphics::Gdi::{
+        CreateBitmap, CreateDIBSection, DeleteObject, GetDC, ReleaseDC, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS,
+    };
     use windows_sys::Win32::Media::Audio::{PlaySoundW, SND_ASYNC, SND_MEMORY, SND_NODEFAULT};
     use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows_sys::Win32::UI::Shell::{
-        Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIIF_NOSOUND, NIM_ADD, NIM_DELETE, NIM_MODIFY,
+        Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_LARGE_ICON, NIIF_NOSOUND, NIIF_USER, NIM_ADD, NIM_DELETE, NIM_MODIFY,
         NOTIFYICONDATAW,
     };
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DestroyWindow, DispatchMessageW, LoadIconW, PeekMessageW, TranslateMessage, IDI_INFORMATION, MSG, PM_REMOVE,
-        WM_APP,
+        CreateIconIndirect, CreateWindowExW, DestroyIcon, DestroyWindow, DispatchMessageW, PeekMessageW, TranslateMessage, HICON, ICONINFO, MSG,
+        PM_REMOVE, WM_APP,
     };
 
     /// How long the hidden icon must stay alive for the shell to deliver and
@@ -136,6 +139,129 @@ mod windows {
             };
         }
         ok
+    }
+
+    /// Paint the completion badge ourselves instead of asking the shell for a
+    /// stock information/warning glyph. The renderer is deterministic and
+    /// resolution-independent: an emerald disc with a white rounded tick,
+    /// supersampled 8×8 per pixel into straight-alpha BGRA for a 32-bit DIB.
+    /// `size` is the icon's pixel width and height.
+    fn success_icon_bgra(size: u32) -> Vec<u8> {
+        const SAMPLES: u32 = 8;
+        let size = size.max(1);
+        let mut pixels = vec![0u8; (size as usize) * (size as usize) * 4];
+        let radius = 0.47f32;
+        let half_stroke = 0.055f32;
+        let tick = [(0.29f32, 0.52f32), (0.435, 0.665), (0.715, 0.365)];
+        let inv = 1.0 / size as f32;
+        let samples = (SAMPLES * SAMPLES) as f32;
+        for py in 0..size {
+            for px in 0..size {
+                let mut r = 0.0f32;
+                let mut g = 0.0f32;
+                let mut b = 0.0f32;
+                let mut covered = 0u32;
+                for sy in 0..SAMPLES {
+                    for sx in 0..SAMPLES {
+                        let x = (px as f32 + (sx as f32 + 0.5) / SAMPLES as f32) * inv;
+                        let y = (py as f32 + (sy as f32 + 0.5) / SAMPLES as f32) * inv;
+                        if (x - 0.5).powi(2) + (y - 0.5).powi(2) > radius * radius {
+                            continue;
+                        }
+                        covered += 1;
+                        // Distance from the tick's centre line: two thick
+                        // segments with round caps and a round join.
+                        let mut distance = f32::INFINITY;
+                        for pair in tick.windows(2) {
+                            let (ax, ay) = pair[0];
+                            let (bx, by) = pair[1];
+                            let (vx, vy) = (bx - ax, by - ay);
+                            let t = (((x - ax) * vx + (y - ay) * vy) / (vx * vx + vy * vy)).clamp(0.0, 1.0);
+                            let (dx, dy) = (x - (ax + t * vx), y - (ay + t * vy));
+                            distance = distance.min((dx * dx + dy * dy).sqrt());
+                        }
+                        if distance <= half_stroke {
+                            r += 255.0;
+                            g += 255.0;
+                            b += 255.0;
+                        } else {
+                            // Bright emerald at the crown shading to a deeper
+                            // green at the foot, so it still reads as a green
+                            // tick at the 16 px tray size.
+                            let t = ((y - (0.5 - radius)) / (2.0 * radius)).clamp(0.0, 1.0);
+                            r += 43.0 + (22.0 - 43.0) * t;
+                            g += 212.0 + (163.0 - 212.0) * t;
+                            b += 107.0 + (74.0 - 107.0) * t;
+                        }
+                    }
+                }
+                if covered > 0 {
+                    // Straight colour averaged over covered subsamples; alpha
+                    // carries the antialiased circle boundary.
+                    r /= covered as f32;
+                    g /= covered as f32;
+                    b /= covered as f32;
+                    let idx = ((py * size + px) * 4) as usize;
+                    pixels[idx] = b.round().clamp(0.0, 255.0) as u8;
+                    pixels[idx + 1] = g.round().clamp(0.0, 255.0) as u8;
+                    pixels[idx + 2] = r.round().clamp(0.0, 255.0) as u8;
+                    pixels[idx + 3] = ((covered as f32 / samples) * 255.0).round() as u8;
+                }
+            }
+        }
+        pixels
+    }
+
+    /// Turn the rendered RGBA badge into an owner-drawn HICON. The colour
+    /// bitmap is a top-down 32-bit DIB with an alpha channel; the monochrome
+    /// mask is all zeros because alpha supplies transparency. GDI copies the
+    /// bitmaps in CreateIconIndirect, so both temporary handles are released
+    /// immediately. Caller owns the returned icon and destroys it with
+    /// DestroyIcon.
+    unsafe fn create_success_icon(size: u32) -> Option<HICON> {
+        let mut pixels = success_icon_bgra(size);
+        let mut bmi: BITMAPINFO = zeroed();
+        bmi.bmiHeader = BITMAPINFOHEADER {
+            biSize: size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: size as i32,
+            biHeight: -(size as i32),
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB,
+            biSizeImage: size * size * 4,
+            biXPelsPerMeter: 0,
+            biYPelsPerMeter: 0,
+            biClrUsed: 0,
+            biClrImportant: 0,
+        };
+        let screen = GetDC(null_mut());
+        if screen.is_null() {
+            return None;
+        }
+        let mut bits: *mut c_void = null_mut();
+        let colour = CreateDIBSection(screen, &bmi, DIB_RGB_COLORS, &mut bits, null_mut(), 0);
+        ReleaseDC(null_mut(), screen);
+        if colour.is_null() || bits.is_null() {
+            if !colour.is_null() {
+                DeleteObject(colour);
+            }
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(pixels.as_ptr(), bits.cast::<u8>(), pixels.len());
+        pixels.fill(0);
+        // One bit per pixel, each row padded to a 16-bit WORD boundary.
+        let mask_stride = ((size + 15) / 16) * 2;
+        let mask_bits = vec![0u8; (mask_stride * size) as usize];
+        let mask = CreateBitmap(size as i32, size as i32, 1, 1, mask_bits.as_ptr().cast());
+        if mask.is_null() {
+            DeleteObject(colour);
+            return None;
+        }
+        let info = ICONINFO { fIcon: 1, xHotspot: 0, yHotspot: 0, hbmMask: mask, hbmColor: colour };
+        let icon = CreateIconIndirect(&info);
+        DeleteObject(mask);
+        DeleteObject(colour);
+        (!icon.is_null()).then_some(icon)
     }
 
     /// Show a Windows shell notification from a background thread. The thread
@@ -181,16 +307,28 @@ mod windows {
             let _ = ready.send(false);
             return;
         }
+        // Every notification here is a successful task completion. Draw an
+        // explicit emerald disc + white tick rather than reusing a stock
+        // information/warning glyph (which the shell surfaced as "!" for busy
+        // tasks). The same owner-drawn icon is used for the transient tray
+        // icon and as the large balloon icon.
+        let Some(icon) = create_success_icon(64) else {
+            DestroyWindow(hwnd);
+            let _ = ready.send(false);
+            return;
+        };
         let mut nid: NOTIFYICONDATAW = zeroed();
         nid.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
         nid.hWnd = hwnd;
         nid.uID = ICON_ID;
         nid.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
         nid.uCallbackMessage = WM_APP + 0x51;
-        nid.hIcon = LoadIconW(null_mut(), IDI_INFORMATION);
+        nid.hIcon = icon;
+        nid.hBalloonIcon = icon;
         copy_wide(&mut nid.szTip, "Anque Video Converter");
         let added = Shell_NotifyIconW(NIM_ADD, &nid) != 0;
         if !added {
+            DestroyIcon(icon);
             DestroyWindow(hwnd);
             let _ = ready.send(false);
             return;
@@ -198,10 +336,12 @@ mod windows {
 
         // Balloon/toast content. The OS stock chime is explicitly disabled:
         // the app plays its own bundled, softer completion sound instead.
+        // NIIF_USER asks the shell to render OUR icon for the notification,
+        // not the generic blue "i" or amber "!" badge.
         nid.uFlags = NIF_INFO;
         copy_wide(&mut nid.szInfoTitle, title);
         copy_wide(&mut nid.szInfo, body);
-        nid.dwInfoFlags = NIIF_INFO | NIIF_NOSOUND;
+        nid.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON | NIIF_NOSOUND;
         nid.Anonymous.uTimeout = 8_000;
         let shown = Shell_NotifyIconW(NIM_MODIFY, &nid) != 0;
         let _ = ready.send(shown);
@@ -211,6 +351,7 @@ mod windows {
         }
         nid.uFlags = 0;
         Shell_NotifyIconW(NIM_DELETE, &nid);
+        DestroyIcon(icon);
         DestroyWindow(hwnd);
     }
 
@@ -279,6 +420,42 @@ mod windows {
             let ptr: *const u16 = crate::notifications::COMPLETION_SOUND_WAV.as_ptr().cast::<u16>();
             assert!(!ptr.is_null());
             assert_eq!(ICON_ID, 0x411F);
+        }
+
+        #[test]
+        fn success_badge_is_a_green_disc_with_a_white_tick_not_a_warning_glyph() {
+            let pixels = success_icon_bgra(64);
+            assert_eq!(pixels.len(), 64 * 64 * 4);
+            let rgba = |p: &[u8], x: usize, y: usize| -> (u8, u8, u8, u8) {
+                let i = (y * 64 + x) * 4;
+                (p[i + 2], p[i + 1], p[i], p[i + 3])
+            };
+            // BGRA DIB bytes -> (r,g,b,a). Corners outside the disc are transparent.
+            assert_eq!(rgba(&pixels, 0, 0), (0, 0, 0, 0));
+            assert_eq!(rgba(&pixels, 63, 63).3, 0);
+            // Inside the green crown, away from the tick.
+            let (r, g, b, a) = rgba(&pixels, 32, 10);
+            assert_eq!(a, 255, "disc interior is opaque");
+            assert!(g > 180 && g > r + 120 && g > b + 70, "badge should be clearly green, got ({r},{g},{b})");
+            // Pixel under the long arm of the check mark.
+            let (r, g, b, a) = rgba(&pixels, 37, 33);
+            assert_eq!((a, r >= 240, g >= 240, b >= 240), (255, true, true, true), "tick is white, got ({r},{g},{b})");
+            let opaque_fraction = pixels.chunks_exact(4).filter(|p| p[3] > 200).count() as f32 / (64.0 * 64.0);
+            assert!((0.60..0.78).contains(&opaque_fraction), "disc should fill most of the square without touching corners: {opaque_fraction}");
+            // The same drawing remains legible at the 16 px tray size.
+            let small = success_icon_bgra(16);
+            assert_eq!(small.len(), 16 * 16 * 4);
+            assert!(small.chunks_exact(4).any(|p| p[3] > 240 && p[1] > 170 && p[1] > p[2] + 80), "16 px badge lacks green");
+            assert!(small.chunks_exact(4).any(|p| p[0] > 200 && p[1] > 200 && p[2] > 200 && p[3] > 240), "16 px badge lacks the white tick");
+            assert_eq!(small[3], 0, "16 px badge still has transparent corners");
+        }
+
+        #[test]
+        fn success_badge_can_be_turned_into_a_real_hicon() {
+            // GDI handle creation only: this never contacts the shell or shows a toast.
+            let icon = unsafe { create_success_icon(64) }.expect("GDI accepts the 32-bit alpha icon");
+            assert!(!icon.is_null());
+            assert_ne!(unsafe { DestroyIcon(icon) }, 0);
         }
     }
 }

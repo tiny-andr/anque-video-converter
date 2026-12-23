@@ -396,6 +396,33 @@ fn staged_common_args_keep_the_original_av1_mp4_tail_and_drop_mp4_only_flags_els
     }
 }
 
+/// QSV's numeric presets are inverted relative to NVENC: 7 means veryfast and
+/// 1 means veryslow. The old H.264/HEVC tables asked for 7, which made the
+/// untouched hardware default visibly smear 1080p HDR content. Keep every
+/// Intel video tier on the quality-biased preset and keep lookahead bounded.
+#[test]
+fn intel_qsv_tiers_use_veryslow_and_bounded_lookahead() {
+    for (key, tiers) in [
+        ("h264_intel", [(Quality::Low, "28"), (Quality::Medium, "22"), (Quality::High, "18")]),
+        ("hevc_intel", [(Quality::Low, "28"), (Quality::Medium, "24"), (Quality::High, "20")]),
+    ] {
+        for (quality, gq) in tiers {
+            let args = build_video_args_for(key, quality, ProResProfile::DEFAULT, Resolution::Source);
+            let pair = |flag: &str, value: &str| args.windows(2).any(|w| w[0] == flag && w[1] == value);
+            assert!(pair("-preset", "1"), "{key} {quality:?} must use QSV veryslow: {args:?}");
+            assert!(!pair("-preset", "7"), "{key} {quality:?} must never ask QSV for veryfast: {args:?}");
+            assert!(pair("-global_quality", gq), "{key} {quality:?} expected measured GQ {gq}: {args:?}");
+            assert!(pair("-look_ahead", "1") && pair("-look_ahead_depth", "10"), "{key} {quality:?} lacks bounded lookahead: {args:?}");
+            assert_eq!(knob_summary_for(key, quality, ProResProfile::DEFAULT), format!("Global Q {gq} · veryslow + lookahead"));
+        }
+    }
+    // The legacy AV1 table had the same inverted preset, corrected to
+    // veryslow without adding untested lookahead arguments to that path.
+    let av1 = build_video_args_for("intel", Quality::Medium, ProResProfile::DEFAULT, Resolution::Source);
+    assert!(av1.windows(2).any(|w| w[0] == "-preset" && w[1] == "1"), "{av1:?}");
+    assert!(!av1.iter().any(|a| a == "-look_ahead"), "{av1:?}");
+}
+
 /// Regression guard for the libx265 CPU frame-loss bug: every quality tier
 /// of the software HEVC backend must disable B-frames while keeping the
 /// existing GOP length. Without this, the segment muxer lost ~3 frames per cut.

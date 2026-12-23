@@ -449,6 +449,80 @@ pub fn with_frame_filters(args: &[String], trim: Option<FrameRange>, burn_filter
     out
 }
 
+/// Apply the optional automatic HDR→SDR chain together with trim / hard
+/// subtitle / template resize filters, all in one `-vf` graph.
+///
+/// `tone_map: None` is exactly [`with_frame_filters`], so SDR behaviour and
+/// the old filter order stay byte-identical. With a chain present the order is
+/// chosen for correctness first:
+/// * no trim: tone-map first (HDR linear light) → template resize → burn
+///   subtitles on the already-SDR frames. Burning before the map would treat
+///   ordinary SDR subtitle white as an HDR highlight and render it wrong.
+/// * trim only: trim first so discarded leading frames are not expensive to
+///   tone-map, then the map, then resize.
+/// * trim + burn: the subtitle file's timestamps refer to the original
+///   timeline, so burn before `trim` resets PTS; the map still runs before
+///   burn, then trim, then resize. Correctness beats the extra work here.
+///
+/// The map is a one-in/one-out per-frame chain, so decoded frame counts still
+/// match the source exactly.
+pub fn with_frame_filters_and_tone_map(
+    args: &[String],
+    trim: Option<FrameRange>,
+    burn_filter: Option<&str>,
+    tone_map: Option<&str>,
+) -> Vec<String> {
+    let Some(tone_map) = tone_map else {
+        return with_frame_filters(args, trim, burn_filter);
+    };
+    let mut out: Vec<String> = Vec::new();
+    let mut existing_vf: Option<String> = None;
+    let mut i = 0;
+    while i < args.len() {
+        if args[i] == "-vf" && i + 1 < args.len() {
+            existing_vf = Some(args[i + 1].clone());
+            i += 2;
+            continue;
+        }
+        out.push(args[i].clone());
+        i += 1;
+    }
+    let trim_filter = trim.map(|t| format!("trim=start_frame={}:end_frame={},setpts=PTS-STARTPTS", t.start_frame, t.end_frame.saturating_add(1)));
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(t) = &trim_filter {
+        if let Some(burn) = burn_filter {
+            // Subtitles on the original timeline need the map first and burn
+            // before trim resets PTS: tone-map → burn → trim → resize.
+            parts.push(tone_map.to_string());
+            parts.push(burn.to_string());
+            parts.push(t.clone());
+            if let Some(vf) = &existing_vf {
+                parts.push(vf.clone());
+            }
+        } else {
+            // Trim first so discarded leading frames are never tone-mapped:
+            // trim → map → resize.
+            parts.push(t.clone());
+            parts.push(tone_map.to_string());
+            if let Some(vf) = &existing_vf {
+                parts.push(vf.clone());
+            }
+        }
+    } else {
+        // Map → template resize → burn on already-SDR frames.
+        parts.push(tone_map.to_string());
+        if let Some(vf) = &existing_vf {
+            parts.push(vf.clone());
+        }
+        if let Some(burn) = burn_filter {
+            parts.push(burn.to_string());
+        }
+    }
+    out.push("-vf".into());
+    out.push(parts.join(","));
+    out
+}
+
 /// Codec/args for the first external subtitle input in the final mux.
 pub fn subtitle_codec_args(container: Container) -> Vec<String> {
     match container {
@@ -722,5 +796,23 @@ mod tests {
         assert_eq!(sidecar_audio_path(r"E:\out\第01集.mp4", AudioFormat::Flac), r"E:\out\第01集_audio.flac");
         assert_eq!(output_extension(template_by_id("h264-mp4").unwrap(), OutputContent::AudioOnly, AudioFormat::Mp3), ".mp3");
         assert_eq!(output_extension(template_by_id("h264-mp4").unwrap(), OutputContent::VideoOnly, AudioFormat::Mp3), ".mp4");
+    }
+
+    #[test]
+    fn automatic_tone_map_composes_with_trim_scale_and_burn_in_sdr_first() {
+        let args: Vec<String> = vec!["-c:v", "libx264", "-vf", "scale=1280:720", "-g", "240"].into_iter().map(String::from).collect();
+        let trim = FrameRange::new(5, 10).unwrap();
+        let vf = |a: &[String]| a.windows(2).find(|w| w[0] == "-vf").map(|w| w[1].clone()).unwrap();
+        // Without a map the old byte-identical SDR filter order is retained.
+        assert_eq!(vf(&with_frame_filters_and_tone_map(&args, Some(trim), Some("subtitles=burn.srt"), None)), "subtitles=burn.srt,trim=start_frame=5:end_frame=11,setpts=PTS-STARTPTS,scale=1280:720");
+        // No trim: map → resize → burn on already-SDR frames.
+        assert_eq!(vf(&with_frame_filters_and_tone_map(&args, None, Some("subtitles=burn.srt"), Some("TMAP"))), "TMAP,scale=1280:720,subtitles=burn.srt");
+        // Trim only: trim first so leading discarded frames are not mapped.
+        assert_eq!(vf(&with_frame_filters_and_tone_map(&args, Some(trim), None, Some("TMAP"))), "trim=start_frame=5:end_frame=11,setpts=PTS-STARTPTS,TMAP,scale=1280:720");
+        // Trim + burn: subtitles keep source timestamps, but the map still precedes burn.
+        assert_eq!(vf(&with_frame_filters_and_tone_map(&args, Some(trim), Some("subtitles=burn.srt"), Some("TMAP"))), "TMAP,subtitles=burn.srt,trim=start_frame=5:end_frame=11,setpts=PTS-STARTPTS,scale=1280:720");
+        let out = with_frame_filters_and_tone_map(&args, None, None, Some("TMAP"));
+        assert_eq!(out.iter().filter(|a| *a == "-vf").count(), 1, "only one composed graph: {out:?}");
+        assert!(out.windows(2).any(|w| w == ["-c:v", "libx264"]) && out.windows(2).any(|w| w == ["-g", "240"]));
     }
 }

@@ -619,9 +619,12 @@ pub static ENCODER_BACKENDS: &[Backend] = &[
         short: "QSV",
         hardware: true,
         video: VideoCodec::Av1,
-        medium: &["-preset", "7", "-global_quality", "28"],
-        high: &["-preset", "7", "-global_quality", "22"],
-        low: &["-preset", "7", "-global_quality", "34"],
+        // QSV numbers its presets in the opposite direction: 7 is VERYFAST
+        // and 1 is VERYSLOW. Keep the legacy rate-control tiers, but do not
+        // ask an explicitly chosen hardware encoder for its fastest mode.
+        medium: &["-preset", "1", "-global_quality", "28"],
+        high: &["-preset", "1", "-global_quality", "22"],
+        low: &["-preset", "1", "-global_quality", "34"],
     },
     Backend {
         key: "cpu",
@@ -689,9 +692,16 @@ pub static ALL_BACKENDS: &[Backend] = &[
         short: "QSV",
         hardware: true,
         video: VideoCodec::H264,
-        medium: &["-preset", "7", "-global_quality", "28"],
-        high: &["-preset", "7", "-global_quality", "22"],
-        low: &["-preset", "7", "-global_quality", "34"],
+        // Bundled FFmpeg numbers h264_qsv presets 7=veryfast … 1=veryslow.
+        // The old "7" was therefore the lowest-quality preset, not the best.
+        // Real 1080p HDR review: the old medium produced obvious smearing and
+        // VMAF 90.7; veryslow + lookahead and these measured tiers restore
+        // detail. Lookahead is only 10 frames (~31 MB NV12 surfaces at 1080p)
+        // and buys nearly the same quality as depth 40. Medium is deliberately
+        // stronger than the old high tier so the untouched default is safe.
+        medium: &["-preset", "1", "-global_quality", "22", "-look_ahead", "1", "-look_ahead_depth", "10"],
+        high: &["-preset", "1", "-global_quality", "18", "-look_ahead", "1", "-look_ahead_depth", "10"],
+        low: &["-preset", "1", "-global_quality", "28", "-look_ahead", "1", "-look_ahead_depth", "10"],
     },
     Backend {
         key: "h264_cpu",
@@ -734,9 +744,12 @@ pub static ALL_BACKENDS: &[Backend] = &[
         short: "QSV",
         hardware: true,
         video: VideoCodec::Hevc,
-        medium: &["-preset", "7", "-global_quality", "28"],
-        high: &["-preset", "7", "-global_quality", "22"],
-        low: &["-preset", "7", "-global_quality", "34"],
+        // Same reversed QSV preset numbering as H.264. HEVC needs fewer bits
+        // for the same reviewed quality; these tiers were measured on HDR→SDR
+        // 1080p output with VMAF/PSNR/SSIM rather than copied from H.264.
+        medium: &["-preset", "1", "-global_quality", "24", "-look_ahead", "1", "-look_ahead_depth", "10"],
+        high: &["-preset", "1", "-global_quality", "20", "-look_ahead", "1", "-look_ahead_depth", "10"],
+        low: &["-preset", "1", "-global_quality", "28", "-look_ahead", "1", "-look_ahead_depth", "10"],
     },
     Backend {
         key: "hevc_cpu",
@@ -929,13 +942,13 @@ pub fn knob_summary_for(backend_key: &str, quality: Quality, prores_profile: Pro
         // Original AV1 summaries, pinned by tests.
         "nvidia" => format!("CQ {} · VBR · P7", value_of("-cq")),
         "amd" => format!("QP {} · CQP", value_of("-qp_i")),
-        "intel" => format!("Global Q {} · Preset 7", value_of("-global_quality")),
+        "intel" => format!("Global Q {} · veryslow", value_of("-global_quality")),
         "cpu" => format!("CRF {} · Preset 6", value_of("-crf")),
         "cpu_aom" => format!("CRF {} · cpu-used 6", value_of("-crf")),
         // New lossy backends.
         "h264_nvidia" | "hevc_nvidia" => format!("CQ {} · VBR · P7", value_of("-cq")),
         "h264_amd" | "hevc_amd" => format!("QP {} · CQP", value_of("-qp_i")),
-        "h264_intel" | "hevc_intel" => format!("Global Q {} · Preset 7", value_of("-global_quality")),
+        "h264_intel" | "hevc_intel" => format!("Global Q {} · veryslow + lookahead", value_of("-global_quality")),
         "h264_cpu" | "hevc_cpu" => format!("CRF {} · preset medium", value_of("-crf")),
         "vp9_cpu" => format!("CRF {} · cpu-used 2", value_of("-crf")),
         _ => String::new(),

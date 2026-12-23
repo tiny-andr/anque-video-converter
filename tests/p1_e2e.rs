@@ -8,8 +8,9 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::Duration;
 
-use anque_video_converter::ffmpeg::{self, color_fidelity_issues, count_audio_samples, count_video_frames};
+use anque_video_converter::ffmpeg::{self, count_audio_samples, count_video_frames};
 use anque_video_converter::formats::{backend_by_key, template_by_id, FileNameMode, OutputTemplate, ProResProfile, Quality, Resolution};
+use anque_video_converter::hdr2sdr::{self, sdr_output_issues, HdrSource, HdrTreatment};
 use anque_video_converter::p0::{AudioFormat, OutputContent, TaskExtras};
 use anque_video_converter::worker::{self, BatchJob, FailKind, FileOutcome, WorkerEvent};
 
@@ -129,7 +130,7 @@ fn audio_packet_count(ff: &str, path: &Path) -> usize {
 
 #[test]
 #[ignore = "real libx265 HDR encode with metadata, chapters and AAC passthrough; roughly 5-20 s"]
-fn hdr_encode_keeps_colour_tags_chapters_tags_and_same_codec_audio_packets() {
+fn hdr_encode_automatically_maps_to_sdr_while_keeping_chapters_tags_and_same_codec_audio_packets() {
     let ff = ffmpeg();
     let dir = scratch("fidelity-hdr");
     let source = make_tagged_hdr_source(&ff, &dir);
@@ -138,10 +139,11 @@ fn hdr_encode_keeps_colour_tags_chapters_tags_and_same_codec_audio_packets() {
     let src_color = ffmpeg::probe_video_color(&ff, &source.to_string_lossy()).expect("source colour info");
     assert!(src_color.is_hdr(), "{src_color:?}");
     assert!(src_color.mastering.is_some() && src_color.content_light.is_some(), "{src_color:?}");
+    assert_eq!(hdr2sdr::treatment(&src_color), HdrTreatment::ToneMap(HdrSource::Pq), "PQ source must be recognised without any user option");
 
     let template = template_by_id("hevc-mp4").unwrap();
     let out_dir = dir.join("out");
-    let output = run_job(job_for(&ff, &source, &out_dir, template, "hevc_cpu")).expect("HDR fidelity encode succeeds");
+    let output = run_job(job_for(&ff, &source, &out_dir, template, "hevc_cpu")).expect("automatic HDR to SDR encode succeeds");
     let output = PathBuf::from(output);
     let out_banner = banner(&ff, &output);
     // Global metadata.
@@ -152,13 +154,17 @@ fn hdr_encode_keeps_colour_tags_chapters_tags_and_same_codec_audio_packets() {
     assert!(out_banner.contains("Chapters:"), "{out_banner}");
     assert!(out_banner.contains("Chapter #0:0: start 0.000000, end 1.000000") && out_banner.contains("Opening"), "{out_banner}");
     assert!(out_banner.contains("Chapter #0:1: start 1.000000, end 2.000000") && out_banner.contains("Second Half"), "{out_banner}");
-    // Colour tags, HDR static metadata and 10-bit picture survived all stages.
+    // The HDR source was mapped automatically: ordinary 8-bit BT.709 SDR,
+    // with every PQ/BT.2020 tag and all HDR static metadata gone.
     let out_color = ffmpeg::probe_video_color(&ff, &output.to_string_lossy()).expect("output colour info");
-    let issues = color_fidelity_issues(&src_color, &out_color);
+    let issues = sdr_output_issues(&out_color);
     assert!(issues.is_empty(), "{issues:?}\nsource={src_color:?}\noutput={out_color:?}");
-    assert!(out_color.is_hdr());
-    assert_eq!(ffmpeg::pixel_format_bit_depth(out_color.pix_fmt.as_deref().unwrap()), Some(10), "{out_color:?}");
-    assert!(out_color.mastering.is_some() && out_color.content_light.is_some(), "{out_color:?}");
+    assert!(!out_color.is_hdr(), "output must no longer claim HDR: {out_color:?}");
+    assert_eq!(ffmpeg::pixel_format_bit_depth(out_color.pix_fmt.as_deref().unwrap()), Some(8), "{out_color:?}");
+    assert_eq!(out_color.space.as_deref(), Some("bt709"));
+    assert_eq!(out_color.primaries.as_deref(), Some("bt709"));
+    assert_eq!(out_color.transfer.as_deref(), Some("bt709"));
+    assert!(out_color.mastering.is_none() && out_color.content_light.is_none(), "{out_color:?}");
     // Same-codec audio (AAC → AAC/MP4, no trim, no loudness) was passed through:
     // every compressed packet and its hash matches the source.
     assert_eq!(audio_packet_hash(&ff, &output), audio_packet_hash(&ff, &source), "AAC packets must be copied, not encoded a second time");
@@ -171,7 +177,7 @@ fn hdr_encode_keeps_colour_tags_chapters_tags_and_same_codec_audio_packets() {
 
 #[test]
 #[ignore = "real libx265 encode of a trimmed HDR clip; roughly 5-15 s"]
-fn trimmed_encode_keeps_metadata_and_colour_but_drops_misaligned_chapters() {
+fn trimmed_hdr_encode_auto_maps_to_sdr_keeps_metadata_but_drops_misaligned_chapters() {
     let ff = ffmpeg();
     let dir = scratch("fidelity-trim");
     let source = make_tagged_hdr_source(&ff, &dir);
@@ -187,7 +193,10 @@ fn trimmed_encode_keeps_metadata_and_colour_but_drops_misaligned_chapters() {
     assert!(!out_banner.contains("Chapters:"), "trimmed timeline must not inherit unadjusted chapter times:\n{out_banner}");
     let src_color = ffmpeg::probe_video_color(&ff, &source.to_string_lossy()).unwrap();
     let out_color = ffmpeg::probe_video_color(&ff, &output.to_string_lossy()).unwrap();
-    assert!(color_fidelity_issues(&src_color, &out_color).is_empty(), "{out_color:?}");
+    assert_eq!(hdr2sdr::treatment(&src_color), HdrTreatment::ToneMap(HdrSource::Pq));
+    assert!(sdr_output_issues(&out_color).is_empty(), "trimmed HDR output must still be mapped SDR: {out_color:?}");
+    assert!(!out_color.is_hdr());
+    assert_eq!(count_video_frames(&ff, &output.to_string_lossy()).unwrap(), trim.frame_count());
     // Trimmed audio must be re-encoded for sample-accurate boundaries, so its
     // compressed packet hash is not expected to equal the whole source.
     assert_ne!(audio_packet_hash(&ff, &output), audio_packet_hash(&ff, &source));
@@ -196,7 +205,7 @@ fn trimmed_encode_keeps_metadata_and_colour_but_drops_misaligned_chapters() {
 
 #[test]
 #[ignore = "real hardware QSV encode when available; roughly 2-10 s, skipped without QSV"]
-fn backend_that_would_reduce_hdr_to_8bit_fails_before_publish() {
+fn h264_qsv_hdr_source_used_to_fail_on_8bit_but_now_automatically_maps_to_sdr() {
     let ff = ffmpeg();
     let Some(backend) = backend_by_key("h264_intel") else { panic!("h264_qsv backend entry") };
     if !ffmpeg::probe_backend(&ff, backend) {
@@ -209,17 +218,19 @@ fn backend_that_would_reduce_hdr_to_8bit_fails_before_publish() {
     let out_dir = dir.join("out");
     let job = job_for(&ff, &source, &out_dir, template, "h264_intel");
     let final_path = PathBuf::from(job.finals[0].clone());
-    let err = run_job(job).expect_err("8-bit HDR output must be rejected");
-    assert!(err.1.contains("colour fidelity check failed"), "{err:?}");
-    assert!(err.1.contains("8-bit") || err.1.contains("pixel format"), "{err:?}");
-    assert!(!final_path.exists(), "rejected output must not be published");
+    let output = PathBuf::from(run_job(job).expect("automatic mapping turns the HDR source into a valid 8-bit SDR deliverable"));
+    assert_eq!(output, final_path);
+    let out_color = ffmpeg::probe_video_color(&ff, &output.to_string_lossy()).unwrap();
+    assert!(sdr_output_issues(&out_color).is_empty(), "{out_color:?}");
+    assert!(!out_color.is_hdr());
+    assert_eq!(ffmpeg::pixel_format_bit_depth(out_color.pix_fmt.as_deref().unwrap()), Some(8), "{out_color:?}");
     assert!(!out_dir.join(".anque-video-converter").exists(), "work tree cleaned");
     let _ = fs::remove_dir_all(&dir);
 }
 
 #[test]
 #[ignore = "real hardware QSV encode when available; roughly 2-10 s, skipped without QSV"]
-fn hevc_qsv_keeps_hdr_and_passes_the_fidelity_gate() {
+fn hevc_qsv_hdr_source_is_automatically_mapped_to_sdr_and_passes_the_sdr_gate() {
     let ff = ffmpeg();
     let Some(backend) = backend_by_key("hevc_intel") else { panic!("hevc_qsv backend entry") };
     if !ffmpeg::probe_backend(&ff, backend) {
@@ -230,11 +241,13 @@ fn hevc_qsv_keeps_hdr_and_passes_the_fidelity_gate() {
     let source = make_tagged_hdr_source(&ff, &dir);
     let template = template_by_id("hevc-mp4").unwrap();
     let out_dir = dir.join("out");
-    let output = PathBuf::from(run_job(job_for(&ff, &source, &out_dir, template, "hevc_intel")).expect("HEVC QSV preserves 10-bit HDR"));
+    let output = PathBuf::from(run_job(job_for(&ff, &source, &out_dir, template, "hevc_intel")).expect("HEVC QSV encodes the automatically mapped SDR picture"));
     let src_color = ffmpeg::probe_video_color(&ff, &source.to_string_lossy()).unwrap();
+    assert_eq!(hdr2sdr::treatment(&src_color), HdrTreatment::ToneMap(HdrSource::Pq));
     let out_color = ffmpeg::probe_video_color(&ff, &output.to_string_lossy()).unwrap();
-    assert!(color_fidelity_issues(&src_color, &out_color).is_empty(), "source={src_color:?} output={out_color:?}");
-    assert_eq!(ffmpeg::pixel_format_bit_depth(out_color.pix_fmt.as_deref().unwrap()), Some(10), "{out_color:?}");
+    assert!(sdr_output_issues(&out_color).is_empty(), "source={src_color:?} output={out_color:?}");
+    assert!(!out_color.is_hdr(), "{out_color:?}");
+    assert!(out_color.mastering.is_none() && out_color.content_light.is_none(), "{out_color:?}");
     let _ = fs::remove_dir_all(&dir);
 }
 // ------------------------------------------------------------------ hard subtitles

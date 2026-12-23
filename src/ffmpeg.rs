@@ -330,6 +330,16 @@ pub struct VideoColorInfo {
     /// HDR10 static metadata lines, verbatim and whitespace-normalised.
     pub mastering: Option<String>,
     pub content_light: Option<String>,
+    /// First frame carried SMPTE ST 2094-40 (HDR10+) dynamic metadata.
+    /// Informational: the automatic SDR transform ignores it and maps the
+    /// HDR10-compatible base layer; the QC gate also requires it to be absent
+    /// from an SDR deliverable.
+    pub hdr10_plus: bool,
+    /// Dolby Vision configuration record, parsed from FFmpeg's stream side
+    /// data (`profile: 8, compatibility id: 1`). Profile 5 is untagged IPT and
+    /// must never be fed to a plain PQ converter.
+    pub dovi_profile: Option<u32>,
+    pub dovi_compat_id: Option<u32>,
 }
 
 impl VideoColorInfo {
@@ -341,6 +351,9 @@ impl VideoColorInfo {
             && self.transfer.is_none()
             && self.mastering.is_none()
             && self.content_light.is_none()
+            && !self.hdr10_plus
+            && self.dovi_profile.is_none()
+            && self.dovi_compat_id.is_none()
     }
 
     /// High dynamic range transfer functions this app can recognise.
@@ -356,6 +369,13 @@ fn known_color_value(value: &str) -> Option<String> {
     } else {
         Some(v)
     }
+}
+
+fn labelled_u32(line: &str, label: &str) -> Option<u32> {
+    let rest = &line[line.find(label)? + label.len()..];
+    let rest = rest.trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    (!digits.is_empty()).then(|| digits.parse().ok()).flatten()
 }
 
 /// Parse the stderr of `ffmpeg -i <file> -vf showinfo -frames:v 1 -f null -`.
@@ -381,6 +401,15 @@ pub fn parse_showinfo_color(lines: impl IntoIterator<Item = String>) -> VideoCol
         } else if let Some((_, value)) = line.split_once("side data - Content light level metadata:") {
             if info.content_light.is_none() {
                 info.content_light = Some(value.trim().to_string());
+            }
+        } else if line.contains("side data - HDR Dynamic Metadata SMPTE2094-40") || line.contains("(HDR10+)") {
+            info.hdr10_plus = true;
+        } else if line.contains("DOVI configuration record:") {
+            if info.dovi_profile.is_none() {
+                info.dovi_profile = labelled_u32(line, "profile:");
+            }
+            if info.dovi_compat_id.is_none() {
+                info.dovi_compat_id = labelled_u32(line, "compatibility id:");
             }
         } else if let Some(position) = line.find("color_range:") {
             // e.g. `color_range:tv color_space:bt2020nc color_primaries:bt2020 color_trc:smpte2084`
@@ -1349,6 +1378,28 @@ Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'clip.mp4':
     }
 
     #[test]
+    fn showinfo_probe_distinguishes_hdr10_plus_dynamic_metadata_and_dolby_vision_profiles() {
+        let plus = parse_showinfo_color([
+            "[Parsed_showinfo_0 @ 1] n:   0 pts: 0 fmt:yuv420p10le s:3840x2160",
+            "[Parsed_showinfo_0 @ 1]   side data - HDR Dynamic Metadata SMPTE2094-40 (HDR10+): application version: 1, num_windows: 1",
+            "color_range:tv color_space:bt2020nc color_primaries:bt2020 color_trc:smpte2084",
+        ].map(str::to_string));
+        assert!(plus.hdr10_plus && plus.dovi_profile.is_none());
+        let p8 = parse_showinfo_color([
+            "[Parsed_showinfo_0 @ 1] n:   0 pts: 0 fmt:yuv420p10le s:3840x2076",
+            "  DOVI configuration record: version: 1.0, profile: 8, level: 6, rpu flag: 1, el flag: 0, bl flag: 1, compatibility id: 1, compression: 0",
+            "color_range:tv color_space:bt2020nc color_primaries:bt2020 color_trc:smpte2084",
+        ].map(str::to_string));
+        assert_eq!((p8.dovi_profile, p8.dovi_compat_id), (Some(8), Some(1)));
+        assert!(!p8.hdr10_plus);
+        let p5 = parse_showinfo_color([
+            "[Parsed_showinfo_0 @ 1] n:   0 pts: 0 fmt:yuv420p10le s:3840x1608",
+            "  DOVI configuration record: version: 1.0, profile: 5, level: 6, rpu flag: 1, el flag: 0, bl flag: 1, compatibility id: 0, compression: 0",
+        ].map(str::to_string));
+        assert_eq!((p5.dovi_profile, p5.dovi_compat_id), (Some(5), Some(0)));
+    }
+
+    #[test]
     fn colour_fidelity_rejects_lost_tags_and_8bit_hdr_but_accepts_preserved_10bit() {
         let source = VideoColorInfo {
             pix_fmt: Some("yuv420p10le".into()),
@@ -1358,6 +1409,9 @@ Input #0, mov,mp4,m4a,3gp,3g2,mj2, from 'clip.mp4':
             transfer: Some("smpte2084".into()),
             mastering: Some("has_primaries:1 has_luminance:1 r(0.6800,0.3200) g(0.2650,0.6900) b(0.1500 0.0600) wp(0.3127, 0.3290) min_luminance=0.000100, max_luminance=1000.000000".into()),
             content_light: Some("MaxCLL=1000, MaxFALL=400".into()),
+            hdr10_plus: false,
+            dovi_profile: None,
+            dovi_compat_id: None,
         };
         assert!(color_fidelity_issues(&source, &source).is_empty(), "an identical 10-bit copy is faithful");
         let args = color_tag_args(&source);

@@ -22,8 +22,10 @@ use std::sync::mpsc::{self, Receiver, Sender, TryRecvError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::ffmpeg::{command_with_no_window, probe_media};
+use crate::ffmpeg::{command_with_no_window, probe_media, probe_video_color};
 use crate::formats::{audio_encode_args_for, backend_by_key, build_video_args_for, template_by_id, AudioCodec, Quality, Resolution};
+use crate::hdr2sdr::{self, HdrTreatment};
+use crate::p0::with_frame_filters_and_tone_map;
 
 /// Longest slice actually encoded for an estimate, in seconds.
 pub const SAMPLE_SECS: f64 = 1.5;
@@ -134,6 +136,19 @@ pub fn sample_command(
     start_sec: f64,
     sample_secs: f64,
 ) -> Result<Vec<String>, String> {
+    sample_command_for_source(req, output_path, start_sec, sample_secs, None)
+}
+
+/// Same trial encode, optionally through the automatic HDR→SDR chain that the
+/// real worker will apply to this source. `tone_map` is `None` for ordinary
+/// SDR and for callers that only inspect the argument construction.
+fn sample_command_for_source(
+    req: &EstimateRequest,
+    output_path: &Path,
+    start_sec: f64,
+    sample_secs: f64,
+    tone_map: Option<&str>,
+) -> Result<Vec<String>, String> {
     let backend = backend_by_key(&req.backend_key).ok_or_else(|| format!("unknown encoder backend {}", req.backend_key))?;
     let template = template_by_id(&req.template_id).ok_or_else(|| format!("unknown output template {}", req.template_id))?;
     if backend.video != template.video {
@@ -175,6 +190,12 @@ pub fn sample_command(
     } else if matches!(template.audio, AudioCodec::PcmS24le) {
         args.push("-c:a".into());
         args.push(template.audio.encoder().into());
+    }
+    if let Some(chain) = tone_map {
+        // The grey suggested size must describe the mapped SDR picture the
+        // worker will really encode, not an unconverted HDR source.
+        args = with_frame_filters_and_tone_map(&args, None, None, Some(chain));
+        args.extend(hdr2sdr::sdr_output_tag_args());
     }
     args.push(output_path.to_string_lossy().into_owned());
     Ok(args)
@@ -290,8 +311,18 @@ pub fn estimate_sample(req: &EstimateRequest, cancel: &JobCancel) -> Result<Samp
         return Err("canceled".into());
     }
     let (start, sample_secs, output_secs) = plan_sample(info.duration, req.window)?;
+    // Automatic colour policy applies to estimates too. A short HDR sample is
+    // decoded and mapped on the estimator's own background thread; any HDR
+    // the converter cannot safely map simply makes the real estimate
+    // unavailable, leaving the clearly-labelled coarse fallback in the UI.
+    let color = probe_video_color(&req.ffmpeg, &req.source).unwrap_or_default();
+    let tone_map = match hdr2sdr::treatment(&color) {
+        HdrTreatment::PassThrough => None,
+        HdrTreatment::ToneMap(source) => Some(hdr2sdr::tone_map_filter(source, &color)),
+        HdrTreatment::Unsupported(_) => return Err("source HDR variant cannot be converted automatically".into()),
+    };
     let output = temp_output_path(template.extension());
-    let args = sample_command(req, &output, start, sample_secs)?;
+    let args = sample_command_for_source(req, &output, start, sample_secs, tone_map.as_deref())?;
     let mut cmd = command_with_no_window(&args[0]);
     cmd.args(&args[1..]);
     let result = run_cancelable(cmd, cancel);
@@ -549,6 +580,22 @@ mod tests {
         let mut bad = request();
         bad.backend_key = "hevc_cpu".into();
         assert!(sample_command(&bad, out, 0.0, 1.0).is_err());
+    }
+
+    #[test]
+    fn hdr_sampling_uses_the_same_automatic_tone_map_chain_and_marks_the_sample_sdr() {
+        let req = request();
+        let info = crate::ffmpeg::VideoColorInfo { content_light: Some("MaxCLL=4000, MaxFALL=1200".into()), ..Default::default() };
+        let chain = crate::hdr2sdr::tone_map_filter(crate::hdr2sdr::HdrSource::Pq, &info);
+        let args = sample_command_for_source(&req, Path::new("C:/tmp/sample.mp4"), 12.5, 1.5, Some(&chain)).unwrap();
+        let join = args.join(" ");
+        let pair = |a: &str, b: &str| args.windows(2).any(|w| w[0] == a && w[1] == b);
+        assert!(pair("-vf", &chain), "sample must use the real automatic colour chain: {join}");
+        assert!(pair("-color_trc", "bt709") && pair("-color_primaries", "bt709") && pair("-colorspace", "bt709"));
+        assert!(args.iter().filter(|a| *a == "-vf").count() == 1, "one composed graph, not a duplicate -vf: {join}");
+        // Ordinary SDR requests remain byte-for-byte the old command.
+        let sdr = sample_command(&req, Path::new("C:/tmp/sample.mp4"), 12.5, 1.5).unwrap();
+        assert!(!sdr.contains(&"-vf".to_string()) && !sdr.contains(&"-color_trc".to_string()));
     }
 
     #[test]

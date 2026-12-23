@@ -29,6 +29,7 @@ test-hooks = []
 # custom WAV playback through winmm, and the hidden notification window.
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Gdi",
     "Win32_Media_Audio",
     "Win32_Security",
     "Win32_Storage_FileSystem",

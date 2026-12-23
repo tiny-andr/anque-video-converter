@@ -185,7 +185,9 @@ pub fn target_video_args(backend: &Backend, video_kbps: u32, pass: Option<u8>) -
         // bufSize uses the conventional two-second window.
         "h264_intel" | "hevc_intel" | "intel" => {
             let cap = video_kbps.saturating_mul(2).max(video_kbps).to_string() + "k";
-            args.extend(["-preset".into(), "7".into(), "-b:v".into(), kbps.clone(), "-maxrate".into(), kbps.clone(), "-bufsize".into(), cap]);
+            // QSV preset 7 is veryfast, 1 is veryslow. Target-size mode also
+            // needs the quality-biased preset, not the speed-biased one.
+            args.extend(["-preset".into(), "1".into(), "-b:v".into(), kbps.clone(), "-maxrate".into(), kbps.clone(), "-bufsize".into(), cap]);
         }
         "h264_nvidia" | "hevc_nvidia" | "nvidia" => {
             let cap = video_kbps.saturating_mul(2).max(video_kbps).to_string() + "k";
@@ -349,7 +351,7 @@ mod tests {
         let aom = target_video_args(backend_by_key("cpu_aom").unwrap(), 900, Some(2)).join(" ");
         assert!(aom.contains("-cpu-used 6") && aom.contains("-pass 2"), "{aom}");
         let qsv = target_video_args(backend_by_key("hevc_intel").unwrap(), 900, None).join(" ");
-        assert!(qsv.contains("-preset 7") && qsv.contains("-maxrate 900k") && qsv.contains("-bufsize 1800k"), "{qsv}");
+        assert!(qsv.contains("-preset 1") && qsv.contains("-maxrate 900k") && qsv.contains("-bufsize 1800k"), "{qsv}");
         assert!(target_video_args(backend_by_key("prores_cpu").unwrap(), 900, None).is_empty());
     }
 

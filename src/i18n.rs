@@ -348,6 +348,8 @@ strings! {
     "log_resume_failed" => { en: "Could not resume the batch: {err}", zh: "继续转换失败：{err}", ja: "変換を再開できませんでした: {err}" },
     "resume_failed_title" => { en: "Could not resume", zh: "无法继续转换", ja: "変換を再開できませんでした" },
     "log_finalizing" => { en: "Finalizing {container}: {path}", zh: "正在生成 {container}：{path}", ja: "{container} を書き出し中: {path}" },
+    "log_color_adapted" => { en: "HDR video detected ({kind}) — colours adapted automatically for ordinary SDR screens: {path}", zh: "检测到 {kind} 视频，已自动适配普通屏幕色彩（SDR）：{path}", ja: "HDR 動画（{kind}）を検出。通常の SDR 画面向けに色を自動変換しました: {path}" },
+    "chip_auto_color" => { en: "Colour auto-adapted", zh: "色彩已自动适配", ja: "色を自動調整済み" },
     "finalizing_container" => { en: "Finalizing {container}…", zh: "正在生成 {container}…", ja: "{container} を書き出し中…" },
     "log_paused_discarded" => { en: "Stopping paused batch: unfinished work is discarded and will return to Pending.", zh: "正在停止已暂停的批次：未完成的进度将丢弃，文件会回到待转换。", ja: "一時停止中のバッチを停止しています: 未完了の進捗を破棄し、変換待ちに戻します。" },
     "close_pause_title" => { en: "How should this conversion end?", zh: "要怎样结束这次转换？", ja: "この変換をどのように終了しますか？" },

@@ -3147,6 +3147,27 @@ impl HeadlessSession {
                 }));
                 false
             }
+            WorkerEvent::ColorAdapted { batch_id, idx, source } => {
+                let Some(active) = self.active.as_ref().filter(|a| a.batch_id == batch_id) else { return false };
+                let Some(&id) = active.item_ids.get(idx) else { return false };
+                let task_id = active.task_id;
+                let path = active
+                    .source_paths
+                    .get(&id)
+                    .cloned()
+                    .or_else(|| self.queue.iter().find(|q| q.id == id).map(|q| q.path.clone()))
+                    .unwrap_or_default();
+                let line = tf(self.language, "log_color_adapted", &[("kind", source.label()), ("path", &path)]);
+                self.log_event(line, "normal");
+                self.push_event(json!({
+                    "type": "color_adapted",
+                    "batch_id": batch_id,
+                    "task_id": task_id,
+                    "file_id": id,
+                    "source": source.label(),
+                }));
+                false
+            }
             WorkerEvent::FileFinalizing { batch_id, idx } => {
                 let Some(active) = self.active.as_mut().filter(|a| a.batch_id == batch_id) else { return false };
                 if active.state == "paused" {

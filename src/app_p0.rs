@@ -243,6 +243,11 @@ impl ConverterApp {
     fn p0_row_chips(&self, id: ItemId) -> Vec<String> {
         let Some(ex) = self.extras.get(&id) else { return Vec::new() };
         let mut chips = Vec::new();
+        // Passive runtime feedback from the worker: the source was recognised
+        // as HDR and adapted automatically. There is no control to enable.
+        if self.active_items.iter().find(|f| f.id == id).and_then(|f| f.auto_color).is_some() {
+            chips.push(tr(self.lang, "chip_auto_color").to_string());
+        }
         if let Some(t) = ex.trim {
             chips.push(tf(
                 self.lang,

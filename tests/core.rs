@@ -782,11 +782,12 @@ fn aac_bitrate_follows_the_quality_tier() {
 }
 
 #[test]
-fn medium_is_the_old_setting_unchanged() {
+fn legacy_av1_medium_rate_control_stays_unchanged_except_qsv_preset_is_not_veryfast() {
     let original: &[(&str, &[&str])] = &[
         ("nvidia", &["-preset", "p7", "-rc", "vbr", "-cq", "28", "-b:v", "0", "-tune", "hq"]),
         ("amd", &["-quality", "quality", "-rc", "cqp", "-qp_i", "28", "-qp_p", "28"]),
-        ("intel", &["-preset", "7", "-global_quality", "28"]),
+        // QSV numeric presets run backwards: 7 is veryfast, 1 is veryslow.
+        ("intel", &["-preset", "1", "-global_quality", "28"]),
         ("cpu", &["-preset", "6", "-crf", "30"]),
         ("cpu_aom", &["-cpu-used", "6", "-crf", "30"]),
     ];
@@ -811,7 +812,7 @@ fn high_and_low_arguments_per_backend() {
         ("amd",
          &["-quality", "quality", "-rc", "cqp", "-qp_i", "22", "-qp_p", "22"],
          &["-quality", "quality", "-rc", "cqp", "-qp_i", "34", "-qp_p", "34"]),
-        ("intel", &["-preset", "7", "-global_quality", "22"], &["-preset", "7", "-global_quality", "34"]),
+        ("intel", &["-preset", "1", "-global_quality", "22"], &["-preset", "1", "-global_quality", "34"]),
         ("cpu", &["-preset", "6", "-crf", "24"], &["-preset", "6", "-crf", "36"]),
         ("cpu_aom", &["-cpu-used", "6", "-crf", "24"], &["-cpu-used", "6", "-crf", "36"]),
     ];
@@ -927,7 +928,7 @@ fn backends_are_in_preference_order() {
     assert_eq!(knob_summary("nvidia", Quality::Medium), "CQ 28 · VBR · P7");
     assert_eq!(knob_summary("cpu", Quality::Low), "CRF 36 · Preset 6");
     assert_eq!(knob_summary("amd", Quality::High), "QP 22 · CQP");
-    assert_eq!(knob_summary("intel", Quality::Medium), "Global Q 28 · Preset 7");
+    assert_eq!(knob_summary("intel", Quality::Medium), "Global Q 28 · veryslow");
     assert_eq!(knob_summary("cpu_aom", Quality::High), "CRF 24 · cpu-used 6");
 }
 

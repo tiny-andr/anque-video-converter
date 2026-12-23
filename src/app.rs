@@ -13,6 +13,7 @@ use eframe::egui::{
 
 use crate::estimate::{EstimateRequest, EstimateWindow, SampleEstimator};
 use crate::ffmpeg::FfmpegSource;
+use crate::hdr2sdr::HdrSource;
 use crate::i18n::{tf, tr, Lang};
 use crate::formats::{
     backend_by_key, backends_for, build_video_args_for, default_template, first_backend_for, knob_summary_for, scale_filter,
@@ -185,6 +186,10 @@ struct FileItem {
     planned: Option<String>,
     status: RowStatus,
     expanded: bool,
+    /// Runtime-only feedback: the worker detected this HDR source and is
+    /// automatically adapting its colours to SDR. Cleared when a fresh run
+    /// claims the item; never a user setting.
+    auto_color: Option<HdrSource>,
 }
 
 impl FileItem {
@@ -198,7 +203,7 @@ impl FileItem {
             .filter(|e| !e.is_empty())
             .unwrap_or_else(|| "FILE".to_string());
         let size = std::fs::metadata(p).ok().filter(|m| m.is_file()).map(|m| m.len());
-        FileItem { id, path, name, folder, ext, size, planned: None, status: RowStatus::Pending, expanded: false }
+        FileItem { id, path, name, folder, ext, size, planned: None, status: RowStatus::Pending, expanded: false, auto_color: None }
     }
 }
 
@@ -3401,8 +3406,18 @@ fn handle_shell_open_paths(&mut self, paths: Vec<String>) {
                     let Some(file) = self.active_items.iter_mut().find(|f| f.id == id) else { continue };
                     file.status = RowStatus::Running { pct: saved_pct, eta: None, finalizing: false };
                     file.expanded = false;
+                    file.auto_color = None;
                     let path = file.path.clone();
                     let line = tf(lang, "log_queued", &[("path", &path)]);
+                    self.log_normal(line);
+                }
+                WorkerEvent::ColorAdapted { batch_id, idx, source } => {
+                    let Some(batch) = self.batch.as_ref().filter(|b| b.id == batch_id) else { continue };
+                    let Some(id) = batch.item_ids.get(idx).copied() else { continue };
+                    let Some(file) = self.active_items.iter_mut().find(|f| f.id == id) else { continue };
+                    file.auto_color = Some(source);
+                    let path = file.path.clone();
+                    let line = tf(lang, "log_color_adapted", &[("kind", source.label()), ("path", &path)]);
                     self.log_normal(line);
                 }
                 WorkerEvent::FileProgress { batch_id, idx, pct, eta, .. } => {
