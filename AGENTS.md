@@ -37,7 +37,7 @@ Windows 10/11 x64 原生桌面应用：Rust + egui/eframe（glow），纯 Rust �
 | 目的 | 命令 / 说明 |
 |---|---|
 | 默认验证 | `cargo test --offline --locked`，必须全绿 |
-| 测试接口默认套件 | `cargo test --offline --locked --features test-hooks`；`test-hooks` 会覆盖 `target/release`，跑过它必须重新做不带该 feature 的 release 构建 |
+| 测试接口默认套件 | `cargo test --offline --locked --features test-hooks`（debug，不碰 `target/release`）；需要带接口的可执行文件给 `tools/test-hooks-smoke.ps1` 时用 `cargo build --offline --locked --features bundled,test-hooks`，产物在 `target/debug/anque_video_converter.exe`。`build.rs` 直接拒绝 release + `test-hooks`，不要再想办法把测试接口编进 `target/release` |
 | 真实媒体 E2E | `#[ignore]` 用例会启动真实 FFmpeg，按需跑相关文件，例如 `cargo test --offline --locked --test p1_e2e -- --ignored --test-threads=1`；不要用默认套件全绿冒充实跑过 E2E |
 | 常规发行构建 | `cargo build --release --offline --locked`，更新 `target/release/anque_video_converter.exe`；用户实测的是这个 release 二进制，只跑 debug 或只跑测试不算交付 |
 | 完整打包 | `build.bat`：校验/获取固定版本运行时 → `--features bundled` 构建 → 暂存 `dist\` → Inno Setup 6 生成安装包；会动 `dist/`，只在需要打包或发版时跑 |
@@ -69,3 +69,20 @@ Windows 10/11 x64 原生桌面应用：Rust + egui/eframe（glow），纯 Rust �
 - scratch、探针、截图、测试媒体、一次性脚本、中间日志一律放项目内 `tmp/`（已忽略）；成品不放 `tmp/`，完成后删除自己的 MB 级临时产物，仓库根目录不新增临时文件。
 - **未经用户本轮明确同意，不执行 `git add` / `git commit` / `git commit --amend` / `git merge` / `git reset` / `git push`**。改完验证通过就停，改动留在工作区并告诉用户改了哪些文件；是否提交由用户决定。
 - 不要改动或清理不是本次任务产生的并行改动、暂存内容或其他分支/worktree；破坏性操作先列清单并确认。
+
+## 7. 规则与强制手段
+
+规则必须配一个让它不能悄悄复发的东西；没有自动手段的只留给需要判断的选择。改代码时发现规则没有被强制，先补强制再谈文档。
+
+| 规则 | 强制手段（本地与 CI 跑同一条命令） |
+|---|---|
+| 长期偏好只按单个键落盘；草稿、任务快照、侧栏工作副本和测试夹具绝不写进用户配置 | `settings::Preference` 是唯一写入口：每个变体只对应一个校验过的键，草稿配方没有变体；GUI 只有 `ConverterApp::new()` 绑定真实设置路径，`from_saved()` 为 `None`。由 `settings::preference_tests::*`、`app::preference_persistence_tests::*` 锁定 |
+| 编码器预设/码控语义按家族声明一次；目标大小参数、两遍判断、UI 摘要都从后端自己的档位表派生，不许按后端 key 手抄第二份 | `formats::EncoderFamily` + `Backend.family`（穷尽 `match`）；QSV 预设只用语义常量 `QSV_PRESET_VERYSLOW`；`tests/formats_core.rs::every_qsv_path_uses_the_quality_biased_preset_and_summarizes_what_it_sends`、`target_size::tests::target_video_args_replace_quality_tiers_for_every_lossy_backend` 的固定参数继承断言 |
+| `target/release/anque_video_converter.exe` 只能来自不带 `test-hooks` 的 release 构建 | `build.rs` 对 release + `test-hooks` 直接报错并给出 debug 命令；CI 同跑负向构建检查 |
+| 文档里的三语键、占位符、调色板、版本与相对链接和代码一致 | `tests/core.rs::strings_have_unique_keys_and_every_language`、`format_placeholders_match_across_languages`；`tests/docs_contract.rs`（色板=`theme.rs`、`update.json`=`Cargo.toml`、相对链接可解析） |
+| libx265 CPU 的质量档与目标大小路径都必须带 `bframes=0`；能力与降级靠真实试跑，不猜 | `tests/formats_core.rs::libx265_cpu_tiers_disable_b_frames_for_lossless_segmentation`、`target_size::tests::*`；真实 FFmpeg E2E 是 `#[ignore]`，改到对应管线时按第 4 节按需实跑，不能拿默认套件冒充实测 |
+| 成片绝不覆盖已有文件，原片只读 | `tests/core.rs::existing_file_in_the_output_folder_is_not_replaced`、`existing_file_is_never_reused`、`work_name_never_collides_with_final`；真实发布走 `naming.rs` + `worker.rs` 的原子不覆盖路径 |
+| 每次改完编译规范 release 二进制并实测 | 第 4 节 release 命令；这是交付动作，没有测试能替操作者确认 `target/release` 已被更新。带 `test-hooks` 的构建不再能污染它 |
+| 未经本轮明确同意不执行 `git add/commit/amend/merge/reset/push`；真实媒体路径、私有目录不进入受版本控制文件 | 需要判断与授权，无仓库内自动强制；评审和提交者自行把关 |
+
+新增或修改一条规则时：能架构消灭就删掉这条；只能测试就写会真失败的测试；只剩判断题才写进本表或上文。

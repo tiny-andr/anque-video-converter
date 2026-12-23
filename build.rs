@@ -1,4 +1,21 @@
 fn main() {
+    // The opt-in test interface must never replace the shipped artifact.
+    // `target/release/anque_video_converter.exe` is what the operator runs;
+    // a release build with `test-hooks` historically overwrote it with an
+    // instrumented binary that was then easy to ship or test by mistake.
+    // Cargo has no per-feature output directory, so refuse that combination
+    // at compile time. Debug builds keep the hooks in target/debug, a
+    // separate path the canonical release build never touches.
+    let hooks_requested = std::env::var_os("CARGO_FEATURE_TEST_HOOKS").is_some();
+    let release_profile = std::env::var("PROFILE").as_deref() == Ok("release");
+    if hooks_requested && release_profile {
+        panic!(
+            "refusing to build `test-hooks` in the release profile: it would overwrite the canonical \
+             target/release/anque_video_converter.exe. Build the instrumented binary in debug instead: \
+             `cargo build --offline --locked --features bundled,test-hooks` (output: \
+             target/debug/anque_video_converter.exe), or drop `test-hooks` for the release build."
+        );
+    }
     println!("cargo:rerun-if-changed=assets/app.ico");
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=vendor/ffmpeg/ffmpeg.exe");

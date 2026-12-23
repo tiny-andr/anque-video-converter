@@ -5,7 +5,7 @@
 ## 构建与验证
 
 - 默认验证：`cargo test --offline --locked`。
-- 发行构建：`build.bat`。跑过 `--features test-hooks` 或 `tools/test-hooks-smoke.ps1` 后，`target\release` 会被测试版覆盖，必须重新做不带 `test-hooks` 的发行构建。
+- 发行构建：`build.bat`。带 `test-hooks` 的可执行文件只允许 debug 构建（`target\debug\anque_video_converter.exe`）；`build.rs` 会让 release + `test-hooks` 直接编译失败，`target\release` 只存放正式发行构建。
 - 捆绑的 FFmpeg、libmpv 只放 git 忽略目录；发行包保留 MIT 与 FFmpeg GPLv3 许可说明。
 
 ## 不可交易的边界

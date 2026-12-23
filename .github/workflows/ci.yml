@@ -1,0 +1,33 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      # Populate the locked crate cache once, then run the exact offline
+      # command every contributor and agent runs locally.
+      - name: Fetch locked crates
+        run: cargo fetch --locked
+
+      - name: Default test suite
+        run: cargo test --offline --locked
+
+      # Same negative check as the local proof: an instrumented release build
+      # must be refused by build.rs before it can overwrite target/release.
+      - name: Refuse test-hooks in the release profile
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false
+          cargo build --release --offline --locked --features test-hooks 2>&1 | Out-Host
+          $code = $LASTEXITCODE
+          if ($code -eq 0) { throw "release build with test-hooks unexpectedly succeeded" }
+          Write-Host "Refused as required (exit $code)"
+          exit 0
