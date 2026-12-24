@@ -22,3 +22,7 @@
 2. 先上传不可变资产：原始 `dist\anque_video_converter.exe` 给应用内更新，安装包给新用户。资产 URL 带版本号，发布后不复用。
 3. 用最终分发的原始 exe 计算 `sha256` 与 `size`，更新 `update.json` 和三语 notes，最后提交并推送清单。清单最后生效，出错时回滚清单即可停止提示。
 4. 不改已发布清单的语义；notes 写给从任意旧版直接升上来的用户。
+
+## 发布记录
+
+v1.1.1 发布（2026-12-25）：`main` 推送并创建轻量标签 `v1.1.1`，GitHub Release <https://github.com/tiny-andr/anque-video-converter/releases/tag/v1.1.1> 为 Latest（非 draft、非 prerelease）。本次新增原生无界面 CLI（同一主程序支持探测、估算、`run`、`session` 与三语帮助），以及按模板映射的 `--accelerator auto|nvidia|amd|intel|cpu` 人类友好编码器选择和真实本机推荐。`cargo test --offline --locked` 全绿（库 204 通过 / 3 忽略、主程序 4、CLI 23、核心集成 69、文档契约 3、引擎契约 6，其余既有可选端到端项忽略）；`build.bat` 使用 `--features bundled` 完成发行构建与 Inno Setup 编译。Release 资产包含 `AnqueVideoConverter-Setup-1.1.1.exe`（67,317,480 字节，SHA-256 `f740e58d1be9dbb162eeba5fab0c622c1876c7e20805ed2692a23f9d705a623c`）、`anque_video_converter.exe`（119,981,056 字节，SHA-256 `b3304973a1fcd902364f3aca83fe8446818bc5c7cd7f030b8937380e3d6bd97f`）及三份许可说明。`update.json` 指向原始 exe，其大小与摘要须与 Release 资产和清单一致。发行原始 exe 实测 `--version` 输出 `1.1.1`、中文帮助包含 `--accelerator`，真实合成样片经 `--template hevc-mp4 --accelerator intel --quality low` 转码成功，成片探测 50 帧 / 25 fps / AAC。

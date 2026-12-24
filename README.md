@@ -2,7 +2,7 @@
 
 **English** | [简体中文](README.zh-CN.md) | [日本語](README.ja.md)
 
-A Windows desktop app that batch-converts videos to multiple output formats. Version 1.1.0 is the current native **Rust + egui** release: multiple codecs, containers and an **Output template** picker with **H.264/AVC + AAC + MP4** as the default, frame-exact trim, target-size encoding, ordered merge, subtitles, interface scaling and Explorer integration, plus a standard Windows installer. The product and repository are named **Anque Video Converter** / `anque-video-converter`.
+A Windows desktop app that batch-converts videos to multiple output formats. Version 1.1.1 is the current native **Rust + egui** release: multiple codecs, containers and an **Output template** picker with **H.264/AVC + AAC + MP4** as the default, frame-exact trim, target-size encoding, ordered merge, subtitles, interface scaling and Explorer integration, plus a native headless CLI and a standard Windows installer. The product and repository are named **Anque Video Converter** / `anque-video-converter`.
 
 ![Anque Video Converter, light theme](docs/screenshot-light-en.png)
 

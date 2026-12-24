@@ -1,18 +1,18 @@
 {
   "schema": 1,
-  "version": "1.1.0",
+  "version": "1.1.1",
   "channel": "stable",
-  "published_at": "2026-12-23T03:45:30Z",
+  "published_at": "2026-12-24T21:35:19Z",
   "notes": {
-    "zh": "• 新增仅复制视频流的高速分离导出、帧精确剪辑、音频提取、独立音轨、仅换封装与可选响度标准化。\n• 新增目标大小编码、多视频有序合并、自定义输出文件名，以及软字幕与统一样式的硬字幕烧录。\n• 新增任务成功通知与四档提示音音量；设置中提供标准 / 大 / 特大界面缩放，并优化字体层级、窗口居中与跨显示器拖动。\n• 资源管理器视频右键菜单新增带 Anque 图标的「使用 Anque Video Converter 打开」，多选视频会汇入同一窗口。\n• 安装包已内置 libmpv 预览运行库；从 1.0.5 应用内更新只替换主程序，若要使用新增的剪辑画面预览，请再运行 v1.1.0 安装包。",
-    "ja": "• Separate の映像ストリームをコピーする高速書き出し、フレーム単位のトリム、音声のみの抽出、独立した音声トラック、コンテナ変換のみ、任意のラウドネス正規化を追加しました。\n• 目標サイズ指定エンコード、複数動画の順序付き結合、カスタム出力名、ソフト字幕と統一スタイルのハード字幕焼き込みを追加しました。\n• タスク成功通知と 4 段階の通知音音量を追加しました。設定で UI 拡縮（標準／大／特大）を選べ、文字の階層、ウィンドウの中央配置、モニターをまたぐドラッグも改善しました。\n• エクスプローラーの動画右クリックメニューに Anque のアイコン付きで「使用 Anque Video Converter 打开」を追加し、複数選択した動画も同じウィンドウにまとめて開けるようになりました。\n• インストーラーに libmpv プレビュー ランタイムを同梱しました。1.0.5 からのアプリ内更新は実行ファイルだけを置き換えるため、新しいトリム プレビューを使うには v1.1.0 インストーラーを実行してください。",
-    "en": "• Fast video stream-copy exports for Separate, frame-exact trim ranges, audio-only extraction, separate audio tracks, remux-only output and optional loudness normalization.\n• Target-size encoding, ordered merge for multiple videos, custom output names, soft subtitles and unified hard-subtitle burn-in styling.\n• Task-success notifications with four chime volume levels; interface scale presets (Standard, Large, Extra Large), clearer typography hierarchy, centered windows and smoother dragging across monitors.\n• Explorer's video right-click menu now opens one or several selected videos in the same Anque window, with the Anque icon.\n• The installer now bundles the libmpv preview runtime. An in-app update from 1.0.5 replaces only the main executable; to use the new trim preview, run the v1.1.0 installer once."
+    "zh": "• 新增原生无界面命令行：同一个 anque_video_converter.exe 通过 -h、run、session 等子命令完成探测、体积估算、转码、剪辑、字幕、合并与队列控制；双击或无参数启动仍进入原来的图形界面。\n• 编码器选择更简单：通常不用指定，自动优先可用硬件并回退 CPU；需要时可用 --accelerator auto|nvidia|amd|intel|cpu 按模板自动选择，encoders 会直接给出本机推荐。\n• 命令行支持逐行 JSON 事件与汇总、明确退出码、运行中暂停/继续/停止，以及可编排多任务和逐文件剪辑/字幕的 session；帮助、手册和 SKILL 文档提供中文、日语和英语说明。",
+    "ja": "• ネイティブのヘッドレス CLI を追加しました。同じ anque_video_converter.exe の -h、run、session などのサブコマンドで、プローブ、サイズ見積もり、変換、トリム、字幕、結合、キューの操作ができます。ダブルクリックや引数なしの起動は従来どおり GUI です。\n• エンコーダーの選択が簡単になりました。通常は指定不要で、使えるハードウェアを優先し、なければ CPU に回ります。必要なら --accelerator auto|nvidia|amd|intel|cpu がテンプレートに合わせて選び、encoders はこの PC でのおすすめを表示します。\n• CLI は NDJSON のイベントと集計、明確な終了コード、実行中の一時停止・再開・停止に対応し、session では複数タスクやファイルごとのトリム・字幕を扱えます。ヘルプ、マニュアル、SKILL ドキュメントは中国語・日本語・英語で用意しました。",
+    "en": "• New native headless CLI: the same anque_video_converter.exe handles probing, size estimates, transcoding, trimming, subtitles, merging and queue control through -h, run, session and other subcommands. Double-click or launch with no arguments still opens the GUI.\n• Easier encoder choice: normally specify nothing; automatic selection prefers working hardware and falls back to CPU. When needed, --accelerator auto|nvidia|amd|intel|cpu maps to the right encoder for the chosen template, and encoders shows the real recommendation for this PC.\n• Command-line runs emit NDJSON events and a summary, return clear exit codes, accept pause/resume/stop while running, and session supports multi-task queues plus per-file trim and subtitles. Help, the manual and the SKILL document ship in Chinese, Japanese and English."
   },
   "downloads": {
     "windows-x86_64": {
-      "url": "https://github.com/tiny-andr/anque-video-converter/releases/download/v1.1.0/anque_video_converter.exe",
-      "sha256": "083df4328b5a9d79ff9ad224a9fb9f76d7b342e0675e7323afaa0c56ded76650",
-      "size": 119304704
+      "url": "https://github.com/tiny-andr/anque-video-converter/releases/download/v1.1.1/anque_video_converter.exe",
+      "sha256": "b3304973a1fcd902364f3aca83fe8446818bc5c7cd7f030b8937380e3d6bd97f",
+      "size": 119981056
     }
   }
 }

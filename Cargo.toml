@@ -1,6 +1,6 @@
 [package]
 name = "anque-video-converter"
-version = "1.1.0"
+version = "1.1.1"
 edition = "2021"
 rust-version = "1.85"
 description = "Batch-convert videos to H.264, H.265, AV1, VP9 and ProRes with hardware acceleration, bundled ffmpeg, and a native Rust + egui interface."
