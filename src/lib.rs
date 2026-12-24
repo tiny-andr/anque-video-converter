@@ -9,6 +9,7 @@
 pub mod app;
 pub mod batch_plan;
 pub mod cli;
+pub mod engine;
 pub mod explorer;
 pub mod estimate;
 pub mod ffmpeg;

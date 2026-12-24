@@ -5,21 +5,19 @@
 //! and only serves `127.0.0.1` with a mandatory bearer token.
 
 pub mod http;
-pub mod session;
 
-pub use session::HeadlessSession;
+pub use crate::engine::session;
+pub use crate::engine::session::HeadlessSession;
+pub use crate::engine::{ServerShared, API_VERSION};
 
 use std::fs;
 use std::io::Write;
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
 use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-
-/// Version of the local test API.
-pub const API_VERSION: u32 = 1;
 
 // ---------------------------------------------------------------- startup config
 
@@ -168,45 +166,6 @@ impl std::fmt::Display for ServerError {
 
 impl std::error::Error for ServerError {}
 
-// ---------------------------------------------------------------- shared state
-
-pub struct ServerShared {
-    pub token: String,
-    pub session: Mutex<HeadlessSession>,
-    pub cv: Condvar,
-    pub shutting_down: AtomicBool,
-    pub active_connections: AtomicUsize,
-    pub port: AtomicU16,
-    pub pump: Mutex<Option<JoinHandle<()>>>,
-}
-
-impl ServerShared {
-    pub fn lock_session(&self) -> MutexGuard<'_, HeadlessSession> {
-        self.session.lock().unwrap_or_else(|e| e.into_inner())
-    }
-
-    pub fn is_shutting_down(&self) -> bool {
-        self.shutting_down.load(Ordering::SeqCst)
-    }
-
-    /// Begin shutdown exactly once: wake long-poll waiters and the accept loop.
-    pub fn begin_shutdown(&self) {
-        let first = !self.shutting_down.swap(true, Ordering::SeqCst);
-        self.cv.notify_all();
-        if first {
-            let port = self.port.load(Ordering::SeqCst);
-            if port != 0 {
-                let addr = SocketAddr::from(([127, 0, 0, 1], port));
-                let _ = TcpStream::connect_timeout(&addr, Duration::from_millis(500));
-            }
-        }
-    }
-
-    pub fn notify_events(&self) {
-        self.cv.notify_all();
-    }
-}
-
 // ---------------------------------------------------------------- ready file
 
 struct ReadyFileGuard {
@@ -323,15 +282,8 @@ pub fn spawn(config: StartupConfig) -> Result<RunningServer, ServerError> {
         .map_err(|e| ServerError::Io(format!("cannot read bound address: {e}")))?
         .port();
     let guard = ReadyFileGuard::create(&config.ready_file, port)?;
-    let shared = Arc::new(ServerShared {
-        token: config.token.clone(),
-        session: Mutex::new(session),
-        cv: Condvar::new(),
-        shutting_down: AtomicBool::new(false),
-        active_connections: AtomicUsize::new(0),
-        port: AtomicU16::new(port),
-        pump: Mutex::new(None),
-    });
+    let shared = Arc::new(ServerShared::new(session, config.token.clone()));
+    shared.port.store(port, Ordering::SeqCst);
     let accept_shared = Arc::clone(&shared);
     let join = std::thread::spawn(move || {
         let _guard = guard;

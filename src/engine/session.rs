@@ -25,7 +25,7 @@ use crate::settings::{self, SavedState, SettingsRecord};
 use crate::subtitles;
 use crate::task_exec::{prepare_batch, PrepareError};
 use crate::task_model::{
-    classify_worker_failure, classify_failure, FailureReason, FailureReport, Lifecycle, Task, TaskInput, TaskKind,
+    classify_worker_failure, FailureReason, Lifecycle, Task, TaskInput, TaskKind,
     TaskParams, TaskQueue, TaskState,
 };
 use crate::theme::{ThemeKind, UiScale};
@@ -35,6 +35,7 @@ use super::API_VERSION;
 
 const EVENT_CAPACITY: usize = 4096;
 
+#[derive(Debug)]
 pub enum ActionEffect {
     None,
     Shutdown,
@@ -120,6 +121,16 @@ struct QueueItem {
     planned_sidecar: Option<String>,
 }
 
+/// Result of asking the sealed-task queue for the next batch. The caller
+/// emits the single terminal `run_finished` once dispatch is exhausted.
+enum DispatchOutcome {
+    Batch(u64),
+    /// Nothing runnable was found and no task failed preflight.
+    Exhausted,
+    /// At least one task failed preflight during this call (or a chain of calls).
+    PreflightFailed,
+}
+
 #[derive(Clone, Debug)]
 struct CompletedItem {
     id: u64,
@@ -144,6 +155,7 @@ struct SessionStash {
     prores_profile: ProResProfile,
     resolution: Resolution,
     file_name_mode: FileNameMode,
+    custom_name: String,
     output_content: OutputContent,
     audio_format: AudioFormat,
     remux_only: bool,
@@ -494,7 +506,8 @@ fn req_u64_array(obj: &Map<String, Value>, key: &str) -> Result<Vec<u64>, ApiErr
 // ---------------------------------------------------------------- session
 
 pub struct HeadlessSession {
-    config_path: PathBuf,
+    config: crate::engine::ConfigAccess,
+    output_policy: crate::engine::OutputPolicy,
     output_root: PathBuf,
     token: String,
     ffmpeg: Option<String>,
@@ -507,6 +520,7 @@ pub struct HeadlessSession {
     prores_profile: ProResProfile,
     resolution: Resolution,
     file_name_mode: FileNameMode,
+    custom_name: String,
     concurrency: i64,
     language: Lang,
     theme: ThemeKind,
@@ -543,19 +557,51 @@ pub struct HeadlessSession {
 }
 
 impl HeadlessSession {
+    /// Test-adapter compatible constructor: reads/writes `config_path` and
+    /// confines all outputs to `output_root`.
     pub fn open(config_path: &Path, output_root: &Path, ffmpeg: Option<String>) -> Result<Self, String> {
-        fs::create_dir_all(output_root).map_err(|e| format!("cannot create output root: {e}"))?;
-        let root_canon = fs::canonicalize(output_root).map_err(|e| format!("cannot resolve output root: {e}"))?;
-        let map = settings::load_settings(config_path);
+        let mut session = Self::open_with(crate::engine::SessionOptions {
+            config: crate::engine::ConfigAccess::ReadWrite(config_path.to_path_buf()),
+            output_policy: crate::engine::OutputPolicy::Under(output_root.to_path_buf()),
+            ffmpeg,
+            token: None,
+        })?;
+        session.log_event(format!("Test mode ready (API v{})", crate::engine::API_VERSION), "normal");
+        Ok(session)
+    }
+
+    pub fn open_with(options: crate::engine::SessionOptions) -> Result<Self, String> {
+        use crate::engine::{ConfigAccess, OutputPolicy};
+        let map = match &options.config {
+            ConfigAccess::None => Map::new(),
+            ConfigAccess::ReadOnly(path) | ConfigAccess::ReadWrite(path) => settings::load_settings(path),
+        };
         let saved = SavedState::from_map(&map);
-        let output_dir = choose_initial_output_dir(&saved.output_dir, &root_canon);
+        let (root_canon, output_dir) = match &options.output_policy {
+            OutputPolicy::Under(root) => {
+                fs::create_dir_all(root).map_err(|e| format!("cannot create output root: {e}"))?;
+                let canon = fs::canonicalize(root).map_err(|e| format!("cannot resolve output root: {e}"))?;
+                let dir = choose_initial_output_dir(&saved.output_dir, &canon);
+                (canon, dir)
+            }
+            OutputPolicy::Any => {
+                let fallback = settings::default_output_dir();
+                let candidate = saved.output_dir.trim();
+                let usable = !candidate.is_empty()
+                    && Path::new(candidate).is_absolute()
+                    && !Path::new(candidate).components().any(|c| matches!(c, Component::ParentDir));
+                (PathBuf::from(&fallback), if usable { display_path(Path::new(candidate)) } else { fallback })
+            }
+        };
         let language = saved.language.as_deref().and_then(Lang::from_key).unwrap_or(Lang::En);
         let theme = saved.theme.as_deref().and_then(ThemeKind::from_key).unwrap_or(ThemeKind::Dark);
-        let mut session = HeadlessSession {
-            config_path: config_path.to_path_buf(),
+        let token = options.token.unwrap_or_default();
+        let session = HeadlessSession {
+            config: options.config,
+            output_policy: options.output_policy,
             output_root: root_canon,
-            token: String::new(),
-            ffmpeg,
+            token,
+            ffmpeg: options.ffmpeg,
             ffmpeg_ok: None,
             output_dir,
             template: default_template(),
@@ -567,6 +613,7 @@ impl HeadlessSession {
             prores_profile: ProResProfile::DEFAULT,
             resolution: Resolution::DEFAULT,
             file_name_mode: FileNameMode::DEFAULT,
+            custom_name: String::new(),
             concurrency: saved.concurrency,
             language,
             theme,
@@ -597,7 +644,6 @@ impl HeadlessSession {
             run_tasks_finished: 0,
             task_mode: false,
         };
-        session.log_event(format!("Test mode ready (API v{API_VERSION})"), "normal");
         Ok(session)
     }
 
@@ -605,6 +651,9 @@ impl HeadlessSession {
         if self.edit.is_some() {
             return;
         }
+        let crate::engine::ConfigAccess::ReadWrite(config_path) = &self.config else {
+            return;
+        };
         let rec = SettingsRecord {
             output_dir: &self.output_dir,
             concurrency: self.concurrency,
@@ -619,7 +668,14 @@ impl HeadlessSession {
             context_menu_enabled: self.context_menu_enabled,
         };
         let map = rec.to_map();
-        let _ = settings::save_settings(&map, &self.config_path);
+        let _ = settings::save_settings(&map, config_path);
+    }
+
+    fn output_dir_allowed(&self, canon: &Path) -> bool {
+        match &self.output_policy {
+            crate::engine::OutputPolicy::Any => canon.is_dir(),
+            crate::engine::OutputPolicy::Under(root) => canon.is_dir() && canon.starts_with(root),
+        }
     }
 
     /// Remember the bearer token so logs, errors and snapshots never retain it.
@@ -754,9 +810,7 @@ impl HeadlessSession {
             prores_profile: self.prores_profile,
             resolution: self.resolution,
             file_name_mode: self.file_name_mode,
-            // The headless surface does not expose the draft's custom text
-            // yet; Custom derives its default from the first source there.
-            custom_name: String::new(),
+            custom_name: self.custom_name.clone(),
             output_dir: self.output_dir.clone(),
             output_content: self.output_content,
             audio_format: self.audio_format,
@@ -775,6 +829,7 @@ impl HeadlessSession {
         self.prores_profile = p.prores_profile;
         self.resolution = p.resolution;
         self.file_name_mode = p.file_name_mode;
+        self.custom_name = p.custom_name.clone();
         self.output_dir = p.output_dir.clone();
         self.output_content = p.output_content;
         self.audio_format = p.audio_format;
@@ -795,6 +850,7 @@ impl HeadlessSession {
             "prores_profile": p.prores_profile.key(),
             "resolution": p.resolution.key(),
             "file_name_mode": p.file_name_mode.key(),
+            "custom_name": p.custom_name,
             "output_dir": p.output_dir,
             "output_content": p.output_content.key(),
             "audio_format": p.audio_format.key(),
@@ -813,9 +869,6 @@ impl HeadlessSession {
             TaskState::Queued => "queued",
             TaskState::Running => "running",
             TaskState::Interrupted { .. } => "interrupted",
-            // The headless queue still moves a finished task into `completed`
-            // and out of `tasks` for API compatibility; the GUI keeps it in
-            // place. Both read the same shared TaskQueue model.
             TaskState::Completed { .. } => "completed",
         };
         let inputs: Vec<Value> = task
@@ -836,6 +889,7 @@ impl HeadlessSession {
             "checked": task.checked,
             "state": state,
             "completed_inputs": task.state.completed_inputs(),
+            "completion": task.state.completion_counts().map(|(done, failed)| json!({"done": done, "failed": failed})),
             "params": Self::params_json(&task.params),
             "inputs": inputs,
         })
@@ -912,12 +966,14 @@ impl HeadlessSession {
         }
         let ancestor_canon = fs::canonicalize(&ancestor)
             .map_err(|_| ApiError::invalid_argument("output_dir cannot be resolved"))?;
-        if !ancestor_canon.starts_with(&self.output_root) {
-            return Err(ApiError::invalid_argument("output_dir must be inside the test output root"));
+        if let crate::engine::OutputPolicy::Under(root) = &self.output_policy {
+            if !ancestor_canon.starts_with(root) {
+                return Err(ApiError::invalid_argument("output_dir must be inside the test output root"));
+            }
         }
         fs::create_dir_all(&candidate).map_err(|_| ApiError::invalid_argument("output_dir cannot be created"))?;
         let canon = fs::canonicalize(&candidate).map_err(|_| ApiError::invalid_argument("output_dir cannot be resolved"))?;
-        if !canon.is_dir() || !canon.starts_with(&self.output_root) {
+        if !self.output_dir_allowed(&canon) {
             return Err(ApiError::invalid_argument("output_dir must be inside the test output root"));
         }
         Ok(display_path(&canon))
@@ -934,6 +990,7 @@ impl HeadlessSession {
             "prores_profile": self.prores_profile.key(),
             "resolution": self.resolution.key(),
             "file_name_mode": self.file_name_mode.key(),
+            "custom_name": self.custom_name,
             "concurrency": self.concurrency,
             "output_content": self.output_content.key(),
             "audio_format": self.audio_format.key(),
@@ -1179,7 +1236,7 @@ impl HeadlessSession {
             fs::create_dir_all(&out_dir).map_err(|_| ApiError::invalid_argument("output_dir cannot be created"))?;
         }
         let canon_out = fs::canonicalize(&out_dir).map_err(|_| ApiError::invalid_argument("output_dir is not available"))?;
-        if !canon_out.starts_with(&self.output_root) {
+        if !self.output_dir_allowed(&canon_out) {
             return Err(ApiError::invalid_argument("output_dir must be inside the test output root"));
         }
         self.output_dir = display_path(&canon_out);
@@ -1282,6 +1339,7 @@ impl HeadlessSession {
         });
         self.begin_run();
         self.lifecycle = Lifecycle::Running;
+        self.push_event(json!({"type": "run_started", "run_id": self.run_id}));
         // Log the run and announce the batch.
         let audio_only_now = output_content == OutputContent::AudioOnly;
         if copy_video_stream {
@@ -1320,6 +1378,7 @@ impl HeadlessSession {
             return Ok(json!({
                 "batch_id": batch_id,
                 "run_id": self.run_id,
+                "lifecycle": self.lifecycle.key(),
                 "backend": backend_key,
                 "template": template.id,
                 "output_content": output_content.key(),
@@ -1389,6 +1448,7 @@ impl HeadlessSession {
         Ok(json!({
             "batch_id": batch_id,
             "run_id": self.run_id,
+            "lifecycle": self.lifecycle.key(),
             "backend": backend_key,
             "template": template.id,
             "output_content": output_content.key(),
@@ -1497,6 +1557,7 @@ impl HeadlessSession {
             prores_profile: self.prores_profile,
             resolution: self.resolution,
             file_name_mode: self.file_name_mode,
+            custom_name: self.custom_name.clone(),
             output_content: self.output_content,
             audio_format: self.audio_format,
             remux_only: self.remux_only,
@@ -1517,6 +1578,7 @@ impl HeadlessSession {
         self.prores_profile = stash.prores_profile;
         self.resolution = stash.resolution;
         self.file_name_mode = stash.file_name_mode;
+        self.custom_name = stash.custom_name;
         self.output_content = stash.output_content;
         self.audio_format = stash.audio_format;
         self.remux_only = stash.remux_only;
@@ -1540,6 +1602,7 @@ impl HeadlessSession {
                 "prores_profile",
                 "resolution",
                 "file_name_mode",
+                "custom_name",
                 "output_dir",
                 "output_content",
                 "audio_format",
@@ -1599,6 +1662,9 @@ impl HeadlessSession {
         if let Some(v) = obj.get("file_name_mode") {
             let key = v.as_str().ok_or_else(|| ApiError::invalid_argument("file_name_mode must be a string"))?;
             p.file_name_mode = FileNameMode::from_key(key).ok_or_else(|| ApiError::invalid_argument("unknown file_name_mode"))?;
+        }
+        if let Some(v) = obj.get("custom_name") {
+            p.custom_name = v.as_str().ok_or_else(|| ApiError::invalid_argument("custom_name must be a string"))?.to_string();
         }
         if let Some(v) = obj.get("output_dir") {
             let raw = v.as_str().ok_or_else(|| ApiError::invalid_argument("output_dir must be a string"))?;
@@ -1753,6 +1819,73 @@ impl HeadlessSession {
         let mut params = self.current_task_params();
         if let Some(v) = obj.get("params") {
             params = self.parse_task_params(params, v)?;
+        }
+        // Freeze an encoder that was actually proven usable. The draft's
+        // placeholder backend must never reach the worker as an implicit
+        // hardware choice.
+        if params.uses_video_encoder() {
+            let video = params.template.video;
+            let explicit = obj
+                .get("params")
+                .and_then(Value::as_object)
+                .map(|m| m.contains_key("backend"))
+                .unwrap_or(false);
+            if explicit {
+                let backend = backend_by_key(&params.backend_key)
+                    .filter(|b| b.video == video)
+                    .ok_or_else(|| ApiError::invalid_argument("backend does not belong to the template codec"))?;
+                let ff = self.ensure_ffmpeg()?;
+                let ok = match self.availability.get(backend.key).copied() {
+                    Some(value) => value,
+                    None => {
+                        let probed = ffmpeg::probe_backend(&ff, backend);
+                        self.availability.insert(backend.key, probed);
+                        probed
+                    }
+                };
+                if !ok {
+                    self.log_event(format!("Encoder unavailable: {}", backend.key), "bad");
+                    return Err(ApiError::conflict("backend_unavailable", "encoder could not be started"));
+                }
+                self.selected_backend = Some(backend.key);
+                params.backend_key = backend.key.to_string();
+            } else if let Some(key) = self
+                .selected_backend
+                .and_then(backend_by_key)
+                .filter(|b| b.video == video)
+                .map(|b| b.key)
+            {
+                params.backend_key = key.to_string();
+            } else {
+                let ff = self.ensure_ffmpeg()?;
+                let mut pick: Option<&'static str> = None;
+                for backend in backends_for(video) {
+                    let ok = match self.availability.get(backend.key).copied() {
+                        Some(value) => value,
+                        None => {
+                            let probed = ffmpeg::probe_backend(&ff, backend);
+                            self.availability.insert(backend.key, probed);
+                            probed
+                        }
+                    };
+                    if ok {
+                        pick = Some(backend.key);
+                        break;
+                    }
+                }
+                match pick {
+                    Some(key) => {
+                        self.selected_backend = Some(key);
+                        params.backend_key = key.to_string();
+                        self.log_event(format!("Encoder: {key}"), "accent");
+                    }
+                    None => {
+                        let line = tf(self.language, "log_no_encoder_codec", &[("codec", video.display())]);
+                        self.log_event(line, "bad");
+                        return Err(ApiError::conflict("no_encoder", "no usable encoder is available for this video codec"));
+                    }
+                }
+            }
         }
         let mut inputs: Vec<TaskInput> = Vec::new();
         let has_paths = obj.contains_key("paths");
@@ -2065,20 +2198,59 @@ impl HeadlessSession {
         }
     }
 
-    /// Prepare and spawn the next checked runnable task. Returns its batch id
-    /// when a worker batch was actually launched.
-    fn dispatch_next_task(&mut self) -> Option<u64> {
+    /// Final outcome counts across every input of a sealed task, including
+    /// files already published or failed before an interruption. Completed
+    /// records are newest-first, so the first record per input wins.
+    fn task_outcome_counts(&self, task: &Task) -> (usize, usize) {
+        let mut seen = HashSet::new();
+        let (mut done, mut failed) = (0usize, 0usize);
+        for item in &self.completed {
+            if item.task_id != Some(task.id)
+                || !task.inputs.iter().any(|input| input.id == item.id)
+                || !seen.insert(item.id)
+            {
+                continue;
+            }
+            if item.failed {
+                failed += 1;
+            } else {
+                done += 1;
+            }
+        }
+        // Merge joins all segments into one deliverable; only one result is
+        // reported even if an implementation emitted a terminal item per input.
+        if task.params.merge_sequence {
+            return if failed > 0 { (0, 1) } else if done > 0 { (1, 0) } else { (0, 0) };
+        }
+        (done, failed)
+    }
+
+    /// Prepare and spawn the next checked runnable task.
+    fn dispatch_next_task(&mut self) -> DispatchOutcome {
         if self.lifecycle != Lifecycle::Running || self.active.is_some() {
-            return None;
+            return DispatchOutcome::Exhausted;
         }
         loop {
             let Some(task_id) = self.tasks.next_runnable().map(|t| t.id) else {
-                return None;
+                return DispatchOutcome::Exhausted;
             };
-            let Some(task) = self.tasks.get(task_id).cloned() else { return None };
+            let Some(task) = self.tasks.get(task_id).cloned() else { return DispatchOutcome::Exhausted };
             let pending: Vec<TaskInput> = self.tasks.pending_inputs(task_id).into_iter().cloned().collect();
             if pending.is_empty() {
-                self.tasks.remove(task_id);
+                if task.state.is_interrupted() {
+                    // A Stop landed after every input had already settled.
+                    // Keep the slot and record the final outcome, never drop it.
+                    let (done, failed) = self.task_outcome_counts(&task);
+                    self.tasks.mark_completed(task_id, done, failed);
+                    self.push_event(json!({
+                        "type": "task_finished",
+                        "task_id": task_id,
+                        "done": done,
+                        "failed": failed,
+                    }));
+                } else {
+                    self.tasks.remove(task_id);
+                }
                 continue;
             }
             let run_task = Task {
@@ -2133,7 +2305,7 @@ impl HeadlessSession {
                         .unwrap_or_default();
                     let source_paths: HashMap<u64, String> = pending.iter().map(|i| (i.id, i.path.clone())).collect();
                     let tasks_total = self.run_tasks_finished
-                        + self.tasks.tasks().iter().filter(|t| t.checked).count() as u64;
+                        + self.tasks.tasks().iter().filter(|t| t.checked && !self.tasks.pending_inputs(t.id).is_empty()).count() as u64;
                     self.tasks.set_state(task_id, TaskState::Running);
                     self.active = Some(ActiveBatch {
                         batch_id,
@@ -2197,7 +2369,7 @@ impl HeadlessSession {
                         let line = tf(self.language, "log_output_planned", &[("src", src), ("dst", dst)]);
                         self.log_event(line, "normal");
                     }
-                    return Some(batch_id);
+                    return DispatchOutcome::Batch(batch_id);
                 }
                 Err(err) => {
                     let (reason, raw) = self.prepare_error_report(&err);
@@ -2218,21 +2390,24 @@ impl HeadlessSession {
                             },
                         );
                     }
-                    self.tasks.remove(task_id);
+                    let failed_inputs = task.inputs.len();
+                    self.tasks.mark_completed(task_id, 0, failed_inputs);
                     self.push_event(json!({
                         "type": "task_failed",
                         "task_id": task_id,
                         "error": error,
                     }));
                     self.log_event(tf(self.language, "log_task_preflight_failed", &[("name", &task.inputs[0].path), ("err", &raw)]), "bad");
-                    if self.lifecycle == Lifecycle::Running {
-                        if let Some(next_batch) = self.dispatch_next_task() {
-                            return Some(next_batch);
+                    return if self.lifecycle == Lifecycle::Running {
+                        match self.dispatch_next_task() {
+                            DispatchOutcome::Batch(id) => DispatchOutcome::Batch(id),
+                            // This call attempted a task and it failed, even if
+                            // there is nothing left after it.
+                            DispatchOutcome::Exhausted | DispatchOutcome::PreflightFailed => DispatchOutcome::PreflightFailed,
                         }
-                        self.lifecycle = Lifecycle::Stopped;
-                        self.push_event(json!({"type": "run_finished", "run_id": self.run_id, "started": true, "stopped": false}));
-                    }
-                    return None;
+                    } else {
+                        DispatchOutcome::PreflightFailed
+                    };
                 }
             }
         }
@@ -2246,7 +2421,7 @@ impl HeadlessSession {
         if self.edit.is_some() {
             return Err(ApiError::conflict("task_editing", "finish or cancel the snapshot edit before starting"));
         }
-        if let Some(v) = obj.get("task_ids") {
+        if obj.get("task_ids").is_some() {
             let ids = req_u64_array(obj, "task_ids")?;
             let all: Vec<u64> = self.tasks.tasks().iter().map(|t| t.id).collect();
             for id in &ids {
@@ -2258,17 +2433,23 @@ impl HeadlessSession {
                 self.tasks.set_checked(id, ids.contains(&id));
             }
         }
-        if !self.tasks.tasks().iter().any(|t| t.checked) {
+        if !self.tasks.has_checked_runnable() {
             return Err(ApiError::conflict("no_tasks_checked", "no checked tasks to run"));
         }
         self.ensure_ffmpeg()?;
         self.begin_run();
         self.lifecycle = Lifecycle::Running;
         self.push_event(json!({"type": "run_started", "run_id": self.run_id}));
-        let batch_id = self.dispatch_next_task();
+        let (batch_id, attempted) = match self.dispatch_next_task() {
+            DispatchOutcome::Batch(id) => (Some(id), true),
+            DispatchOutcome::Exhausted => (None, false),
+            DispatchOutcome::PreflightFailed => (None, true),
+        };
         if batch_id.is_none() {
             self.lifecycle = Lifecycle::Stopped;
-            self.push_event(json!({"type": "run_finished", "run_id": self.run_id, "started": false, "stopped": false}));
+            // Exactly one terminal event per run. A preflight failure still
+            // counts as attempted so consumers report exit 1, not "nothing".
+            self.push_event(json!({"type": "run_finished", "run_id": self.run_id, "started": attempted, "stopped": false}));
         }
         Ok(json!({
             "run_id": self.run_id,
@@ -2324,6 +2505,33 @@ impl HeadlessSession {
                 json!({"template": template.id, "backend": self.selected_backend})
             }
             "select_backend" => self.action_select_backend(obj)?,
+            "select_backend_auto" => {
+                check_keys(obj, &[])?;
+                self.selected_backend = None;
+                json!({"backend": "auto"})
+            }
+            "set_custom_name" => {
+                check_keys(obj, &["name"])?;
+                self.custom_name = req_str(obj, "name")?.to_string();
+                self.log_event(format!("Custom name: {}", self.custom_name), "normal");
+                json!({"custom_name": self.custom_name})
+            }
+            "set_merge_sequence" => {
+                check_keys(obj, &["enabled"])?;
+                let enabled = req_bool(obj, "enabled")?;
+                self.merge_sequence = enabled;
+                self.refresh_planned();
+                json!({"merge_sequence": enabled})
+            }
+            "set_subtitle_style" => {
+                check_keys(obj, &["id", "style"])?;
+                let id = req_u64(obj, "id")?;
+                self.require_pending_id(id)?;
+                let style = crate::subtitle_style::SubtitleStyle::from_key(req_str(obj, "style")?)
+                    .ok_or_else(|| ApiError::invalid_argument("style must be auto or unified"))?;
+                self.extras.entry(id).or_default().subtitle_style = style;
+                json!({"id": id, "subtitle_style": style.key()})
+            }
             "redetect_encoders" => self.action_redetect(obj)?,
             "start" => {
                 if self.task_mode || !self.tasks.is_empty() {
@@ -2451,12 +2659,14 @@ impl HeadlessSession {
                 }
                 let ancestor_canon = fs::canonicalize(&ancestor)
                     .map_err(|_| ApiError::invalid_argument("output_dir cannot be resolved"))?;
-                if !ancestor_canon.starts_with(&self.output_root) {
-                    return Err(ApiError::invalid_argument("output_dir must be inside the test output root"));
+                if let crate::engine::OutputPolicy::Under(root) = &self.output_policy {
+                    if !ancestor_canon.starts_with(root) {
+                        return Err(ApiError::invalid_argument("output_dir must be inside the test output root"));
+                    }
                 }
                 fs::create_dir_all(&candidate).map_err(|_| ApiError::invalid_argument("output_dir cannot be created"))?;
                 let canon = fs::canonicalize(&candidate).map_err(|_| ApiError::invalid_argument("output_dir cannot be resolved"))?;
-                if !canon.is_dir() || !canon.starts_with(&self.output_root) {
+                if !self.output_dir_allowed(&canon) {
                     return Err(ApiError::invalid_argument("output_dir must be inside the test output root"));
                 }
                 self.output_dir = display_path(&canon);
@@ -2931,16 +3141,22 @@ impl HeadlessSession {
                 if self.draft_locked() {
                     return Err(ApiError::conflict("batch_busy", "a batch is currently active"));
                 }
-                check_keys(obj, &["id", "ordinal"])?;
+                check_keys(obj, &["id", "ordinal", "out_dir"])?;
                 let id = req_u64(obj, "id")?;
                 let ordinal = req_u64(obj, "ordinal")?;
+                // An explicit destination is a one-off extraction choice and
+                // must never rewrite the draft/task output directory.
+                let out_dir = match obj.get("out_dir") {
+                    Some(Value::String(raw)) => PathBuf::from(self.canonical_output_dir(raw)?),
+                    Some(_) => return Err(ApiError::invalid_argument("out_dir must be an absolute path string")),
+                    None => PathBuf::from(&self.output_dir),
+                };
                 self.require_pending_id(id)?;
                 let source = self.queue_path(id).unwrap_or_default();
                 // Output folder must still resolve inside the test root.
-                let out_dir = PathBuf::from(&self.output_dir);
                 let canon = fs::canonicalize(&out_dir)
                     .map_err(|_| ApiError::invalid_argument("output_dir is not available"))?;
-                if !canon.is_dir() || !canon.starts_with(&self.output_root) {
+                if !self.output_dir_allowed(&canon) {
                     return Err(ApiError::invalid_argument("output_dir must be inside the test output root"));
                 }
                 let ff = self.ensure_ffmpeg()?;
@@ -3401,16 +3617,36 @@ impl HeadlessSession {
                 self.log_event(line, if stopped_flag { "dim" } else { "good" });
                 if let Some(tid) = task_id {
                     self.run_tasks_finished += 1;
+                    // Count every input outcome for this task, including the
+                    // portion that completed before an earlier Stop.
+                    let (total_done, total_failed) = self
+                        .tasks
+                        .get(tid)
+                        .cloned()
+                        .map(|task| self.task_outcome_counts(&task))
+                        .unwrap_or((done_count, failed_count));
                     if stopped_flag {
                         self.tasks.mark_interrupted(tid, finished_ids.clone());
                         self.lifecycle = Lifecycle::Stopped;
                         let remaining = self.tasks.pending_inputs(tid).len();
-                        self.push_event(json!({
-                            "type": "task_interrupted",
-                            "task_id": tid,
-                            "completed_inputs": finished_ids,
-                            "remaining": remaining,
-                        }));
+                        if remaining == 0 {
+                            // The Stop arrived only after every input settled;
+                            // report the completed task rather than a partial one.
+                            self.tasks.mark_completed(tid, total_done, total_failed);
+                            self.push_event(json!({
+                                "type": "task_finished",
+                                "task_id": tid,
+                                "done": total_done,
+                                "failed": total_failed,
+                            }));
+                        } else {
+                            self.push_event(json!({
+                                "type": "task_interrupted",
+                                "task_id": tid,
+                                "completed_inputs": finished_ids,
+                                "remaining": remaining,
+                            }));
+                        }
                         self.push_event(json!({
                             "type": "run_finished",
                             "run_id": self.run_id,
@@ -3418,15 +3654,15 @@ impl HeadlessSession {
                             "stopped": true,
                         }));
                     } else {
-                        self.tasks.remove(tid);
+                        self.tasks.mark_completed(tid, total_done, total_failed);
                         self.push_event(json!({
                             "type": "task_finished",
                             "task_id": tid,
-                            "done": done_count,
-                            "failed": failed_count,
+                            "done": total_done,
+                            "failed": total_failed,
                         }));
                         if self.lifecycle == Lifecycle::Running {
-                            if self.dispatch_next_task().is_none() {
+                            if !matches!(self.dispatch_next_task(), DispatchOutcome::Batch(_)) {
                                 self.lifecycle = Lifecycle::Stopped;
                                 self.push_event(json!({"type": "run_finished", "run_id": self.run_id, "started": true, "stopped": false}));
                             }
@@ -3435,6 +3671,12 @@ impl HeadlessSession {
                 } else {
                     self.lifecycle = Lifecycle::Stopped;
                     self.refresh_planned();
+                    self.push_event(json!({
+                        "type": "run_finished",
+                        "run_id": self.run_id,
+                        "started": true,
+                        "stopped": stopped_flag,
+                    }));
                 }
                 drop(active);
                 drop(control);
@@ -3446,6 +3688,10 @@ impl HeadlessSession {
 
 /// Pump thread: consumes worker events, updates the session and wakes long-poll waiters.
 pub fn spawn_pump(shared: Arc<super::ServerShared>, rx: Receiver<WorkerEvent>) -> std::thread::JoinHandle<()> {
+    spawn_pump_named(shared, rx)
+}
+
+fn spawn_pump_named(shared: Arc<super::ServerShared>, rx: Receiver<WorkerEvent>) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         let mut rx = rx;
         loop {

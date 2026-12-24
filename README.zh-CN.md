@@ -6,6 +6,15 @@
 
 ![Anque Video Converter 浅色主题](docs/screenshot-light-en.png)
 
+## 无界面命令行（CLI）
+
+同一个 `anque_video_converter.exe` 现在原生支持完全无窗口的 CLI：`anque_video_converter.exe -h` 直接打印帮助、不建窗口；`formats`、`encoders`、`probe`、`subtitles`、`estimate`、`run` 和可交互的 `session` 覆盖只读探测、全部内置任务类型、逐文件剪辑/字幕、响度、目标大小、有序合并、进度、暂停/继续/停止和明确退出码。无参数启动、双击和只给文件路径仍走原 GUI。完整说明见 [docs/CLI.md](docs/CLI.md)。
+
+```powershell
+.\anque_video_converter.exe run "D:\clips\episode.mp4" --out "D:\out"
+.\anque_video_converter.exe --help
+```
+
 ## 能做什么
 
 - **两个清楚的列表：待转换队列 + 已完成。** 可以添加文件、添加文件夹、把文件/文件夹/`list.txt` 拖进窗口，或用命令行传入路径。新任务带着中性空环和 **待转换** 字样排在 **待转换队列** 里，没跑完之前不会被叫作「完成」。**开始转换** 只提交待转换队列：成功的文件立刻移到下方 **已完成** 列表，带上绿色勾留作历史；再次点击开始不会重跑它们，直接添加下一批文件即可，不用清空任何列表。列表采用紧凑行设计（46 px 行距），默认窗口能同时放下十几个任务，空列表会把空间让给满的列表。

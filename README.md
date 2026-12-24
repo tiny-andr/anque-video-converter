@@ -6,6 +6,15 @@ A Windows desktop app that batch-converts videos to multiple output formats. Ver
 
 ![Anque Video Converter, light theme](docs/screenshot-light-en.png)
 
+## Headless command line (CLI)
+
+The same `anque_video_converter.exe` now has a native, windowless CLI for all transcode work. `anque_video_converter.exe -h` prints help without creating a window; `formats`, `encoders`, `probe`, `subtitles`, `estimate`, `run` and the stateful `session` REPL cover inspection, every built-in task kind, per-file trim/subtitles, loudness, target size, ordered merge, progress, pause/resume/stop and exit codes. Plain double-click, no-argument launch and bare file paths still open the GUI as before. See [docs/CLI.md](docs/CLI.md) for the full reference.
+
+```powershell
+.\anque_video_converter.exe run "D:\clips\episode.mp4" --out "D:\out"
+.\anque_video_converter.exe --help
+```
+
 ## What it does
 
 - **Two clear lists: Pending queue and Completed.** Add files, add a folder, drag files/folders/`list.txt` onto the window, or pass paths on the command line. New tasks wait in **Pending queue** with a neutral ring and the word **Pending** — nothing is called done before it has run. **Start Conversion** submits only that pending queue: finished files move to **Completed** with a green check and stay there as history, so pressing Start again never re-encodes them and you can add the next batch without clearing anything. Rows are compact (46 px pitch) so a dozen tasks fit in the default window, and an empty list yields its space to the full one.

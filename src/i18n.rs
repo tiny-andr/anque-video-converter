@@ -30,9 +30,11 @@ impl Lang {
 
     pub fn from_key(key: &str) -> Option<Lang> {
         match key {
-            "zh" => Some(Lang::Zh),
-            "ja" => Some(Lang::Ja),
-            "en" => Some(Lang::En),
+            // CLI docs use zh-CN; saved GUI preferences and automation use
+            // zh/ja/en. Accept both spellings as the same language.
+            "zh" | "zh-CN" => Some(Lang::Zh),
+            "ja" | "ja-JP" => Some(Lang::Ja),
+            "en" | "en-US" => Some(Lang::En),
             _ => None,
         }
     }

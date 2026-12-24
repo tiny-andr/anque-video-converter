@@ -5629,6 +5629,9 @@ mod task_ui_state_tests {
 
     static OPENED_FOLDERS: Mutex<Vec<String>> = Mutex::new(Vec::new());
     static REVEALED_FILES: Mutex<Vec<String>> = Mutex::new(Vec::new());
+    /// These two recorders are process-global test sinks. Tests that clear and
+    /// assert them must hold this guard for the whole clear/act/assert span.
+    static EXPLORER_RECORDER_TESTS: Mutex<()> = Mutex::new(());
     static SUCCESS_NOTICES: Mutex<Vec<(String, String, u8)>> = Mutex::new(Vec::new());
 
     /// Default sink for unrelated state tests: never show real OS notices or
@@ -5754,6 +5757,7 @@ mod task_ui_state_tests {
 
     #[test]
     fn double_clicking_a_completed_task_reveals_its_first_published_result_file() {
+        let _recorder_guard = EXPLORER_RECORDER_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let base = std::env::temp_dir().join(format!("anque-task-reveal-first-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         std::fs::create_dir_all(&base).unwrap();
@@ -5908,6 +5912,7 @@ mod task_ui_state_tests {
 
     #[test]
     fn task_card_double_click_opens_its_own_output_folder_without_touching_draft_or_editor() {
+        let _recorder_guard = EXPLORER_RECORDER_TESTS.lock().unwrap_or_else(|e| e.into_inner());
         let base = std::env::temp_dir().join(format!("anque-task-double-click-open-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&base);
         let out_a = base.join("first output");

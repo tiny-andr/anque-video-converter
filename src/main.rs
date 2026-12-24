@@ -1,4 +1,7 @@
-#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+// Console subsystem in every profile so the same release exe behaves like a
+// normal CLI: shells and scripts wait for it and capture its stdout/stderr.
+// A GUI launch that owns a freshly-created console hides that console at
+// runtime instead (see hide_owned_console_for_gui).
 
 use std::sync::Arc;
 
@@ -204,17 +207,44 @@ fn startup_window_for_zoom(saved_logical: [f32; 2], zoom_factor: f32, work_area_
     }
 }
 
+/// A double-clicked console-subsystem exe gets its own console window. Hide
+/// and detach it for GUI launches only when no parent shell shares it; a GUI
+/// started from an existing terminal must not hide the user's terminal.
+#[cfg(windows)]
+fn hide_owned_console_for_gui() {
+    use windows_sys::Win32::System::Console::{FreeConsole, GetConsoleProcessList, GetConsoleWindow};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{ShowWindow, SW_HIDE};
+    unsafe {
+        let hwnd = GetConsoleWindow();
+        if hwnd.is_null() {
+            return;
+        }
+        let mut pids = [0u32; 4];
+        let count = GetConsoleProcessList(pids.as_mut_ptr(), pids.len() as u32);
+        if count == 1 {
+            ShowWindow(hwnd, SW_HIDE);
+            FreeConsole();
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn hide_owned_console_for_gui() {}
+
 fn main() -> eframe::Result<()> {
-    // `--update-result <report.json>` is reserved for the relaunch performed by
-    // the updater; everything else stays a file/folder argument as before.
-    // `--test-mode` only ever starts the opt-in loopback test server.
-    let parsed = anque_video_converter::cli::parse_args(std::env::args().skip(1));
-    let mode = match anque_video_converter::cli::resolve_mode(parsed.clone(), cfg!(feature = "test-hooks")) {
-        Ok(mode) => mode,
-        Err(err) => std::process::exit(err.exit_code()),
+    // Explicit CLI commands/help/version stay headless and exit before any
+    // eframe/winit initialization. Legacy GUI launches (no args, bare paths,
+    // updater/Explorer flags) and the opt-in debug test server keep working.
+    let invocation = match anque_video_converter::cli::classify(std::env::args().skip(1).collect(), cfg!(feature = "test-hooks")) {
+        Ok(inv) => inv,
+        Err(err) => {
+            eprintln!("error: {err}");
+            std::process::exit(err.exit);
+        }
     };
-    match mode {
-        anque_video_converter::cli::RunMode::TestServer => {
+    let parsed = match invocation {
+        anque_video_converter::cli::Invocation::Gui(parsed) => parsed,
+        anque_video_converter::cli::Invocation::TestServer => {
             #[cfg(feature = "test-hooks")]
             {
                 std::process::exit(anque_video_converter::test_hooks::run_from_env());
@@ -224,8 +254,9 @@ fn main() -> eframe::Result<()> {
                 std::process::exit(2);
             }
         }
-        anque_video_converter::cli::RunMode::Gui => {}
-    }
+        other => std::process::exit(anque_video_converter::cli::run(other)),
+    };
+    hide_owned_console_for_gui();
     let initial: Vec<String> = parsed.initial;
     let update_report: Option<std::path::PathBuf> = parsed.update_report;
     let opened_from_shell = parsed.shell_open;

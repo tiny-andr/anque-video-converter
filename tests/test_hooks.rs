@@ -3107,14 +3107,23 @@ fn oversized_event_wait_does_not_block_other_requests() {
 #[test]
 fn test_hooks_sources_do_not_reference_preview_or_libmpv() {
     let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let mut files = vec![manifest.join("src").join("cli.rs")];
-    for entry in std::fs::read_dir(manifest.join("src").join("test_hooks")).unwrap() {
-        let path = entry.unwrap().path();
-        if path.extension().and_then(|e| e.to_str()) == Some("rs") {
-            files.push(path);
+    // The headless engine and the CLI now live outside the debug-only module;
+    // keep the "no preview/libmpv" guard over all of them, recursively.
+    fn collect_rs(dir: &Path, files: &mut Vec<std::path::PathBuf>) {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                collect_rs(&path, files);
+            } else if path.extension().and_then(|e| e.to_str()) == Some("rs") {
+                files.push(path);
+            }
         }
     }
-    assert!(files.len() >= 4, "expected cli.rs and test_hooks modules, got {files:?}");
+    let mut files = vec![manifest.join("src").join("cli.rs")];
+    collect_rs(&manifest.join("src").join("cli"), &mut files);
+    collect_rs(&manifest.join("src").join("engine"), &mut files);
+    collect_rs(&manifest.join("src").join("test_hooks"), &mut files);
+    assert!(files.len() >= 8, "expected CLI, engine and test_hooks modules, got {files:?}");
     for path in files {
         let text = std::fs::read_to_string(&path).unwrap();
         for needle in ["preview::", "PreviewEngine", "ANQUE_LIBMPV_PATH"] {
@@ -3465,7 +3474,9 @@ fn real_tasks_run_sequentially_append_while_paused_and_interrupt_on_stop() {
         .collect();
     assert_eq!(finished_tasks, vec![1, 2, 3]);
     let state = state_of(port, &fixture.token);
-    assert_eq!(state["tasks"], json!([]));
+    let finished_slots: Vec<u64> = state["tasks"].as_array().unwrap().iter().map(|t| t["id"].as_u64().unwrap()).collect();
+    assert_eq!(finished_slots, vec![1, 2, 3], "completed tasks stay in their original slots");
+    assert!(state["tasks"].as_array().unwrap().iter().all(|t| t["state"] == json!("completed")));
     assert_eq!(state["errors"], json!([]));
     assert_eq!(state["run"]["lifecycle"], json!("lifecycle_stopped"));
     assert_eq!(state["run"]["tasks_finished"], json!(3));
@@ -3522,10 +3533,12 @@ fn real_tasks_run_sequentially_append_while_paused_and_interrupt_on_stop() {
     assert_eq!(drained.last().unwrap()["stopped"], json!(true));
     assert_eq!(drained.last().unwrap()["run_id"], json!(2));
     let state = state_of(port, &fixture.token);
-    assert_eq!(state["tasks"][0]["id"], json!(4));
-    assert_eq!(state["tasks"][0]["state"], json!("interrupted"));
-    assert_eq!(state["tasks"][0]["completed_inputs"].as_array().unwrap().len(), 1);
-    assert_eq!(state["tasks"][0]["inputs"].as_array().unwrap().len(), 2);
+    // Completed tasks keep their slots, so task 4 is not at index 0 anymore.
+    let task4 = state["tasks"].as_array().unwrap().iter().find(|t| t["id"] == json!(4)).expect("interrupted task stays in its slot");
+    assert_eq!(task4["state"], json!("interrupted"));
+    assert_eq!(task4["completed_inputs"].as_array().unwrap().len(), 1);
+    assert_eq!(task4["inputs"].as_array().unwrap().len(), 2);
+    assert!(state["tasks"].as_array().unwrap().iter().take(3).all(|t| t["state"] == json!("completed")));
     assert_eq!(state["run"]["lifecycle"], json!("lifecycle_stopped"));
     let first_count = std::fs::read_dir(&out4).unwrap().flatten().filter(|e| e.path().is_file()).count();
     assert_eq!(first_count, 1, "published output of the completed input stays on disk");
@@ -3549,7 +3562,12 @@ fn real_tasks_run_sequentially_append_while_paused_and_interrupt_on_stop() {
     assert_eq!(rerun_started.len(), 1);
     assert_eq!(rerun_started[0]["total"], json!(2), "whole task reruns, not just the unfinished file");
     let state = state_of(port, &fixture.token);
-    assert_eq!(state["tasks"], json!([]));
+    let slots = state["tasks"].as_array().unwrap();
+    assert_eq!(slots.len(), 4, "all four completed tasks remain in place");
+    let task4 = slots.iter().find(|t| t["id"] == json!(4)).unwrap();
+    assert_eq!(task4["state"], json!("completed"));
+    assert_eq!(task4["completion"]["done"], json!(2));
+    assert_eq!(task4["completion"]["failed"], json!(0));
     let done_for_4 = state["completed"]
         .as_array()
         .unwrap()
@@ -3603,7 +3621,14 @@ fn real_task_preflight_failure_does_not_block_the_next_task_and_reports_friendly
     let finished = events.iter().find(|e| e["type"] == json!("task_finished")).expect("second task finished");
     assert_eq!(finished["task_id"], json!(2));
     let state = state_of(port, &fixture.token);
-    assert_eq!(state["tasks"], json!([]));
+    let slots = state["tasks"].as_array().unwrap();
+    assert_eq!(slots.len(), 2, "preflight failure and success both remain in their slots");
+    assert_eq!(slots[0]["id"], json!(1));
+    assert_eq!(slots[0]["state"], json!("completed"));
+    assert_eq!(slots[0]["completion"], json!({"done": 0, "failed": 1}));
+    assert_eq!(slots[1]["id"], json!(2));
+    assert_eq!(slots[1]["state"], json!("completed"));
+    assert_eq!(slots[1]["completion"], json!({"done": 1, "failed": 0}));
     let completed = state["completed"].as_array().unwrap();
     assert!(completed.iter().any(|c| c["status"] == json!("failed") && c["error"]["reason_key"] == json!("fail_human_source_missing")));
     assert!(completed.iter().any(|c| c["status"] == json!("done")));

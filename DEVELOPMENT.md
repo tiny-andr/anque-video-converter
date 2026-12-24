@@ -5,6 +5,7 @@
 ## 构建与验证
 
 - 默认验证：`cargo test --offline --locked`。
+- CLI：`anque_video_converter.exe -h`、`formats`、`run`、`session` 等显式命令是正式功能，默认与 release 都编译，不依赖 `test-hooks`；完整手册见 [docs/CLI.md](docs/CLI.md)。CLI 只读 GUI 偏好（输出目录/并发/语言），不写配置；转码只经正式 `engine` 与 `worker`。
 - 发行构建：`build.bat`。带 `test-hooks` 的可执行文件只允许 debug 构建（`target\debug\anque_video_converter.exe`）；`build.rs` 会让 release + `test-hooks` 直接编译失败，`target\release` 只存放正式发行构建。
 - 捆绑的 FFmpeg、libmpv 只放 git 忽略目录；发行包保留 MIT 与 FFmpeg GPLv3 许可说明。
 

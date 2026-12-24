@@ -50,7 +50,9 @@ Windows 10/11 x64 原生桌面应用：Rust + egui/eframe（glow），纯 Rust �
 
 | 模块 | 职责 |
 |---|---|
-| `main.rs`、`app*.rs` | 入口与 egui 界面：主窗/右栏/队列/剪辑字幕浮窗/合并/设置/更新；`app.rs` 最大，改 UI 先定位对应子模块 |
+| `main.rs`、`app*.rs` | 入口与 egui 界面：主窗/右栏/队列/剪辑字幕浮窗/合并/设置/更新；`app.rs` 最大，改 UI 先定位对应子模块。显式 CLI 子命令/帮助/版本在 `main.rs` 最前面分流，不初始化 eframe/winit |
+| `engine/` | 正式编译的无头编排（由原 `test-hooks` 会话提升）：`SessionOptions` 配置只读/读写与输出策略、真实后端试跑、任务队列与 worker 事件泵；`test_hooks/` 只是 debug HTTP 薄适配 |
+| `cli.rs`、`cli/` | 主 exe 原生 CLI：解析/帮助/退出码、配方映射、只读探测、`run` 前台执行、`session` REPL；转码仍只经 `TaskQueue → prepare_batch → worker` |
 | `task_model.rs`、`task_exec.rs`、`batch_plan.rs` | 草稿、任务快照/状态、入队规范化、准备批处理；任务类型与参数归属看这里 |
 | `formats.rs` | 编码器/后端/封装/质量档位与 FFmpeg 视频、音频参数构造；改编码参数先核对这里及 `tests/formats_core.rs` |
 | `p0.rs`、`subtitles.rs`、`subtitle_style.rs`、`merge.rs`、`target_size.rs`、`estimate.rs` | 输出内容策略、帧精确裁剪、字幕、合并归一化、目标大小与试编码预估、取样预估 |
@@ -86,3 +88,5 @@ Windows 10/11 x64 原生桌面应用：Rust + egui/eframe（glow），纯 Rust �
 | 未经本轮明确同意不执行 `git add/commit/amend/merge/reset/push`；真实媒体路径、私有目录不进入受版本控制文件 | 需要判断与授权，无仓库内自动强制；评审和提交者自行把关 |
 
 新增或修改一条规则时：能架构消灭就删掉这条；只能测试就写会真失败的测试；只剩判断题才写进本表或上文。
+
+新增或改变任何转码用户功能时，同时评估 GUI 与无头引擎/CLI 两条入口；纯参数/命名/校验规则继续只放在 formats/p0/task_model/task_exec/worker，CLI 不复制第二份业务语义。CLI 只读已保存偏好，不写 GUI 配置；release 仍不得带 test-hooks。
