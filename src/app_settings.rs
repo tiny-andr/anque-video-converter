@@ -18,10 +18,14 @@ impl ConverterApp {
         let menu_label = tr(lang, "settings_context_menu").to_string();
         let menu_desc = tr(lang, "settings_context_menu_desc").to_string();
         let menu_tip = tr(lang, "tip_context_menu").to_string();
+        let integrity_label = tr(lang, "settings_verify_integrity").to_string();
+        let integrity_desc = tr(lang, "settings_verify_integrity_desc").to_string();
+        let integrity_tip = tr(lang, "tip_verify_integrity").to_string();
         let mut toggled: Option<bool> = None;
         let mut volume_choice: Option<u8> = None;
         let mut scale_choice: Option<theme::UiScale> = None;
         let mut context_menu_choice: Option<bool> = None;
+        let mut integrity_choice: Option<bool> = None;
         let mut close = false;
 
         egui::Window::new(RichText::new(title).font(theme::font_semibold(theme::scale::TITLE)).color(p.text))
@@ -30,10 +34,10 @@ impl ConverterApp {
             .resizable(false)
             .movable(false)
             .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            // Four compact preference rows and the Done button, no blank
+            // Five compact preference rows and the Done button, no blank
             // resizable panel below them. Widths are logical points and zoom
             // with the interface, so every preset keeps the same proportions.
-            .fixed_size([446.0, 388.0])
+            .fixed_size([446.0, 468.0])
             .show(ctx, |ui| {
                 ui.set_width(430.0);
                 ui.add_space(8.0);
@@ -295,6 +299,63 @@ impl ConverterApp {
                     context_menu_choice = Some(!self.context_menu_enabled);
                 }
 
+                // ---- post-encode full-decode integrity checks (default off).
+                // Same clickable card and sliding switch as the other opt-ins.
+                ui.add_space(12.0);
+                let (integrity_row, integrity_resp) = ui.allocate_exact_size(vec2(row_w, 68.0), Sense::click());
+                let integrity_resp = integrity_resp.on_hover_cursor(CursorIcon::PointingHand);
+                let integrity_hovered = integrity_resp.hovered();
+                {
+                    let painter = ui.painter();
+                    painter.rect_filled(integrity_row, CornerRadius::same(10), if integrity_hovered { p.raised_hover } else { p.raised });
+                    painter.rect_stroke(
+                        integrity_row,
+                        CornerRadius::same(10),
+                        Stroke::new(1.0, if integrity_hovered { p.line_strong } else { p.line }),
+                        StrokeKind::Inside,
+                    );
+                    if integrity_resp.has_focus() {
+                        painter.rect_stroke(integrity_row.expand(1.5), CornerRadius::same(11), Stroke::new(1.5, p.accent), StrokeKind::Inside);
+                    }
+                    painter.text(
+                        pos2(integrity_row.left() + 16.0, integrity_row.top() + 23.0),
+                        Align2::LEFT_CENTER,
+                        &integrity_label,
+                        theme::font(theme::scale::BODY),
+                        p.text,
+                    );
+                    painter.text(
+                        pos2(integrity_row.left() + 16.0, integrity_row.top() + 46.0),
+                        Align2::LEFT_CENTER,
+                        &integrity_desc,
+                        theme::font(theme::scale::CAPTION),
+                        p.muted,
+                    );
+                    let sw = Rect::from_center_size(pos2(integrity_row.right() - 16.0 - 19.0, integrity_row.center().y), vec2(38.0, 22.0));
+                    let on = self.verify_output_integrity;
+                    let knob_target = if on { [20.0, 4.0, 14.0, 14.0] } else { [4.5, 4.5, 13.0, 13.0] };
+                    self.seg_anim.output_integrity.approach(knob_target, self.frame_dt);
+                    if self.seg_anim.output_integrity.moving {
+                        ctx.request_repaint();
+                    }
+                    let knob = self.seg_anim.output_integrity.rect_in(sw);
+                    let on_t = ((knob.center().x - (sw.left() + 11.0)) / 16.0).clamp(0.0, 1.0);
+                    painter.rect_filled(sw, CornerRadius::same(11), icons::lerp_color(p.well, p.accent_tint, on_t));
+                    painter.rect_stroke(
+                        sw,
+                        CornerRadius::same(11),
+                        Stroke::new(1.0, icons::lerp_color(p.line_strong, p.accent_border, on_t)),
+                        StrokeKind::Inside,
+                    );
+                    painter.circle_filled(knob.center(), knob.width() * 0.5, icons::lerp_color(p.muted, p.accent, on_t));
+                }
+                let integrity_key = integrity_resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space));
+                let integrity_activated = integrity_resp.clicked() || integrity_key;
+                let _ = integrity_resp.on_hover_text(integrity_tip.as_str());
+                if integrity_activated {
+                    integrity_choice = Some(!self.verify_output_integrity);
+                }
+
                 ui.add_space(16.0);
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     let button = egui::Button::new(
@@ -325,6 +386,9 @@ impl ConverterApp {
         }
         if let Some(enabled) = context_menu_choice {
             self.apply_action(Action::SetContextMenu(enabled), ctx);
+        }
+        if let Some(enabled) = integrity_choice {
+            self.apply_action(Action::SetVerifyOutputIntegrity(enabled), ctx);
         }
         if close {
             self.apply_action(Action::CloseSettings, ctx);

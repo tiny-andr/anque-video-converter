@@ -526,6 +526,7 @@ struct SegmentAnimations {
     notification_volume: SlideAnim,
     ui_scale: SlideAnim,
     context_menu: SlideAnim,
+    output_integrity: SlideAnim,
 }
 
 impl SegmentAnimations {
@@ -550,6 +551,7 @@ impl SegmentAnimations {
             &mut self.notification_volume,
             &mut self.ui_scale,
             &mut self.context_menu,
+            &mut self.output_integrity,
         ] {
             a.moving = false;
         }
@@ -571,6 +573,7 @@ impl SegmentAnimations {
             self.notification_volume,
             self.ui_scale,
             self.context_menu,
+            self.output_integrity,
         ]
         .iter()
         .any(|a| a.moving)
@@ -762,6 +765,8 @@ enum Action {
     SetUiScale(UiScale),
     /// Persisted choice to add/remove our video-file Explorer verbs.
     SetContextMenu(bool),
+    /// Persisted opt-in to expensive post-encode full-decode integrity checks.
+    SetVerifyOutputIntegrity(bool),
     CopyLog,
     ClearLog,
     DismissNotice,
@@ -959,6 +964,10 @@ pub struct ConverterApp {
     /// the registry is synchronised with `exe` whenever this changes or the
     /// app launches, so a moved/updated executable never leaves a stale path.
     context_menu_enabled: bool,
+    /// Whether finished outputs are fully decoded again to count every video
+    /// frame and audio sample. Off by default; changing it affects the next
+    /// task dispatched, never the running batch's already latched job.
+    verify_output_integrity: bool,
     /// Receiver for paths forwarded by other right-click invocations. One
     /// Explorer selection may start several processes; all but this window's
     /// owner hand off and exit.
@@ -1171,8 +1180,8 @@ pub struct ConverterApp {
     /// Opens a folder in the system file manager. A function pointer keeps the
     /// card click path testable without launching Explorer from unit tests.
     open_folder: fn(&str),
-    /// Reveals one published result file (selected) in Explorer. Injectable for
-    /// the same reason as `open_folder`.
+    /// Reveals one file (selected) in Explorer, whether it is a draft source
+    /// or a published result. Injectable for the same reason as `open_folder`.
     reveal_result: fn(&str),
 }
 
@@ -1275,6 +1284,7 @@ impl ConverterApp {
             notify_volume: notifications::normalize_volume(saved.notify_volume),
             ui_scale: saved.ui_scale,
             context_menu_enabled: saved.context_menu_enabled,
+            verify_output_integrity: saved.verify_output_integrity,
             shell_inbox: None,
             scale_resize: None,
             settings_dialog: false,
@@ -2346,7 +2356,13 @@ impl ConverterApp {
             };
             let batch_id = self.next_batch_id;
             self.next_batch_id += 1;
-            match prepare_batch(batch_id, &self.ffmpeg_cmd, &run_task, self.concurrency.clamp(1, 16) as usize) {
+            match prepare_batch(
+                batch_id,
+                &self.ffmpeg_cmd,
+                &run_task,
+                self.concurrency.clamp(1, 16) as usize,
+                self.verify_output_integrity,
+            ) {
                 Ok(prepared) => {
                     let total = prepared.total();
                     let item_ids = prepared.item_ids.clone();
@@ -3787,6 +3803,14 @@ fn handle_shell_open_paths(&mut self, paths: Vec<String>) {
                 let _ = self.persist_preference(settings::Preference::UiScale(scale));
                 ctx.request_repaint();
             }
+            Action::SetVerifyOutputIntegrity(enabled) => {
+                if self.verify_output_integrity == enabled {
+                    return;
+                }
+                self.verify_output_integrity = enabled;
+                let _ = self.persist_preference(settings::Preference::VerifyOutputIntegrity(enabled));
+                ctx.request_repaint();
+            }
             Action::SetContextMenu(enabled) => {
                 if self.context_menu_enabled == enabled {
                     return;
@@ -3825,7 +3849,7 @@ fn handle_shell_open_paths(&mut self, paths: Vec<String>) {
             Action::DismissNotice => self.notice = None,
             Action::OpenOutputFolder => {
                 let dir = clean_path(&settings::resolve_output_dir(&self.output_text));
-                explorer::open_folder(&dir);
+                (self.open_folder)(&dir);
             }
             Action::ChooseOutput => {
                 let current = self.output_text.trim().to_string();
@@ -3997,7 +4021,7 @@ fn handle_shell_open_paths(&mut self, paths: Vec<String>) {
             }
             Action::RevealSource(id) => {
                 if let Some(file) = self.queue.iter().find(|f| f.id == id) {
-                    explorer::open_in_explorer(&file.path);
+                    (self.reveal_result)(&file.path);
                 }
             }
             Action::CopyPath(path) => {
@@ -4126,7 +4150,7 @@ fn handle_shell_open_paths(&mut self, paths: Vec<String>) {
                         _ => None,
                     })
                 }) {
-                    explorer::open_in_explorer(&final_path);
+                    (self.reveal_result)(&final_path);
                 }
             }
             Action::TaskCardDoubleClicked(id) => self.open_task_output_folder(id),
@@ -5905,9 +5929,148 @@ mod task_ui_state_tests {
         assert_eq!(app.file_name_mode, FileNameMode::Original, "RandomSuffix is per-task draft too");
         assert!(app.custom_name.is_empty());
 
-        let record = settings::SettingsRecord { output_dir: "D:/out", concurrency: 1, language: "zh", theme: "light", window_size: None, notify_on_success: true, notify_volume: 75, ui_scale: UiScale::Standard, context_menu_enabled: true };
+        let record = settings::SettingsRecord { output_dir: "D:/out", concurrency: 1, language: "zh", theme: "light", window_size: None, notify_on_success: true, notify_volume: 75, ui_scale: UiScale::Standard, context_menu_enabled: true, verify_output_integrity: false };
         let persisted = record.to_map();
         assert!(!persisted.contains_key("custom_name") && !persisted.contains_key("file_name_mode"));
+    }
+
+    #[test]
+    fn draft_row_double_click_and_context_menu_open_source_and_output_folders() {
+        // Regression: every row gesture must reach the injected Explorer
+        // callbacks. Recorder sinks keep this pointer test headless; the
+        // Windows launch flags themselves are guarded in explorer.rs.
+        fn texts(shape: &egui::Shape, out: &mut Vec<(String, Pos2, Vec2)>) {
+            match shape {
+                egui::Shape::Text(t) => {
+                    let painted = t.galley.rect.translate(t.pos.to_vec2());
+                    out.push((t.galley.text().to_string(), painted.min, painted.size()));
+                }
+                egui::Shape::Vec(items) => {
+                    for item in items {
+                        texts(item, out);
+                    }
+                }
+                _ => {}
+            }
+        }
+        fn stroke(button: egui::PointerButton, pos: Pos2, pressed: bool) -> egui::Event {
+            egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE }
+        }
+        let mut app = test_app();
+        app.lang = Lang::Zh;
+        app.output_text = "H:/anque-task-tests/输出 文件夹".into();
+        app.open_folder = record_opened_folder;
+        app.reveal_result = record_revealed_file;
+        let _guard = EXPLORER_RECORDER_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        OPENED_FOLDERS.lock().unwrap().clear();
+        REVEALED_FILES.lock().unwrap().clear();
+        let source = "H:/anque-task-tests/源 文件夹/测试 片段.mp4";
+        push_draft(&mut app, source);
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx, Lang::Zh);
+        theme::install_style(&ctx, ThemeKind::Dark);
+        let run = |app: &mut ConverterApp, time: f64, events: Vec<egui::Event>| -> Vec<(String, Pos2, Vec2)> {
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1500.0, 960.0)));
+            input.time = Some(time);
+            input.events = events;
+            let ui_ctx = ctx.clone();
+            let mut output = ctx.run_ui(input, |ui| app.update_ui(ui, &ui_ctx, None));
+            output.textures_delta.clear();
+            let mut out = Vec::new();
+            for clipped in &output.shapes {
+                texts(&clipped.shape, &mut out);
+            }
+            out
+        };
+        let first = run(&mut app, 0.0, vec![]);
+        let name = first.iter().find(|(t, _, _)| t.contains("测试 片段")).unwrap_or_else(|| panic!("missing row text: {:?}", first.iter().map(|x| &x.0).collect::<Vec<_>>()));
+        let pos = pos2(name.1.x + 24.0, name.1.y + name.2.y + 8.0);
+
+        // First click only selects the draft row.
+        run(&mut app, 0.1, vec![egui::Event::PointerMoved(pos)]);
+        run(&mut app, 0.11, vec![stroke(egui::PointerButton::Primary, pos, true)]);
+        run(&mut app, 0.12, vec![stroke(egui::PointerButton::Primary, pos, false)]);
+        assert_eq!(app.selected.len(), 1, "the first click selects the draft row");
+        assert!(revealed_files().is_empty(), "a single click must not launch Explorer");
+        assert!(opened_folders().is_empty());
+
+        // The second click inside the double-click window reveals the source.
+        run(&mut app, 0.2, vec![stroke(egui::PointerButton::Primary, pos, true)]);
+        run(&mut app, 0.21, vec![stroke(egui::PointerButton::Primary, pos, false)]);
+        assert_eq!(revealed_files(), vec![source.to_string()], "double-clicking a draft row opens its source file in Explorer");
+        assert!(opened_folders().is_empty(), "double-clicking a draft row opens the source, not the output folder");
+
+        let click_item = |app: &mut ConverterApp, time: f64, texts: &[(String, Pos2, Vec2)], label: &str| {
+            let (_, p, s) = texts.iter().find(|(t, _, _)| t == label).unwrap_or_else(|| panic!("missing open menu item {label}"));
+            let at = pos2(p.x + s.x * 0.5, p.y + s.y * 0.5);
+            run(app, time, vec![egui::Event::PointerMoved(at)]);
+            run(app, time + 0.01, vec![stroke(egui::PointerButton::Primary, at, true)]);
+            run(app, time + 0.02, vec![stroke(egui::PointerButton::Primary, at, false)]);
+        };
+
+        // Right-click > Open source file folder.
+        let rpos = pos2(pos.x + 12.0, pos.y);
+        run(&mut app, 1.0, vec![egui::Event::PointerMoved(rpos)]);
+        run(&mut app, 1.01, vec![stroke(egui::PointerButton::Secondary, rpos, true)]);
+        run(&mut app, 1.02, vec![stroke(egui::PointerButton::Secondary, rpos, false)]);
+        let menu = run(&mut app, 1.03, vec![]);
+        let reveal_label = tr(Lang::Zh, "menu_reveal");
+        let output_label = tr(Lang::Zh, "menu_open_output");
+        assert!(menu.iter().any(|(t, _, _)| t == reveal_label), "the draft context menu offers source reveal");
+        assert!(menu.iter().any(|(t, _, _)| t == output_label), "the draft context menu offers the output folder");
+        click_item(&mut app, 1.2, &menu, reveal_label);
+        assert_eq!(revealed_files(), vec![source.to_string(), source.to_string()], "the context-menu source action reveals the selected draft file");
+        assert!(opened_folders().is_empty());
+
+        // Right-click > Open output folder, through the same real popup path.
+        let rpos = pos2(pos.x + 20.0, pos.y);
+        run(&mut app, 2.0, vec![egui::Event::PointerMoved(rpos)]);
+        run(&mut app, 2.01, vec![stroke(egui::PointerButton::Secondary, rpos, true)]);
+        run(&mut app, 2.02, vec![stroke(egui::PointerButton::Secondary, rpos, false)]);
+        let menu = run(&mut app, 2.03, vec![]);
+        click_item(&mut app, 2.2, &menu, output_label);
+        assert_eq!(opened_folders(), vec![r"H:\anque-task-tests\输出 文件夹".to_string()], "the context-menu output action opens the clean draft destination folder");
+        assert_eq!(revealed_files().len(), 2, "opening the output folder does not reveal the source");
+        assert_eq!(app.queue.len(), 1, "opening Explorer never removes or rewrites the draft");
+    }
+
+    #[test]
+    fn footer_output_folder_shortcut_opens_the_current_destination_folder() {
+        // Regression: the bottom-right icon is a separate hit target from the
+        // draft-row menu and task cards. Clicking it with no files loaded must
+        // route to the Explorer callback with the current clean output folder.
+        fn stroke(button: egui::PointerButton, pos: Pos2, pressed: bool) -> egui::Event {
+            egui::Event::PointerButton { pos, button, pressed, modifiers: egui::Modifiers::NONE }
+        }
+        let mut app = test_app();
+        app.lang = Lang::Zh;
+        app.output_text = "H:/anque-task-tests/输出 文件夹".into();
+        app.open_folder = record_opened_folder;
+        let _guard = EXPLORER_RECORDER_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        OPENED_FOLDERS.lock().unwrap().clear();
+        let ctx = egui::Context::default();
+        theme::install_fonts(&ctx, Lang::Zh);
+        theme::install_style(&ctx, ThemeKind::Dark);
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(1500.0, 960.0));
+        let run = |app: &mut ConverterApp, time: f64, events: Vec<egui::Event>| {
+            let mut input = egui::RawInput::default();
+            input.screen_rect = Some(screen);
+            input.time = Some(time);
+            input.events = events;
+            let ui_ctx = ctx.clone();
+            let mut output = ctx.run_ui(input, |ui| app.update_ui(ui, &ui_ctx, None));
+            output.textures_delta.clear();
+        };
+        run(&mut app, 0.0, vec![]);
+        // Same layout as draw_footer: pad from the right edge, icon centered
+        // in the transport row above the status strip.
+        let at = pos2(screen.right() - PAD_X - 18.0, screen.bottom() - STATUS_BAR_H - (FOOTER_H - STATUS_BAR_H) * 0.5);
+        run(&mut app, 0.1, vec![egui::Event::PointerMoved(at)]);
+        run(&mut app, 0.11, vec![stroke(egui::PointerButton::Primary, at, true)]);
+        run(&mut app, 0.12, vec![stroke(egui::PointerButton::Primary, at, false)]);
+        assert_eq!(opened_folders(), vec![r"H:\anque-task-tests\输出 文件夹".to_string()], "the footer shortcut opens the current output folder even with an empty draft");
+        assert!(app.queue.is_empty() && app.tasks.is_empty(), "opening the output folder never adds, queues or edits work");
     }
 
     #[test]
@@ -7275,6 +7438,7 @@ mod preference_persistence_tests {
         let ctx = egui::Context::default();
 
         let mut app = test_app();
+        assert!(!app.verify_output_integrity, "expensive post-encode integrity checks start off");
         app.settings_file = Some(config.clone());
         // Draft mode: real preferences are persisted through their own actions.
         app.output_text = draft_out.clone();
@@ -7284,6 +7448,7 @@ mod preference_persistence_tests {
         app.apply_action(Action::SetNotifyOnSuccess(false), &ctx);
         app.apply_action(Action::SetNotifyVolume(35), &ctx);
         app.apply_action(Action::SetUiScale(UiScale::Large), &ctx);
+        app.apply_action(Action::SetVerifyOutputIntegrity(true), &ctx);
         app.apply_action(Action::StepConcurrency(1), &ctx);
         let saved = settings::load_settings(&config);
         assert_eq!(saved.get("output_dir").and_then(Value::as_str), Some(draft_out.as_str()));
@@ -7292,7 +7457,9 @@ mod preference_persistence_tests {
         assert_eq!(saved.get("notify_on_success").and_then(Value::as_bool), Some(false));
         assert_eq!(saved.get("notify_volume").and_then(Value::as_u64), Some(35));
         assert_eq!(saved.get("ui_scale").and_then(Value::as_str), Some("large"));
+        assert_eq!(saved.get("verify_output_integrity").and_then(Value::as_bool), Some(true));
         assert_eq!(saved.get("concurrency").and_then(Value::as_i64), Some(2));
+        assert!(app.verify_output_integrity);
 
         // Seal a task whose frozen recipe and destination differ from the draft.
         app.output_text = task_out.clone();
@@ -7323,6 +7490,7 @@ mod preference_persistence_tests {
         app.apply_action(Action::SetNotifyOnSuccess(true), &ctx);
         app.apply_action(Action::SetNotifyVolume(75), &ctx);
         app.apply_action(Action::SetUiScale(UiScale::ExtraLarge), &ctx);
+        app.apply_action(Action::SetVerifyOutputIntegrity(false), &ctx);
         app.apply_action(Action::StepConcurrency(1), &ctx); // 2 -> 3
         app.window_size = Some([1400.0, 900.0]);
         app.window_resize_due = Some(Instant::now() - Duration::from_millis(1));
@@ -7339,6 +7507,7 @@ mod preference_persistence_tests {
         assert!(restored.notify_on_success, "notification switch changes during editing are still saved");
         assert_eq!(restored.notify_volume, 75, "volume changes during editing are still saved");
         assert_eq!(restored.ui_scale, UiScale::ExtraLarge, "interface scale changes during editing are still saved");
+        assert!(!restored.verify_output_integrity, "integrity switch changes during editing are still saved");
         assert_eq!(restored.concurrency, 3, "concurrency is an app preference and stays saved while editing");
         assert_eq!(restored.window_size, Some([1400.0, 900.0]), "a resize during editing is still remembered");
         assert_eq!(app.saved_window_size, Some([1400.0, 900.0]));

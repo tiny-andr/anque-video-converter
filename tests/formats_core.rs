@@ -358,10 +358,25 @@ fn backends_are_grouped_by_codec_in_preference_order() {
             assert_eq!(args[1], b.codec);
             assert_eq!(&args[args.len() - 2..], strs(&["-g", "240"]).as_slice());
             assert!(!args.iter().any(|a| a == "-c:a" || a == "-b:a" || a == "-movflags" || a == "+faststart"));
-            assert!(!knob_summary_for(b.key, Quality::Medium, ProResProfile::DEFAULT).is_empty(), "{} lacks a knob summary", b.key);
+            // The sidebar shows only the tier's changing quality target. Fixed
+            // effort/mode flags stay in the real command/log, not repeated in
+            // every row where they would just add jargon.
+            let value = |flag: &str| args.windows(2).find(|w| w[0] == flag).map(|w| w[1].as_str()).expect("quality knob argument");
+            let expected = match b.family {
+                EncoderFamily::Nvenc => format!("CQ {}", value("-cq")),
+                EncoderFamily::Amf => format!("QP {}", value("-qp_i")),
+                EncoderFamily::Qsv => format!("Global {}", value("-global_quality")),
+                EncoderFamily::X264 | EncoderFamily::X265 | EncoderFamily::Vp9 | EncoderFamily::SvtAv1 | EncoderFamily::Aom => format!("CRF {}", value("-crf")),
+                EncoderFamily::ProRes => unreachable!("ProRes handled above"),
+            };
+            let summary = knob_summary_for(b.key, Quality::Medium, ProResProfile::DEFAULT);
+            assert_eq!(summary, expected, "{} summary must contain only the changing value", b.key);
+            for noise in ["veryslow", "veryfast", "lookahead", "preset", "Preset", "VBR", "CQP", "cpu-used", "P7", "·"] {
+                assert!(!summary.contains(noise), "{} summary leaks fixed encoder detail {noise:?}: {summary}", b.key);
+            }
         }
     }
-    assert_eq!(knob_summary_for("h264_nvidia", Quality::Medium, ProResProfile::DEFAULT), "CQ 28 · VBR · P7");
+    assert_eq!(knob_summary_for("h264_nvidia", Quality::Medium, ProResProfile::DEFAULT), "CQ 28");
     // The one pace hint requested for the encoder list: only software x264.
     let notes: Vec<(&str, &str)> = ALL_BACKENDS.iter().filter_map(|b| b.speed_note().map(|n| (b.key, n))).collect();
     assert_eq!(notes, vec![("h264_cpu", "encoder_note_low_speed")]);
@@ -369,10 +384,10 @@ fn backends_are_grouped_by_codec_in_preference_order() {
     assert_eq!(anque_video_converter::i18n::tr(anque_video_converter::i18n::Lang::Zh, notes[0].1), "较慢");
     assert_eq!(anque_video_converter::i18n::tr(anque_video_converter::i18n::Lang::Ja, notes[0].1), "低速");
     assert_eq!(anque_video_converter::i18n::tr(anque_video_converter::i18n::Lang::En, notes[0].1), "low speed");
-    assert_eq!(knob_summary_for("h264_cpu", Quality::Medium, ProResProfile::DEFAULT), "CRF 23 · preset medium");
-    assert_eq!(knob_summary_for("hevc_cpu", Quality::High, ProResProfile::DEFAULT), "CRF 22 · preset medium");
-    assert_eq!(knob_summary_for("vp9_cpu", Quality::Low, ProResProfile::DEFAULT), "CRF 38 · cpu-used 2");
-    assert_eq!(knob_summary_for("h264_amd", Quality::Medium, ProResProfile::DEFAULT), "QP 28 · CQP");
+    assert_eq!(knob_summary_for("h264_cpu", Quality::Medium, ProResProfile::DEFAULT), "CRF 23");
+    assert_eq!(knob_summary_for("hevc_cpu", Quality::High, ProResProfile::DEFAULT), "CRF 22");
+    assert_eq!(knob_summary_for("vp9_cpu", Quality::Low, ProResProfile::DEFAULT), "CRF 38");
+    assert_eq!(knob_summary_for("h264_amd", Quality::Medium, ProResProfile::DEFAULT), "QP 28");
 }
 
 #[test]
@@ -413,7 +428,15 @@ fn intel_qsv_tiers_use_veryslow_and_bounded_lookahead() {
             assert!(!pair("-preset", "7"), "{key} {quality:?} must never ask QSV for veryfast: {args:?}");
             assert!(pair("-global_quality", gq), "{key} {quality:?} expected measured GQ {gq}: {args:?}");
             assert!(pair("-look_ahead", "1") && pair("-look_ahead_depth", "10"), "{key} {quality:?} lacks bounded lookahead: {args:?}");
-            assert_eq!(knob_summary_for(key, quality, ProResProfile::DEFAULT), format!("Global Q {gq} · veryslow + lookahead"));
+            // Every tier shares the same preset and lookahead, so the sidebar
+            // shows only the Global value that actually differs. FFmpeg's
+            // internal preset name ("veryslow") and the repeated effort copy
+            // must not leak into the user-facing summary.
+            let summary = knob_summary_for(key, quality, ProResProfile::DEFAULT);
+            assert_eq!(summary, format!("Global {gq}"), "{key} {quality:?}");
+            for noise in ["veryslow", "veryfast", "lookahead", "精细压缩", "Thorough"] {
+                assert!(!summary.to_lowercase().contains(&noise.to_lowercase()), "{key} {quality:?}: summary must contain only the changing value, got {summary}");
+            }
         }
     }
     // The legacy AV1 table had the same inverted preset, corrected to
@@ -473,10 +496,10 @@ fn every_qsv_path_uses_the_quality_biased_preset_and_summarizes_what_it_sends() 
             }
             previous_gq = Some(gq);
             let summary = knob_summary_for(backend.key, quality, ProResProfile::DEFAULT);
-            assert!(summary.contains(&format!("Global Q {}", value("-global_quality").unwrap())), "{} summary drifted from args: {summary}", backend.key);
-            assert!(summary.contains("veryslow"), "{} summary must name the real preset: {summary}", backend.key);
-            assert!(!summary.contains("veryfast"), "{} summary must not claim the old reversed preset: {summary}", backend.key);
-            assert_eq!(summary.contains("lookahead"), value("-look_ahead") == Some("1"), "{} summary must match whether lookahead is actually sent: {summary} / {args:?}", backend.key);
+            assert_eq!(summary, format!("Global {}", value("-global_quality").unwrap()), "{} summary drifted from args: {summary}", backend.key);
+            for noise in ["veryslow", "veryfast", "lookahead", "·"] {
+                assert!(!summary.to_lowercase().contains(noise), "{} summary must contain only the changing Global value: {summary}", backend.key);
+            }
         }
         let target = target_video_args(backend, 1500, None);
         let target_preset = target.windows(2).find(|w| w[0] == "-preset").map(|w| w[1].as_str());

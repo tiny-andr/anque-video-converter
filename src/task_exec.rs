@@ -88,7 +88,17 @@ fn file_name(path: &str) -> String {
 /// The snapshot is normalised once more here, never mutated: a remux task can
 /// never carry loudness or a trim range into the encoder even if it was built
 /// outside `TaskQueue::enqueue`.
-pub fn prepare_batch(batch_id: u64, ffmpeg: &str, task: &Task, concurrency: usize) -> Result<PreparedBatch, PrepareError> {
+///
+/// `verify_output_integrity` is latched onto the worker job for this batch
+/// only. It enables the expensive post-encode full-decode count passes; the
+/// caller's persistent preference is never read or changed here.
+pub fn prepare_batch(
+    batch_id: u64,
+    ffmpeg: &str,
+    task: &Task,
+    concurrency: usize,
+    verify_output_integrity: bool,
+) -> Result<PreparedBatch, PrepareError> {
     if task.inputs.is_empty() {
         return Err(PrepareError::Empty);
     }
@@ -215,6 +225,7 @@ pub fn prepare_batch(batch_id: u64, ffmpeg: &str, task: &Task, concurrency: usiz
         resolution: params.resolution,
         file_name_mode: effective_mode,
         concurrency,
+        verify_output_integrity,
         output_dir,
         sources,
         finals,
@@ -286,7 +297,7 @@ mod tests {
         std::fs::write(&b, b"x").unwrap();
         let out = dir.join("out");
         let task = temp_task(params("h264-mp4", &out), &[b.to_string_lossy().into(), a.to_string_lossy().into()]);
-        let prepared = prepare_batch(7, "ffmpeg", &task, 99).unwrap();
+        let prepared = prepare_batch(7, "ffmpeg", &task, 99, true).unwrap();
         assert_eq!(prepared.task_id, task.id);
         assert_eq!(prepared.item_ids, task.inputs.iter().map(|i| i.id).collect::<Vec<_>>());
         assert_eq!(prepared.job.batch_id, 7);
@@ -303,7 +314,7 @@ mod tests {
         let dir = scratch("missing");
         let gone = dir.join("gone.mp4").to_string_lossy().into_owned();
         let task = temp_task(params("h264-mp4", &dir.join("out")), &[gone.clone()]);
-        assert_eq!(prepare_batch(1, "ffmpeg", &task, 1).unwrap_err(), PrepareError::MissingSources(vec![gone]));
+        assert_eq!(prepare_batch(1, "ffmpeg", &task, 1, true).unwrap_err(), PrepareError::MissingSources(vec![gone]));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -315,7 +326,19 @@ mod tests {
         let mut p = params("hevc-mp4", &dir.join("out"));
         p.backend_key = "h264_cpu".into();
         let task = temp_task(p, &[a.to_string_lossy().into()]);
-        assert!(matches!(prepare_batch(1, "ffmpeg", &task, 1), Err(PrepareError::EncoderUnavailable { .. })));
+        assert!(matches!(prepare_batch(1, "ffmpeg", &task, 1, true), Err(PrepareError::EncoderUnavailable { .. })));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn prepare_batch_latches_the_output_integrity_preference_on_each_job() {
+        let dir = scratch("integrity-latch");
+        let a = dir.join("a.mp4");
+        std::fs::write(&a, b"x").unwrap();
+        let task = temp_task(params("h264-mp4", &dir.join("out")), &[a.to_string_lossy().into()]);
+        assert!(!prepare_batch(1, "ffmpeg", &task, 1, false).unwrap().job.verify_output_integrity);
+        assert!(prepare_batch(2, "ffmpeg", &task, 1, true).unwrap().job.verify_output_integrity);
+        assert!(task.params.uses_video_encoder(), "the preference is a job policy, not a task recipe change");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -329,8 +352,9 @@ mod tests {
         p.output_content = OutputContent::AudioOnly;
         p.backend_key = "not-an-encoder".into();
         let task = temp_task(p, &[a.to_string_lossy().into()]);
-        let prepared = prepare_batch(1, "ffmpeg", &task, 1).unwrap();
+        let prepared = prepare_batch(1, "ffmpeg", &task, 1, true).unwrap();
         assert_eq!(prepared.job.output_content, OutputContent::AudioOnly);
+        assert!(prepared.job.verify_output_integrity);
         assert!(!prepared.job.loudness);
         assert_eq!(prepared.job.backend_key, first_backend_for(prepared.job.template.video).key);
 
@@ -344,7 +368,7 @@ mod tests {
         input.extras = extras;
         let id = q.enqueue(p, vec![input]).unwrap();
         let task = q.get(id).unwrap();
-        assert!(matches!(prepare_batch(2, "ffmpeg", task, 1), Err(PrepareError::TrimInRemux(_))));
+        assert!(matches!(prepare_batch(2, "ffmpeg", task, 1, true), Err(PrepareError::TrimInRemux(_))));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -356,7 +380,7 @@ mod tests {
         let mut p = params("h264-mp4", &dir);
         p.file_name_mode = FileNameMode::Original;
         let task = temp_task(p, &[a.to_string_lossy().into()]);
-        let prepared = prepare_batch(1, "ffmpeg", &task, 1).unwrap();
+        let prepared = prepare_batch(1, "ffmpeg", &task, 1, true).unwrap();
         assert!(prepared.file_name_mode_forced);
         assert_eq!(prepared.job.file_name_mode, FileNameMode::RandomSuffix);
         assert_ne!(Path::new(&prepared.job.finals[0]), Path::new(&a));
@@ -375,7 +399,7 @@ mod tests {
         p.file_name_mode = FileNameMode::Custom;
         p.custom_name = r"成片:第一集?".into();
         let task = temp_task(p.clone(), &[a.to_string_lossy().into(), b.to_string_lossy().into()]);
-        let prepared = prepare_batch(1, "ffmpeg", &task, 1).unwrap();
+        let prepared = prepare_batch(1, "ffmpeg", &task, 1, true).unwrap();
         assert!(!prepared.file_name_mode_forced, "a literal custom name is safe even where Original is not");
         assert_eq!(prepared.job.file_name_mode, FileNameMode::Custom);
         assert_eq!(Path::new(&prepared.job.finals[0]), out.join("成片_第一集_.mkv"));
@@ -387,7 +411,7 @@ mod tests {
         merged.merge_sequence = true;
         merged.custom_name = "年度合辑".into();
         let task = temp_task(merged, &[a.to_string_lossy().into(), b.to_string_lossy().into()]);
-        let prepared = prepare_batch(2, "ffmpeg", &task, 1).unwrap();
+        let prepared = prepare_batch(2, "ffmpeg", &task, 1, true).unwrap();
         assert_eq!(prepared.job.finals, vec![out.join("年度合辑.mkv").to_string_lossy().into_owned()]);
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -404,7 +428,7 @@ mod tests {
         p.backend_key = "not-an-encoder".into();
         assert!(p.copy_video_stream, "the snapshot default is the fast copy path");
         let task = temp_task(p.clone(), &[a.to_string_lossy().into()]);
-        let prepared = prepare_batch(1, "ffmpeg", &task, 1).unwrap();
+        let prepared = prepare_batch(1, "ffmpeg", &task, 1, true).unwrap();
         assert!(prepared.job.copy_video_stream);
         assert_eq!(prepared.job.audio_format, AudioFormat::Mp3);
         assert_eq!(prepared.job.output_content, OutputContent::Separate);
@@ -413,7 +437,7 @@ mod tests {
         // Turning the switch off restores the original encoder validation.
         p.copy_video_stream = false;
         let task = temp_task(p, &[a.to_string_lossy().into()]);
-        assert!(matches!(prepare_batch(2, "ffmpeg", &task, 1), Err(PrepareError::EncoderUnavailable { .. })));
+        assert!(matches!(prepare_batch(2, "ffmpeg", &task, 1, true), Err(PrepareError::EncoderUnavailable { .. })));
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -432,7 +456,7 @@ mod tests {
         input.extras = extras;
         let id = q.enqueue(p, vec![input]).unwrap();
         assert_eq!(
-            prepare_batch(1, "ffmpeg", q.get(id).unwrap(), 1).unwrap_err(),
+            prepare_batch(1, "ffmpeg", q.get(id).unwrap(), 1, true).unwrap_err(),
             PrepareError::TrimInVideoCopy("clip.mp4".into())
         );
         let inputs = q.get(id).unwrap().inputs.clone();
@@ -440,7 +464,7 @@ mod tests {
         encode.output_content = OutputContent::Separate;
         encode.copy_video_stream = false;
         assert!(q.update_snapshot(id, encode, inputs));
-        let prepared = prepare_batch(2, "ffmpeg", q.get(id).unwrap(), 1).unwrap();
+        let prepared = prepare_batch(2, "ffmpeg", q.get(id).unwrap(), 1, true).unwrap();
         assert!(!prepared.job.copy_video_stream, "disabled switch takes the frame-exact encoding path");
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -469,33 +493,33 @@ mod tests {
         let mut ass_input = TaskInput::new(q.alloc_input_id(), a.to_string_lossy().to_string());
         ass_input.extras = ass_extras;
         let id = q.enqueue(p.clone(), vec![ass_input.clone()]).unwrap();
-        let prepared = prepare_batch(3, "ffmpeg", q.get(id).unwrap(), 1).unwrap();
+        let prepared = prepare_batch(3, "ffmpeg", q.get(id).unwrap(), 1, true).unwrap();
         assert!(prepared.job.extras[0].burn_in);
         // Video-only also re-encodes the picture and accepts burn-in.
         let mut vo = p.clone();
         vo.output_content = OutputContent::VideoOnly;
         let id = q.enqueue(vo, vec![ass_input.clone()]).unwrap();
-        assert!(prepare_batch(4, "ffmpeg", q.get(id).unwrap(), 1).is_ok());
+        assert!(prepare_batch(4, "ffmpeg", q.get(id).unwrap(), 1, true).is_ok());
 
         // Remux only, audio only and Separate's copy fast path copy or omit
         // the picture, so burn-in is rejected before anything starts.
         let mut remux = p.clone();
         remux.remux_only = true;
         let id = q.enqueue(remux, vec![ass_input.clone()]).unwrap();
-        assert_eq!(prepare_batch(5, "ffmpeg", q.get(id).unwrap(), 1).unwrap_err(), PrepareError::BurnNeedsVideoReencode("clip.mp4".into()));
+        assert_eq!(prepare_batch(5, "ffmpeg", q.get(id).unwrap(), 1, true).unwrap_err(), PrepareError::BurnNeedsVideoReencode("clip.mp4".into()));
         let mut audio = p.clone();
         audio.output_content = OutputContent::AudioOnly;
         let id = q.enqueue(audio, vec![ass_input.clone()]).unwrap();
-        assert_eq!(prepare_batch(6, "ffmpeg", q.get(id).unwrap(), 1).unwrap_err(), PrepareError::BurnNeedsVideoReencode("clip.mp4".into()));
+        assert_eq!(prepare_batch(6, "ffmpeg", q.get(id).unwrap(), 1, true).unwrap_err(), PrepareError::BurnNeedsVideoReencode("clip.mp4".into()));
         let mut separate_copy = p.clone();
         separate_copy.output_content = OutputContent::Separate;
         separate_copy.copy_video_stream = true;
         let id = q.enqueue(separate_copy.clone(), vec![ass_input.clone()]).unwrap();
-        assert_eq!(prepare_batch(7, "ffmpeg", q.get(id).unwrap(), 1).unwrap_err(), PrepareError::BurnNeedsVideoReencode("clip.mp4".into()));
+        assert_eq!(prepare_batch(7, "ffmpeg", q.get(id).unwrap(), 1, true).unwrap_err(), PrepareError::BurnNeedsVideoReencode("clip.mp4".into()));
         // Turning the fast copy off makes Separate a real re-encode again.
         separate_copy.copy_video_stream = false;
         let id = q.enqueue(separate_copy, vec![ass_input.clone()]).unwrap();
-        assert!(prepare_batch(8, "ffmpeg", q.get(id).unwrap(), 1).is_ok());
+        assert!(prepare_batch(8, "ffmpeg", q.get(id).unwrap(), 1, true).is_ok());
 
         // Exactly one supported text subtitle is required.
         let mut two = extras.clone();
@@ -504,14 +528,14 @@ mod tests {
         two_input.id = q.alloc_input_id();
         two_input.extras = two;
         let id = q.enqueue(p.clone(), vec![two_input]).unwrap();
-        assert_eq!(prepare_batch(9, "ffmpeg", q.get(id).unwrap(), 1).unwrap_err(), PrepareError::BurnNeedsSingleSubtitle("clip.mp4".into()));
+        assert_eq!(prepare_batch(9, "ffmpeg", q.get(id).unwrap(), 1, true).unwrap_err(), PrepareError::BurnNeedsSingleSubtitle("clip.mp4".into()));
         let mut bad = extras.clone();
         bad.subtitles = vec![dir.join("clip.sup").to_string_lossy().into_owned()];
         let mut bad_input = input.clone();
         bad_input.id = q.alloc_input_id();
         bad_input.extras = bad;
         let id = q.enqueue(p.clone(), vec![bad_input]).unwrap();
-        assert!(matches!(prepare_batch(10, "ffmpeg", q.get(id).unwrap(), 1), Err(PrepareError::BurnSubtitleUnsupported { .. })));
+        assert!(matches!(prepare_batch(10, "ffmpeg", q.get(id).unwrap(), 1, true), Err(PrepareError::BurnSubtitleUnsupported { .. })));
         // Soft mode keeps the original container compatibility rule: ASS cannot be
         // soft-embedded into MOV, while burn-in only outputs pixels and is
         // independent of the container's subtitle codecs.
@@ -520,10 +544,10 @@ mod tests {
         let mut soft_ass = ass_input.clone();
         soft_ass.extras.burn_in = false;
         let id = q.enqueue(mov.clone(), vec![soft_ass]).unwrap();
-        assert!(matches!(prepare_batch(11, "ffmpeg", q.get(id).unwrap(), 1), Err(PrepareError::SubtitleUnsupported { .. })));
+        assert!(matches!(prepare_batch(11, "ffmpeg", q.get(id).unwrap(), 1, true), Err(PrepareError::SubtitleUnsupported { .. })));
         let mov_burn = ass_input;
         let id = q.enqueue(mov, vec![mov_burn]).unwrap();
-        assert!(prepare_batch(12, "ffmpeg", q.get(id).unwrap(), 1).is_ok());
+        assert!(prepare_batch(12, "ffmpeg", q.get(id).unwrap(), 1, true).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -556,7 +580,7 @@ mod tests {
         assert_eq!(task.kind(), TaskKind::Merge);
         assert_eq!(task.params.output_content, OutputContent::FullVideo);
         assert!(!task.params.remux_only && !task.params.loudness && !task.params.copies_video_stream());
-        let prepared = prepare_batch(1, "ffmpeg", task, 4).unwrap();
+        let prepared = prepare_batch(1, "ffmpeg", task, 4, true).unwrap();
         assert!(prepared.job.merge);
         assert_eq!(prepared.job.output_content, OutputContent::FullVideo);
         assert_eq!(prepared.job.finals.len(), 1, "one merged deliverable, not one per segment");
@@ -570,19 +594,19 @@ mod tests {
 
         // Fewer than two segments is refused before anything starts.
         let id = q.enqueue(p.clone(), vec![b.clone()]).unwrap();
-        assert_eq!(prepare_batch(2, "ffmpeg", q.get(id).unwrap(), 1).unwrap_err(), PrepareError::MergeNeedsTwoSegments);
+        assert_eq!(prepare_batch(2, "ffmpeg", q.get(id).unwrap(), 1, true).unwrap_err(), PrepareError::MergeNeedsTwoSegments);
         // Soft subtitle tracks are per-file choices and cannot be merged yet.
         let mut soft = b.clone();
         soft.id = q.alloc_input_id();
         soft.extras.subtitles = vec![srt.to_string_lossy().into_owned()];
         let id = q.enqueue(p.clone(), vec![a.clone(), soft]).unwrap();
-        assert_eq!(prepare_batch(3, "ffmpeg", q.get(id).unwrap(), 1).unwrap_err(), PrepareError::MergeSoftSubtitlesUnsupported { file: "first.mp4".into() });
+        assert_eq!(prepare_batch(3, "ffmpeg", q.get(id).unwrap(), 1, true).unwrap_err(), PrepareError::MergeSoftSubtitlesUnsupported { file: "first.mp4".into() });
         // Per-segment frame-exact trim is allowed on any segment.
         let mut trimmed = a.clone();
         trimmed.id = q.alloc_input_id();
         trimmed.extras.trim = Some(FrameRange::from_times(0, 24, 0.0, 1.0).unwrap());
         let id = q.enqueue(p, vec![trimmed, b]).unwrap();
-        assert!(prepare_batch(4, "ffmpeg", q.get(id).unwrap(), 1).is_ok());
+        assert!(prepare_batch(4, "ffmpeg", q.get(id).unwrap(), 1, true).is_ok());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

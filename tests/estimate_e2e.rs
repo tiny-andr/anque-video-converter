@@ -127,6 +127,7 @@ fn real_sample_estimate_is_extrapolated_from_measured_output_and_tracks_the_actu
         resolution: Resolution::Source,
         file_name_mode: FileNameMode::Original,
         concurrency: 1,
+        verify_output_integrity: true,
         output_dir: out_dir.to_string_lossy().into_owned(),
         sources: vec![source.to_string_lossy().into_owned()],
         finals: vec![final_path.to_string_lossy().into_owned()],

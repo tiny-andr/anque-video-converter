@@ -106,6 +106,7 @@ fn merge_job(ff: &str, sources: &[PathBuf], out_dir: &Path, template: &'static O
         resolution: Resolution::Source,
         file_name_mode: FileNameMode::Original,
         concurrency: 4, // merge still uses one ordered encoder, never parallel writers
+        verify_output_integrity: true,
         output_dir: out_dir.to_string_lossy().into_owned(),
         sources: sources.iter().map(|p| p.to_string_lossy().into_owned()).collect(),
         finals: vec![final_path.to_string_lossy().into_owned()],

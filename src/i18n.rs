@@ -284,6 +284,21 @@ strings! {
         zh: "在资源管理器中右键受支持的视频时显示“使用 Anque Video Converter 打开”；选中一个或多个视频都会添加到同一个窗口的文件列表。",
         ja: "エクスプローラーで対応動画を右クリックすると「Anque Video Converter で開く」を表示します。1 本でも複数本でも、同じウィンドウのファイル一覧に追加されます。"
     },
+    "settings_verify_integrity" => {
+        en: "Verify finished files completely",
+        zh: "编码后完整性校验",
+        ja: "エンコード後の完全性を検証"
+    },
+    "settings_verify_integrity_desc" => {
+        en: "Re-decodes all frames and audio. Stricter, slower.",
+        zh: "解码成品核对全部帧和音频；更严格，但更慢。",
+        ja: "出力を全デコードし全フレームと音声を確認。厳密だが低速。"
+    },
+    "tip_verify_integrity" => {
+        en: "Off by default. When on, the finished file is decoded again to check that every video frame and audio sample is present. Stricter, but much slower on long videos. Leaving it off skips only these full-decode checks; input probes, encoder error detection, target-size limits, colour checks and safe publishing still run.",
+        zh: "默认关闭。开启后会重新解码成品，核对画面帧数和音频样本是否完整；更严格，但长视频会明显多等一段时间。关闭只跳过这类耗时检查，编码前探测、失败检测、目标大小上限、色彩检查和安全的原子发布仍保留。",
+        ja: "既定ではオフです。オンにすると、書き出したファイルをもう一度デコードし、映像フレームと音声サンプルが欠けていないか照合します。厳密になりますが、長い動画では待ち時間が大幅に増えます。オフのままならこの全デコード確認だけを省略し、入力の事前確認、エンコーダーの失敗検出、目標サイズの上限、色の確認、安全な公開処理は引き続き行います。"
+    },
     "status_shell_open" => {
         en: "Added {n} file(s) from the right-click menu · {total} in the list",
         zh: "已从右键菜单添加 {n} 个文件 · 列表共 {total} 个",

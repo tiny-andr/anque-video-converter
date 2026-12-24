@@ -531,6 +531,10 @@ pub struct HeadlessSession {
     ui_scale: UiScale,
     /// Explorer menu preference is owned by the native GUI; preserve it here.
     context_menu_enabled: bool,
+    /// GUI-owned preference for expensive post-encode full-decode integrity
+    /// checks. Headless entry points read it and preserve it when rewriting a
+    /// read-write test config; they never expose an action that changes it.
+    verify_output_integrity: bool,
     output_content: OutputContent,
     audio_format: AudioFormat,
     remux_only: bool,
@@ -621,6 +625,7 @@ impl HeadlessSession {
             notify_volume: saved.notify_volume,
             ui_scale: saved.ui_scale,
             context_menu_enabled: saved.context_menu_enabled,
+            verify_output_integrity: saved.verify_output_integrity,
             output_content: OutputContent::DEFAULT,
             audio_format: AudioFormat::DEFAULT,
             remux_only: false,
@@ -666,6 +671,7 @@ impl HeadlessSession {
             notify_volume: self.notify_volume,
             ui_scale: self.ui_scale,
             context_menu_enabled: self.context_menu_enabled,
+            verify_output_integrity: self.verify_output_integrity,
         };
         let map = rec.to_map();
         let _ = settings::save_settings(&map, config_path);
@@ -1000,6 +1006,7 @@ impl HeadlessSession {
             "output_dir": self.output_dir,
             "language": self.language.key(),
             "theme": self.theme.key(),
+            "verify_output_integrity": self.verify_output_integrity,
         });
         let availability: Map<String, Value> = self.availability.iter().map(|(k, v)| (k.to_string(), json!(v))).collect();
         let queue: Vec<Value> = self
@@ -1286,6 +1293,7 @@ impl HeadlessSession {
             resolution,
             file_name_mode: plan.file_name_mode,
             concurrency,
+            verify_output_integrity: self.verify_output_integrity,
             output_dir: self.output_dir.clone(),
             sources: sources.clone(),
             finals: plan.finals.clone(),
@@ -2263,7 +2271,13 @@ impl HeadlessSession {
             let batch_id = self.next_batch_id;
             self.next_batch_id += 1;
             let ff = self.ffmpeg.clone().unwrap_or_default();
-            match prepare_batch(batch_id, &ff, &run_task, self.concurrency.clamp(1, 16) as usize) {
+            match prepare_batch(
+                batch_id,
+                &ff,
+                &run_task,
+                self.concurrency.clamp(1, 16) as usize,
+                self.verify_output_integrity,
+            ) {
                 Ok(prepared) => {
                     let total = prepared.total();
                     let item_ids = prepared.item_ids.clone();

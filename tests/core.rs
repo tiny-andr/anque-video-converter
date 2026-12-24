@@ -568,10 +568,11 @@ fn settings_record_persists_only_long_lived_preferences() {
         notify_volume: 50,
         ui_scale: anque_video_converter::theme::UiScale::Large,
         context_menu_enabled: false,
+        verify_output_integrity: true,
     };
     let map = rec.to_map();
     let keys: HashSet<&str> = map.keys().map(|k| k.as_str()).collect();
-    assert_eq!(keys, HashSet::from(["output_dir", "concurrency", "language", "theme", "window_size", "notify_on_success", "notify_volume", "ui_scale", "context_menu_enabled"]));
+    assert_eq!(keys, HashSet::from(["output_dir", "concurrency", "language", "theme", "window_size", "notify_on_success", "notify_volume", "ui_scale", "context_menu_enabled", "verify_output_integrity"]));
     for recipe in [
         "output_template", "encoder", "quality", "resolution", "file_name_mode", "prores_profile",
         "output_content", "audio_format", "remux_only", "loudness",
@@ -594,6 +595,24 @@ fn settings_record_persists_only_long_lived_preferences() {
     assert_eq!(restored.ui_scale, anque_video_converter::theme::UiScale::Large, "the chosen interface scale survives relaunch");
     assert_eq!(map.get("context_menu_enabled"), Some(&json!(false)), "the right-click menu opt-out is saved");
     assert!(!restored.context_menu_enabled, "turning the Explorer verb off survives relaunch");
+    assert_eq!(map.get("verify_output_integrity"), Some(&json!(true)), "the strict post-encode integrity opt-in is saved");
+    assert!(restored.verify_output_integrity, "the chosen integrity check survives relaunch");
+}
+
+#[test]
+fn output_integrity_check_defaults_off_and_only_an_explicit_true_enables_it() {
+    let fresh = SavedState::from_map(&serde_json::Map::new());
+    assert!(!fresh.verify_output_integrity, "fresh installs must not pay for extra full decodes by default");
+    let legacy: Map<String, Value> = json!({"language": "zh", "theme": "light", "notify_on_success": true}).as_object().unwrap().clone();
+    assert!(!SavedState::from_map(&legacy).verify_output_integrity, "existing configs migrate to the off default");
+    let on: Map<String, Value> = json!({"verify_output_integrity": true}).as_object().unwrap().clone();
+    assert!(SavedState::from_map(&on).verify_output_integrity);
+    let off: Map<String, Value> = json!({"verify_output_integrity": false}).as_object().unwrap().clone();
+    assert!(!SavedState::from_map(&off).verify_output_integrity);
+    for junk in [json!(null), json!(0), json!(1), json!("true"), json!("on"), json!([]), json!({})] {
+        let saved: Map<String, Value> = json!({"verify_output_integrity": junk}).as_object().unwrap().clone();
+        assert!(!SavedState::from_map(&saved).verify_output_integrity, "malformed {junk} keeps the off default");
+    }
 }
 
 #[test]
@@ -630,6 +649,7 @@ fn interface_scale_defaults_to_standard_and_only_offered_presets_restore() {
             notify_volume: 75,
             ui_scale: scale,
             context_menu_enabled: true,
+            verify_output_integrity: false,
         };
         let map = rec.to_map();
         assert_eq!(map.get("ui_scale"), Some(&json!(key)));
@@ -656,7 +676,7 @@ fn chime_volume_defaults_to_75_and_accepts_only_the_four_offered_steps() {
         assert_eq!(SavedState::from_map(&saved).notify_volume, 75, "unsupported volume {junk} falls back to the 75% default");
     }
     // SettingsRecord also refuses to write an unoffered level.
-    let rec = SettingsRecord { output_dir: "E:/out", concurrency: 1, language: "en", theme: "dark", window_size: None, notify_on_success: true, notify_volume: 60, ui_scale: anque_video_converter::theme::UiScale::Standard, context_menu_enabled: true };
+    let rec = SettingsRecord { output_dir: "E:/out", concurrency: 1, language: "en", theme: "dark", window_size: None, notify_on_success: true, notify_volume: 60, ui_scale: anque_video_converter::theme::UiScale::Standard, context_menu_enabled: true, verify_output_integrity: false };
     assert_eq!(rec.to_map().get("notify_volume"), Some(&json!(75)));
 }
 
@@ -925,11 +945,12 @@ fn backends_are_in_preference_order() {
     assert_eq!(keys, vec!["nvidia", "amd", "intel", "cpu", "cpu_aom"]);
     let codecs: Vec<&str> = ENCODER_BACKENDS.iter().map(|b| b.codec).collect();
     assert_eq!(codecs, vec!["av1_nvenc", "av1_amf", "av1_qsv", "libsvtav1", "libaom-av1"]);
-    assert_eq!(knob_summary("nvidia", Quality::Medium), "CQ 28 · VBR · P7");
-    assert_eq!(knob_summary("cpu", Quality::Low), "CRF 36 · Preset 6");
-    assert_eq!(knob_summary("amd", Quality::High), "QP 22 · CQP");
-    assert_eq!(knob_summary("intel", Quality::Medium), "Global Q 28 · veryslow");
-    assert_eq!(knob_summary("cpu_aom", Quality::High), "CRF 24 · cpu-used 6");
+    // The sidebar names only the value that differs between High/Medium/Low.
+    assert_eq!(knob_summary("nvidia", Quality::Medium), "CQ 28");
+    assert_eq!(knob_summary("cpu", Quality::Low), "CRF 36");
+    assert_eq!(knob_summary("amd", Quality::High), "QP 22");
+    assert_eq!(knob_summary("intel", Quality::Medium), "Global 28");
+    assert_eq!(knob_summary("cpu_aom", Quality::High), "CRF 24");
 }
 
 // ------------------------------------------------------------------ resumable staged commands

@@ -980,25 +980,14 @@ pub fn knob_summary(backend_key: &str, quality: Quality) -> String {
     knob_summary_for(backend_key, quality, ProResProfile::DEFAULT)
 }
 
-/// Bundled FFmpeg's numeric QSV preset names. Keeping the number-to-meaning
-/// mapping here means the UI can never advertise "veryslow" for a "7".
-fn qsv_preset_label(value: &str) -> String {
-    match value {
-        "1" => "veryslow".into(),
-        "2" => "slower".into(),
-        "3" => "slow".into(),
-        "4" => "medium".into(),
-        "5" => "fast".into(),
-        "6" => "faster".into(),
-        "7" => "veryfast".into(),
-        other => format!("preset {other}"),
-    }
-}
-
-/// Human label for the active rate-control knob, read from the exact
-/// arguments `build_video_args_for` produces. Nothing here is keyed by backend
-/// name or hard-codes a value: changing a tier table changes its summary with
-/// it, so the card can never keep advertising a preset that is no longer sent.
+/// Short human label for the one value that changes across High / Medium / Low,
+/// read from the exact arguments `build_video_args_for` produces. Fixed encoder
+/// effort, rate-control modes and numeric preset names are intentionally not
+/// repeated in every tier: they are identical across the three rows, and names
+/// such as QSV's "veryslow" or NVENC's "p7" mean nothing useful to ordinary
+/// users. The full numeric arguments remain in the command log. Nothing here
+/// is keyed by backend name or hard-codes a tier value, so changing a tier table
+/// changes its summary with it and the card can never advertise a stale value.
 pub fn knob_summary_for(backend_key: &str, quality: Quality, prores_profile: ProResProfile) -> String {
     let backend = backend_by_key(backend_key).unwrap_or(&ENCODER_BACKENDS[0]);
     if backend.family == EncoderFamily::ProRes {
@@ -1012,19 +1001,16 @@ pub fn knob_summary_for(backend_key: &str, quality: Quality, prores_profile: Pro
         args.windows(2).find(|pair| pair[0] == flag).map(|pair| pair[1].as_str()).unwrap_or("")
     };
     match backend.family {
-        EncoderFamily::Nvenc => format!("CQ {} · {} · {}", value("-cq"), value("-rc").to_uppercase(), value("-preset").to_uppercase()),
-        EncoderFamily::Amf => format!("QP {} · {}", value("-qp_i"), value("-rc").to_uppercase()),
-        EncoderFamily::Qsv => {
-            let mut text = format!("Global Q {} · {}", value("-global_quality"), qsv_preset_label(value("-preset")));
-            if value("-look_ahead") == "1" {
-                text.push_str(" + lookahead");
-            }
-            text
+        // Only the per-tier quality target is displayed for lossy encoders.
+        // NVENC p7/VBR, AMF CQP, QSV preset+lookahead, CPU preset and
+        // SVT/VP9/libaom cpu-used stay unchanged across High/Medium/Low, so
+        // repeating them here would add jargon without helping a choice.
+        EncoderFamily::Nvenc => format!("CQ {}", value("-cq")),
+        EncoderFamily::Amf => format!("QP {}", value("-qp_i")),
+        EncoderFamily::Qsv => format!("Global {}", value("-global_quality")),
+        EncoderFamily::X264 | EncoderFamily::X265 | EncoderFamily::Vp9 | EncoderFamily::SvtAv1 | EncoderFamily::Aom => {
+            format!("CRF {}", value("-crf"))
         }
-        EncoderFamily::X264 | EncoderFamily::X265 => format!("CRF {} · preset {}", value("-crf"), value("-preset")),
-        EncoderFamily::Vp9 => format!("CRF {} · cpu-used {}", value("-crf"), value("-cpu-used")),
-        EncoderFamily::SvtAv1 => format!("CRF {} · Preset {}", value("-crf"), value("-preset")),
-        EncoderFamily::Aom => format!("CRF {} · cpu-used {}", value("-crf"), value("-cpu-used")),
         EncoderFamily::ProRes => unreachable!("handled above"),
     }
 }

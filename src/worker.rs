@@ -66,6 +66,12 @@ pub struct BatchJob {
     /// planned name at publish time and must choose a fresh destination.
     pub file_name_mode: FileNameMode,
     pub concurrency: usize,
+    /// Expensive post-encode integrity pass, latched from the user preference
+    /// when this batch starts. `true` fully decodes the finished output (and
+    /// its intermediates) to compare video-frame and audio-sample counts.
+    /// `false` skips only those count passes; FFmpeg exit status, non-empty
+    /// output, target-size caps, colour checks and atomic publishing remain.
+    pub verify_output_integrity: bool,
     pub output_dir: String,
     pub sources: Vec<String>,
     /// Final destination for each source, in the same order as `sources`.
@@ -1316,28 +1322,33 @@ fn run_merge(shared: &Arc<Shared>) {
     }
     let _ = shared.tx.send(WorkerEvent::FileFinalizing { batch_id, idx: slot });
 
-    // Integrity gates on the real merged container before publish.
-    let Some(actual_frames) = checked_video_frames(shared, &task, &task.work_path) else { return };
-    let (expected_frames, conversion_tolerance) = expected_merge_frames(&segments, fps);
-    if actual_frames == 0 || (actual_frames as f64 - expected_frames).abs() > conversion_tolerance + 1.0 + 1e-9 {
-        fail(format!(
-            "frame check failed: normalized segments expected about {expected_frames:.0} frames (±{:.0}), merged output decoded {actual_frames}; output was not published",
-            conversion_tolerance + 1.0
-        ));
-        return;
-    }
-    if audio_out {
-        let Some(actual_samples) = checked_audio_samples(shared, &task, &task.work_path, 0) else { return };
-        let expected_samples = (total_duration * MERGE_SAMPLE_RATE as f64).round() as u64;
-        // Each independently trimmed segment can contribute a fraction of an
-        // audio frame at its boundary; a few thousand samples per segment is
-        // rounding, a missing track/segment is far larger and still caught.
-        let tolerance = 2048u64.saturating_mul(segments.len() as u64) + 2048;
-        if actual_samples.abs_diff(expected_samples) > tolerance {
+    // Opt-in expensive integrity gates: full-decode count passes on the real
+    // merged container before publish. Off by default; the non-empty check,
+    // target-size cap, first-frame colour gate and atomic publish above and
+    // below this block still run when these counts are disabled.
+    if shared.job.verify_output_integrity {
+        let Some(actual_frames) = checked_video_frames(shared, &task, &task.work_path) else { return };
+        let (expected_frames, conversion_tolerance) = expected_merge_frames(&segments, fps);
+        if actual_frames == 0 || (actual_frames as f64 - expected_frames).abs() > conversion_tolerance + 1.0 + 1e-9 {
             fail(format!(
-                "audio check failed: merged output expected about {expected_samples} samples per channel (±{tolerance}), decoded {actual_samples}; output was not published"
+                "frame check failed: normalized segments expected about {expected_frames:.0} frames (±{:.0}), merged output decoded {actual_frames}; output was not published",
+                conversion_tolerance + 1.0
             ));
             return;
+        }
+        if audio_out {
+            let Some(actual_samples) = checked_audio_samples(shared, &task, &task.work_path, 0) else { return };
+            let expected_samples = (total_duration * MERGE_SAMPLE_RATE as f64).round() as u64;
+            // Each independently trimmed segment can contribute a fraction of an
+            // audio frame at its boundary; a few thousand samples per segment is
+            // rounding, a missing track/segment is far larger and still caught.
+            let tolerance = 2048u64.saturating_mul(segments.len() as u64) + 2048;
+            if actual_samples.abs_diff(expected_samples) > tolerance {
+                fail(format!(
+                    "audio check failed: merged output expected about {expected_samples} samples per channel (±{tolerance}), decoded {actual_samples}; output was not published"
+                ));
+                return;
+            }
         }
     }
     if mapped_any || !first_color.is_empty() {
@@ -1542,7 +1553,7 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
             fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
             return;
         }
-        if extras.trim.is_none() && !loudness {
+        if shared.job.verify_output_integrity && extras.trim.is_none() && !loudness {
             let Some(ea) = checked_audio_samples(shared, &task, &task.source, 0) else { return };
             let Some(oa) = checked_audio_samples(shared, &task, &task.work_path, 0) else { return };
             if ea != oa {
@@ -1584,7 +1595,7 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
             fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
             return;
         }
-        if extras.trim.is_none() && !loudness {
+        if shared.job.verify_output_integrity && extras.trim.is_none() && !loudness {
             let Some(ea) = checked_audio_samples(shared, &task, &task.source, 0) else { return };
             let Some(oa) = checked_audio_samples(shared, &task, &work, 0) else { return };
             if ea != oa {
@@ -2024,34 +2035,39 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
         fail_task(shared, &task, FailKind::Exit(code), msg);
         return;
     }
-    // Frame-level completeness gate. The old check compared the last segment
-    // list timestamp with the container Duration minus 50 ms; that trusted
-    // rounded metadata, ignored audio entirely and missed libx265 dropping
-    // frames at segment boundaries. Count decoded frames instead: every frame
-    // the source yields must exist in the closed segments we are about to
-    // assemble. Any mismatch fails the task before a deliverable exists.
-    let expected_frames = match extras.trim {
-        Some(t) => t.frame_count(),
-        None => match checked_video_frames(shared, &task, &task.source) {
-            Some(n) => n,
-            None => return,
-        },
-    };
-    let mut encoded_frames = 0u64;
-    for part in &parts {
-        let path = task.work_dir.join(&part.name);
-        match checked_video_frames(shared, &task, &path.to_string_lossy()) {
-            Some(n) => encoded_frames += n,
-            None => return,
+    // Opt-in frame-level completeness gate. When enabled, full-decode counts
+    // verify that every frame the source yields exists in the closed segments
+    // we are about to assemble. Any mismatch fails before a deliverable exists.
+    // When the user leaves the expensive integrity pass off, no decoded frame
+    // counts run and `expected_frames` stays `None` so the final count below is
+    // skipped too; encoder exit status and non-empty segment checks already ran.
+    let expected_frames = if shared.job.verify_output_integrity {
+        let expected_frames = match extras.trim {
+            Some(t) => t.frame_count(),
+            None => match checked_video_frames(shared, &task, &task.source) {
+                Some(n) => n,
+                None => return,
+            },
+        };
+        let mut encoded_frames = 0u64;
+        for part in &parts {
+            let path = task.work_dir.join(&part.name);
+            match checked_video_frames(shared, &task, &path.to_string_lossy()) {
+                Some(n) => encoded_frames += n,
+                None => return,
+            }
         }
-    }
-    if expected_frames == 0 || encoded_frames != expected_frames {
-        let msg = format!(
-            "frame check failed: source decoded {expected_frames} video frames, encoded segments decoded {encoded_frames}; output was not published"
-        );
-        fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
-        return;
-    }
+        if expected_frames == 0 || encoded_frames != expected_frames {
+            let msg = format!(
+                "frame check failed: source decoded {expected_frames} video frames, encoded segments decoded {encoded_frames}; output was not published"
+            );
+            fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
+            return;
+        }
+        Some(expected_frames)
+    } else {
+        None
+    };
     // --------------------------------------------------- final assembly/publish
     let _ = shared.tx.send(WorkerEvent::FileFinalizing { batch_id, idx: slot });
     let mut concat = String::from("ffconcat version 1.0\n");
@@ -2128,25 +2144,28 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
             return;
         }
     }
-    // Re-open the assembled deliverable before it can be published. Stream
-    // copy assembly is normally frame-exact, but only decoding the final
-    // container proves it; a mismatch is a failed task, never a green row.
-    match checked_video_frames(shared, &task, &task.work_path) {
-        Some(n) if n == expected_frames => {}
-        Some(n) => {
-            let msg = format!(
-                "frame check failed: source decoded {expected_frames} video frames, assembled output decoded {n}; output was not published"
-            );
-            fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
-            return;
+    // Opt-in final frame count: only when the strict integrity pass was
+    // enabled above (`expected_frames` is Some) do we fully decode the
+    // assembled deliverable again before publication.
+    if let Some(expected_frames) = expected_frames {
+        match checked_video_frames(shared, &task, &task.work_path) {
+            Some(n) if n == expected_frames => {}
+            Some(n) => {
+                let msg = format!(
+                    "frame check failed: source decoded {expected_frames} video frames, assembled output decoded {n}; output was not published"
+                );
+                fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
+                return;
+            }
+            None => return,
         }
-        None => return,
     }
-    // Audio completeness: compare decoded PCM sample counts between the
-    // source's first audio stream and the assembled output. AAC/Opus gapless
-    // metadata must return every original sample; a short or missing audio
-    // track blocks publication just like missing video frames do.
-    if encode_audio_here {
+    // Opt-in audio completeness: with strict integrity enabled, compare
+    // decoded PCM sample counts between the source's first audio stream and
+    // the assembled output. AAC/Opus gapless metadata must return every
+    // original sample; a short or missing audio track blocks publication.
+    // Off means neither the source nor the output is fully decoded for counts.
+    if shared.job.verify_output_integrity && encode_audio_here {
         // For a trimmed output the prepared intermediate is the reference:
         // it already carries exactly the processed kept range. Full files are
         // compared directly against the source's decoded soundtrack.

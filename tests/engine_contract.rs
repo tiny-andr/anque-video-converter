@@ -44,6 +44,24 @@ fn read_only_session_never_rewrites_config_and_preserves_unrelated_preferences()
 }
 
 #[test]
+fn headless_entry_points_read_the_integrity_preference_without_exposing_a_writer() {
+    let dir = scratch("integrity-pref");
+    let config = dir.join("prefs.json");
+    let original = br#"{"verify_output_integrity":true,"sentinel":"keep"}"#;
+    std::fs::write(&config, original).unwrap();
+    let mut enabled = HeadlessSession::open_with(production(ConfigAccess::ReadOnly(config.clone()))).unwrap();
+    assert_eq!(enabled.snapshot()["settings"]["verify_output_integrity"], true, "CLI/engine sees the GUI opt-in");
+    assert_eq!(std::fs::read(&config).unwrap(), original, "opening never rewrites the preference file");
+    let err = enabled.apply_json(json!({"action":"set_verify_output_integrity","enabled":false})).unwrap_err();
+    assert_eq!(err.status, 400, "headless API must not offer a second writer for GUI preferences");
+
+    let defaults = HeadlessSession::open_with(production(ConfigAccess::None)).unwrap();
+    assert_eq!(defaults.snapshot()["settings"]["verify_output_integrity"], false, "absent preference is off");
+    let malformed: serde_json::Map<String, serde_json::Value> = json!({"verify_output_integrity":"true"}).as_object().unwrap().clone();
+    assert!(!anque_video_converter::settings::SavedState::from_map(&malformed).verify_output_integrity);
+}
+
+#[test]
 fn any_output_policy_accepts_dirs_outside_launch_root_but_under_still_rejects_escape() {
     let dir = scratch("policy");
     let launch_root = dir.join("launch-root");

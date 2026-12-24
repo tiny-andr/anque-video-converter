@@ -79,6 +79,7 @@ pub enum Preference {
     NotifyVolume(u8),
     UiScale(crate::theme::UiScale),
     ContextMenu(bool),
+    VerifyOutputIntegrity(bool),
 }
 
 impl Preference {
@@ -108,6 +109,7 @@ impl Preference {
             Preference::NotifyVolume(_) => return false,
             Preference::UiScale(scale) => (UI_SCALE_KEY, Value::String(scale.key().to_string())),
             Preference::ContextMenu(enabled) => (CONTEXT_MENU_KEY, Value::Bool(enabled)),
+            Preference::VerifyOutputIntegrity(enabled) => (VERIFY_OUTPUT_INTEGRITY_KEY, Value::Bool(enabled)),
         };
         map.insert(key.to_string(), value);
         true
@@ -213,6 +215,11 @@ pub const UI_SCALE_KEY: &str = "ui_scale";
 /// feature on the first launch of a build that has it. An explicit `false`
 /// removes our per-user verbs and is remembered across launches.
 pub const CONTEXT_MENU_KEY: &str = "context_menu_enabled";
+/// Whether to re-decode the finished file after encoding to count every video
+/// frame and every audio sample. This is the expensive integrity pass only;
+/// input probes, failure detection, target-size caps, colour checks and safe
+/// publishing always run. Missing, malformed or false uses the off default.
+pub const VERIFY_OUTPUT_INTEGRITY_KEY: &str = "verify_output_integrity";
 
 pub fn saved_ui_scale(settings: &Map<String, Value>) -> crate::theme::UiScale {
     settings
@@ -275,8 +282,9 @@ pub fn saved_window_size(settings: &Map<String, Value>) -> Option<[f32; 2]> {
 /// how many files may encode at once, the UI language/theme, whether a
 /// successful task shows a notification and plays the completion chime, the
 /// chime volume (35/50/75/100%, default 75%), the interface magnification
-/// preset (standard/large/extra large, default standard), and the last
-/// observed normal effective workspace size at that zoom (never its position,
+/// preset (standard/large/extra large, default standard), whether to re-decode
+/// finished outputs to verify frame and audio-sample counts (off by default),
+/// and the last observed normal effective workspace size at that zoom (never its position,
 /// and never a maximized, minimized or
 /// fullscreen geometry). Everything that describes what a conversion produces —
 /// task kind, output content, audio format, remux switch, loudness, output
@@ -302,6 +310,9 @@ pub struct SavedState {
     /// Video-file Explorer context menu, enabled by default for fresh and
     /// existing installations. Only an explicit saved `false` opts out.
     pub context_menu_enabled: bool,
+    /// Expensive post-encode integrity count passes. Only an explicit saved
+    /// `true` enables them; the default is off to avoid extra full decodes.
+    pub verify_output_integrity: bool,
 }
 
 impl SavedState {
@@ -317,6 +328,7 @@ impl SavedState {
             notify_volume: saved_notify_volume(settings),
             ui_scale: saved_ui_scale(settings),
             context_menu_enabled: saved_bool(settings, CONTEXT_MENU_KEY, true),
+            verify_output_integrity: saved_bool(settings, VERIFY_OUTPUT_INTEGRITY_KEY, false),
         }
     }
 
@@ -344,6 +356,7 @@ pub struct SettingsRecord<'a> {
     pub notify_volume: u8,
     pub ui_scale: crate::theme::UiScale,
     pub context_menu_enabled: bool,
+    pub verify_output_integrity: bool,
 }
 
 impl SettingsRecord<'_> {
@@ -357,6 +370,7 @@ impl SettingsRecord<'_> {
         map.insert(NOTIFY_VOLUME_KEY.into(), Value::from(notify_volume_value(self.notify_volume)));
         map.insert(UI_SCALE_KEY.into(), Value::String(self.ui_scale.key().to_string()));
         map.insert(CONTEXT_MENU_KEY.into(), Value::Bool(self.context_menu_enabled));
+        map.insert(VERIFY_OUTPUT_INTEGRITY_KEY.into(), Value::Bool(self.verify_output_integrity));
         if let Some(size) = self.window_size.and_then(|s| normalize_window_size(s[0], s[1])) {
             map.insert(WINDOW_SIZE_KEY.into(), window_size_value(size));
         }
@@ -397,6 +411,7 @@ mod preference_tests {
             (Preference::NotifyVolume(50), NOTIFY_VOLUME_KEY, Value::from(50)),
             (Preference::UiScale(UiScale::Large), UI_SCALE_KEY, Value::String(UiScale::Large.key().into())),
             (Preference::ContextMenu(false), CONTEXT_MENU_KEY, Value::Bool(false)),
+            (Preference::VerifyOutputIntegrity(true), VERIFY_OUTPUT_INTEGRITY_KEY, Value::Bool(true)),
         ];
         for (preference, key, expected) in updates {
             let before = load_settings(&path);
@@ -459,6 +474,7 @@ mod preference_tests {
             Preference::NotifyVolume(35),
             Preference::UiScale(UiScale::ExtraLarge),
             Preference::ContextMenu(false),
+            Preference::VerifyOutputIntegrity(true),
         ] {
             assert!(save_preference(&path, preference));
         }
@@ -472,6 +488,7 @@ mod preference_tests {
         assert_eq!(restored.notify_volume, 35);
         assert_eq!(restored.ui_scale, UiScale::ExtraLarge);
         assert!(!restored.context_menu_enabled);
+        assert!(restored.verify_output_integrity);
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }

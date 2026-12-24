@@ -14,7 +14,7 @@
 & 'H:\path\to\anque_video_converter.exe' run 'D:\clips\my movie.mp4' --out 'D:\out'
 ```
 
-帮助语言取显式 `--lang zh-CN|ja|en`（也接受 `zh|ja|en`），否则用已保存的界面语言偏好；顶层 `--help` 和 `run --help --lang zh-CN` 这类命令帮助都按该语言显示。`run`/`session` 的 `--lang` 设置引擎事件与日志语言；解析错误是短句，中文/日文帮助内已有对应说明。CLI 只**读取**已保存的输出目录/并发/语言偏好，不改写 GUI 配置；草稿、任务、进度只在当前进程内存里。
+帮助语言取显式 `--lang zh-CN|ja|en`（也接受 `zh|ja|en`），否则用已保存的界面语言偏好；顶层 `--help` 和 `run --help --lang zh-CN` 这类命令帮助都按该语言显示。`run`/`session` 的 `--lang` 设置引擎事件与日志语言；解析错误是短句，中文/日文帮助内已有对应说明。CLI 只**读取**已保存的输出目录/并发/语言/编码后完整性校验偏好，不改写 GUI 配置；草稿、任务、进度只在当前进程内存里。
 
 ## 2. 只读探测
 
@@ -195,7 +195,8 @@ Run control:
 
 ## 6. 安全、范围与验证
 
-- 所有真正成片只走 `TaskQueue → prepare_batch → worker`：私有暂存、完整校验、不覆盖的原子发布。CLI 不提供覆盖/任意 FFmpeg 参数；`probe`/`list` 只读源；`extract` 不覆盖已有文件；`estimate` 只在临时目录写样片并清理。原片永远不改名、不改写、不删除。
+- 所有真正成片只走 `TaskQueue → prepare_batch → worker`：私有暂存、安全校验、不覆盖的原子发布。CLI 不提供覆盖/任意 FFmpeg 参数；`probe`/`list` 只读源；`extract` 不覆盖已有文件；`estimate` 只在临时目录写样片并清理。原片永远不改名、不改写、不删除。
+- **编码后完整性校验默认关。** 在 GUI 右上角齿轮的设置里打开后，worker 会在编码后全量解码成品（以及编码中间段），核对视频帧数和音频样本是否完整；更严格，但长视频明显更慢。关闭时只跳过这些耗时的全解码计数，编码前元数据/首帧色彩探测、HDR→SDR 自动映射、FFmpeg 非零退出/失败检测、输出非空、目标大小硬上限、成品首帧色彩检查与私有暂存/不覆盖发布都照常执行；两遍目标大小的第一遍码率分析属于编码本身，不是完整性校验，始终执行。`run`/`session` 读取 GUI 已保存的 `verify_output_integrity` 偏好（引擎快照的 `settings.verify_output_integrity` 反映读取结果），不提供改写它的 CLI 参数，也不改写 GUI 配置。
 - 不在 CLI：后台常驻 daemon、跨终端控制另一个 `run`、跨重启续转、自动更新、托盘/声音通知、Explorer 右键/打开并定位、主题/缩放、libmpv 预览。`--test-mode` 仍是 debug+`test-hooks` 专用测试接口，release 拒绝。
 - 不做专业调参面板：只暴露内置模板/档位和人话结果选项；默认直接 `run 输入 --out 目录` 就得到正确的 H.264 MP4。
 
