@@ -57,7 +57,7 @@ struct SubtitleDialog {
     path: String,
     name: String,
     /// All offered external files, including auto-discovered ones that are not
-    /// currently selected. The selected subset is mirrored into `extras`.
+    /// currently selected.
     available: Vec<String>,
     /// Embedded stream listing runs on a helper thread (header read only).
     embedded_rx: Option<Receiver<Result<Vec<EmbeddedSubtitle>, String>>>,
@@ -67,6 +67,13 @@ struct SubtitleDialog {
     /// Transient panel guidance for multi-file loading (for example: several
     /// candidates were added while burn-in can paint only one).
     hint: Option<String>,
+    /// Staged copy of the per-file extras: the dialog is the only writer while
+    /// open, and `self.extras` is touched only when the user presses Apply.
+    /// Cancel / Esc / X simply drop this struct.
+    subtitles: Vec<String>,
+    removed_subtitles: Vec<usize>,
+    burn_in: bool,
+    subtitle_style: crate::subtitle_style::SubtitleStyle,
 }
 
 fn probe_clip_meta(ffmpeg: &str, path: &str) -> Result<p0::ClipMeta, String> {
@@ -196,13 +203,26 @@ fn trim_apply_drag(dlg: &mut TrimDialog, meta: &p0::ClipMeta, track: Rect, kind:
 /// 860 px card. Bounds keep a usable minimum on small windows and avoid an
 /// unbounded texture on very large displays.
 fn trim_window_geometry(screen: Vec2) -> (f32, f32, f32) {
-    const CHROME_H: f32 = 356.0;
+    const CHROME_H: f32 = 396.0;
     let safe_w = (screen.x - 24.0).max(360.0);
     let safe_h = (screen.y - 24.0).max(400.0);
     let win_w = (screen.x * 0.82).clamp(560.0, 2200.0).min(safe_w);
     let win_h = (screen.y - 64.0).clamp(500.0, 1400.0).min(safe_h);
     let preview_h = (win_h - CHROME_H).max(80.0);
     (win_w, win_h, preview_h)
+}
+
+/// Set the start or end frame to the exact playhead frame. `round()` avoids
+/// a floating-point floor off-by-one when the playhead was set from
+/// `meta.frame_start_sec(frame)`.
+fn trim_set_boundary_from_playhead(dlg: &mut TrimDialog, meta: &p0::ClipMeta, end_handle: bool) {
+    let frame = ((dlg.playhead * meta.fps).round() as u64).min(meta.total_frames.saturating_sub(1));
+    if end_handle {
+        dlg.end_frame = frame.max(dlg.start_frame);
+    } else {
+        dlg.start_frame = frame.min(dlg.end_frame);
+    }
+    trim_seek_preview(dlg);
 }
 
 fn trim_nudge(dlg: &mut TrimDialog, meta: &p0::ClipMeta, end_handle: bool, delta: i64) {
@@ -243,11 +263,8 @@ impl ConverterApp {
     fn p0_row_chips(&self, id: ItemId) -> Vec<String> {
         let Some(ex) = self.extras.get(&id) else { return Vec::new() };
         let mut chips = Vec::new();
-        // Passive runtime feedback from the worker: the source was recognised
-        // as HDR and adapted automatically. There is no control to enable.
-        if self.active_items.iter().find(|f| f.id == id).and_then(|f| f.auto_color).is_some() {
-            chips.push(tr(self.lang, "chip_auto_color").to_string());
-        }
+        // HDR colour adaptation is runtime feedback shown on the sealed task
+        // card, never on an unsealed draft row.
         if let Some(t) = ex.trim {
             chips.push(tf(
                 self.lang,
@@ -342,17 +359,13 @@ impl ConverterApp {
             return;
         }
         // First visit: same-stem SRT/ASS/SSA/VTT files are auto-discovered
-        // and pre-selected. Files added while already queued are offered on
-        // open; an explicit empty selection is remembered in `extras`.
-        if !self.extras.contains_key(&id) {
-            let found = subtitles::discover_external(&path);
-            if !found.is_empty() {
-                self.extras.insert(id, TaskExtras { subtitles: found, ..Default::default() });
-            }
-        }
-        let selected = self.extras.get(&id).map(|e| e.subtitles.clone()).unwrap_or_default();
-        let mut available = selected;
-        for p in subtitles::discover_external(&path) {
+        // into the dialog's staging area. An explicit empty selection is
+        // remembered in `extras`, so cancelling never writes anything back.
+        let ex = self.extras.get(&id).cloned().unwrap_or_default();
+        let discovered = subtitles::discover_external(&path);
+        let staged_subtitles = if self.extras.contains_key(&id) { ex.subtitles.clone() } else { discovered.clone() };
+        let mut available = staged_subtitles.clone();
+        for p in discovered {
             if !available.iter().any(|a| a.eq_ignore_ascii_case(&p)) {
                 available.push(p);
             }
@@ -373,6 +386,10 @@ impl ConverterApp {
             embedded_error: None,
             error: None,
             hint: None,
+            subtitles: staged_subtitles,
+            removed_subtitles: ex.removed_subtitles,
+            burn_in: ex.burn_in,
+            subtitle_style: ex.subtitle_style,
         });
     }
 
@@ -883,7 +900,7 @@ impl ConverterApp {
                         "trim_summary",
                         &[
                             ("start", &p0::format_timecode(dlg.start_sec(&meta))),
-                            ("end", &p0::format_timecode(dlg.end_exclusive_sec(&meta))),
+                            ("end", &p0::format_timecode(meta.frame_start_sec(dlg.end_frame))),
                             ("count", &dlg.kept_frames().to_string()),
                         ],
                     );
@@ -928,7 +945,23 @@ impl ConverterApp {
                             trim_nudge(&mut dlg, &meta, is_end, 1);
                         }
                     }
-                    ui.add_space(12.0);
+                    // Set either boundary from the exact playhead frame.
+                    ui.add_space(4.0);
+                    let (set_row, _) = ui.allocate_exact_size(vec2(inner_w, 32.0), Sense::hover());
+                    let set_gap = 8.0;
+                    let set_w = (set_row.width() - set_gap) / 2.0;
+                    let start_here = Rect::from_min_size(set_row.min, vec2(set_w, 32.0));
+                    let end_here = Rect::from_min_size(pos2(set_row.left() + set_w + set_gap, set_row.top()), vec2(set_w, 32.0));
+                    let sf = theme::font(theme::scale::COMPACT);
+                    if self.button(ui, start_here, Id::new("p0_trim_set_start_here"), tr(lang, "trim_set_start_here"), None, BtnKind::Secondary, true, sf.clone(), 8).1 {
+                        trim_set_boundary_from_playhead(&mut dlg, &meta, false);
+                        ctx.request_repaint();
+                    }
+                    if self.button(ui, end_here, Id::new("p0_trim_set_end_here"), tr(lang, "trim_set_end_here"), None, BtnKind::Secondary, true, sf, 8).1 {
+                        trim_set_boundary_from_playhead(&mut dlg, &meta, true);
+                        ctx.request_repaint();
+                    }
+                    ui.add_space(4.0);
 
                     // ---------------------------------------------- footer actions
                     let (foot, _) = ui.allocate_exact_size(vec2(inner_w, 40.0), Sense::hover());
@@ -960,8 +993,8 @@ impl ConverterApp {
                                 "log_trim_applied",
                                 &[
                                     ("name", &dlg.name),
-                                    ("start", &dlg.start_frame.to_string()),
-                                    ("end", &dlg.end_frame.to_string()),
+                                    ("start", &(dlg.start_frame + 1).to_string()),
+                                    ("end", &(dlg.end_frame + 1).to_string()),
                                     ("count", &dlg.kept_frames().to_string()),
                                 ],
                             );
@@ -1045,21 +1078,19 @@ impl ConverterApp {
                 dlg.available.push(path.clone());
             }
         }
-        let burn_mode = self.extras.get(&dlg.item_id).map(|e| e.burn_in).unwrap_or(false);
+        let burn_mode = dlg.burn_in;
         let mut hint = String::new();
         if burn_mode {
             if incoming == 1 {
-                let entry = self.extras.entry(dlg.item_id).or_default();
-                entry.burn_in = true;
-                entry.subtitles = vec![valid[0].clone()];
+                dlg.burn_in = true;
+                dlg.subtitles = vec![valid[0].clone()];
             } else {
                 hint = tf(lang, "subs_multi_burn_hint", &[("n", &incoming.to_string())]);
             }
         } else {
-            let entry = self.extras.entry(dlg.item_id).or_default();
             for path in &valid {
-                if !entry.subtitles.iter().any(|s| s.eq_ignore_ascii_case(path)) {
-                    entry.subtitles.push(path.clone());
+                if !dlg.subtitles.iter().any(|s| s.eq_ignore_ascii_case(path)) {
+                    dlg.subtitles.push(path.clone());
                 }
             }
             hint = tf(lang, "subs_loaded_hint", &[("n", &incoming.to_string())]);
@@ -1104,31 +1135,13 @@ impl ConverterApp {
             _ => {}
         }
 
-        let selected = self.extras.get(&dlg.item_id).map(|e| e.subtitles.clone()).unwrap_or_default();
-        let mut removed: Vec<usize> = self.extras.get(&dlg.item_id).map(|e| e.removed_subtitles.clone()).unwrap_or_default();
         // Delivery mode is exclusive per file: soft-embed tracks (default)
         // or burn exactly one subtitle into the re-encoded picture.
-        let mut burn_in = self.extras.get(&dlg.item_id).map(|e| e.burn_in).unwrap_or(false);
-        let mut style_unified = self.extras.get(&dlg.item_id).map(|e| e.subtitle_style == SubtitleStyle::Unified).unwrap_or(false);
-        let selected_is_authored_ass = selected.len() == 1
-            && Path::new(&selected[0])
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(|e| matches!(e.to_ascii_lowercase().as_str(), "ass" | "ssa"))
-                .unwrap_or(false);
+        // All four values live on `dlg` until Apply writes them back once.
         let burn_capable = !self.remux_only
             && self.output_content != OutputContent::AudioOnly
             && !(self.output_content == OutputContent::Separate && self.copy_video_stream);
         let has_burnable_file = dlg.available.iter().any(|p| p0::burn_in_supported(p) && Path::new(p).is_file());
-        let mut unsupported: Option<String> = None;
-        if !burn_in {
-            for path in &selected {
-                if !p0::subtitle_supported(path, container) {
-                    unsupported = Some(path.clone());
-                    break;
-                }
-            }
-        }
 
         let screen = ui.max_rect();
         let win_shadow = ui.style().visuals.window_shadow;
@@ -1182,37 +1195,30 @@ impl ConverterApp {
                 let (mode_row, _) = ui.allocate_exact_size(vec2(inner_w, 32.0), Sense::hover());
                 let soft_rect = Rect::from_min_size(pos2(mode_row.left(), mode_row.top() + 1.0), vec2(soft_w, 30.0));
                 let burn_rect = Rect::from_min_size(pos2(soft_rect.right() + 8.0, mode_row.top() + 1.0), vec2(burn_w, 30.0));
-                let soft_kind = if burn_in { BtnKind::Secondary } else { BtnKind::Primary };
-                if self.button(ui, soft_rect, Id::new("p0_subs_mode_soft"), soft_label, None, soft_kind, true, mode_font.clone(), 10).1 && burn_in {
-                    if let Some(entry) = self.extras.get_mut(&dlg.item_id) {
-                        entry.burn_in = false;
-                    }
-                    burn_in = false;
-                    unsupported = None;
+                let soft_kind = if dlg.burn_in { BtnKind::Secondary } else { BtnKind::Primary };
+                if self.button(ui, soft_rect, Id::new("p0_subs_mode_soft"), soft_label, None, soft_kind, true, mode_font.clone(), 10).1 && dlg.burn_in {
+                    dlg.burn_in = false;
                     dlg.hint = None;
                     ctx.request_repaint();
                 }
                 let burn_enabled = burn_capable && has_burnable_file;
-                let burn_kind = if burn_in { BtnKind::Primary } else { BtnKind::Secondary };
-                if self.button(ui, burn_rect, Id::new("p0_subs_mode_burn"), burn_label, None, burn_kind, burn_enabled, mode_font.clone(), 10).1 && !burn_in && burn_enabled {
+                let burn_kind = if dlg.burn_in { BtnKind::Primary } else { BtnKind::Secondary };
+                if self.button(ui, burn_rect, Id::new("p0_subs_mode_burn"), burn_label, None, burn_kind, burn_enabled, mode_font.clone(), 10).1 && !dlg.burn_in && burn_enabled {
                     let first_supported = dlg.available.iter().find(|p| p0::burn_in_supported(p) && Path::new(p).is_file()).cloned();
-                    let entry = self.extras.entry(dlg.item_id).or_default();
-                    entry.burn_in = true;
+                    dlg.burn_in = true;
                     // Burn-in renders one file: keep the first current choice
                     // if it is burnable, otherwise adopt the first available.
-                    if entry.subtitles.first().map(|p| !p0::burn_in_supported(p)).unwrap_or(true) {
-                        entry.subtitles.clear();
+                    if dlg.subtitles.first().map(|p| !p0::burn_in_supported(p)).unwrap_or(true) {
+                        dlg.subtitles.clear();
                     }
-                    if entry.subtitles.len() > 1 {
-                        entry.subtitles.truncate(1);
+                    if dlg.subtitles.len() > 1 {
+                        dlg.subtitles.truncate(1);
                     }
-                    if entry.subtitles.is_empty() {
+                    if dlg.subtitles.is_empty() {
                         if let Some(first) = first_supported {
-                            entry.subtitles.push(first);
+                            dlg.subtitles.push(first);
                         }
                     }
-                    burn_in = true;
-                    unsupported = None;
                     dlg.hint = None;
                     ctx.request_repaint();
                 }
@@ -1234,11 +1240,18 @@ impl ConverterApp {
                 // Burn-in typography. Plain text always receives the adaptive
                 // Clear style; authored ASS/SSA can keep its own design or be
                 // explicitly unified, never changed behind the user's back.
-                if burn_in {
+                if dlg.burn_in {
                     let (style_row, _) = ui.allocate_exact_size(vec2(inner_w, 30.0), Sense::hover());
                     let sf = theme::font(theme::scale::CAPTION);
                     let label = tr(lang, "subs_style_label");
                     let label_rect = painter.text(pos2(style_row.left() + 2.0, style_row.center().y), Align2::LEFT_CENTER, label, theme::font(theme::scale::CAPTION), p.muted);
+                    let selected_is_authored_ass = dlg.subtitles.len() == 1
+                        && Path::new(&dlg.subtitles[0])
+                            .extension()
+                            .and_then(|e| e.to_str())
+                            .map(|e| matches!(e.to_ascii_lowercase().as_str(), "ass" | "ssa"))
+                            .unwrap_or(false);
+                    let style_unified = dlg.subtitle_style == SubtitleStyle::Unified;
                     if selected_is_authored_ass {
                         let mut x = label_rect.right() + 12.0;
                         let keep_label = tr(lang, "subs_style_keep");
@@ -1249,15 +1262,11 @@ impl ConverterApp {
                         let uw = self.measure_button(ui, unified_label, None, theme::font(theme::scale::COMPACT), 9.0).max(122.0);
                         let unified_rect = Rect::from_min_size(pos2(x, style_row.top() + 2.0), vec2(uw, 26.0));
                         if self.button(ui, keep_rect, Id::new("p0_subs_style_keep"), keep_label, None, if style_unified { BtnKind::Secondary } else { BtnKind::Primary }, true, theme::font(theme::scale::COMPACT), 8).1 && style_unified {
-                            if let Some(entry) = self.extras.get_mut(&dlg.item_id) {
-                                entry.subtitle_style = SubtitleStyle::Auto;
-                            }
-                            style_unified = false;
+                            dlg.subtitle_style = SubtitleStyle::Auto;
                             ctx.request_repaint();
                         }
                         if self.button(ui, unified_rect, Id::new("p0_subs_style_unified"), unified_label, None, if style_unified { BtnKind::Primary } else { BtnKind::Secondary }, true, theme::font(theme::scale::COMPACT), 8).1 && !style_unified {
-                            self.extras.entry(dlg.item_id).or_default().subtitle_style = SubtitleStyle::Unified;
-                            style_unified = true;
+                            dlg.subtitle_style = SubtitleStyle::Unified;
                             ctx.request_repaint();
                         }
                     } else {
@@ -1320,55 +1329,66 @@ impl ConverterApp {
                             ui.spacing_mut().item_spacing = vec2(0.0, 2.0);
                             let row_w = inner_w - 12.0;
                             for path in dlg.available.clone() {
-                                let checked = selected.iter().any(|s| s.eq_ignore_ascii_case(&path));
+                                let checked = dlg.subtitles.iter().any(|s| s.eq_ignore_ascii_case(&path));
                                 // Burn mode renders pixels and therefore accepts
                                 // any libass-readable text subtitle regardless
                                 // of the output container; soft mode keeps the
                                 // container's track-codec rules.
-                                let supported = if burn_in { p0::burn_in_supported(&path) } else { p0::subtitle_supported(&path, container) };
+                                let supported = if dlg.burn_in { p0::burn_in_supported(&path) } else { p0::subtitle_supported(&path, container) };
+                                // An incompatible row is still clickable when
+                                // checked, so the user can always deselect it
+                                // instead of being locked out of Apply.
+                                let row_clickable = supported || checked;
                                 let (row, resp) = ui.allocate_exact_size(vec2(row_w, 40.0), Sense::click());
-                                let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                                let resp = if !supported {
+                                    resp.on_hover_text(tr(lang, "tip_sub_incompatible_row"))
+                                } else {
+                                    resp
+                                }.on_hover_cursor(CursorIcon::PointingHand);
                                 if resp.hovered() {
                                     painter.rect_filled(row, CornerRadius::same(7), p.raised);
                                 }
                                 let box_r = Rect::from_center_size(pos2(row.left() + 16.0, row.center().y), Vec2::splat(15.0));
-                                let box_fill = if checked && supported { p.accent } else { p.well };
+                                let box_fill = if checked && supported { p.accent } else if checked { p.accent_tint } else { p.well };
                                 painter.rect_filled(box_r, CornerRadius::same(4), box_fill);
-                                painter.rect_stroke(box_r, CornerRadius::same(4), Stroke::new(1.2, if checked && supported { p.accent } else { p.line_strong }), StrokeKind::Inside);
+                                painter.rect_stroke(box_r, CornerRadius::same(4), Stroke::new(1.2, if checked && supported { p.accent } else if checked { p.accent_text } else { p.line_strong }), StrokeKind::Inside);
                                 if checked && supported {
                                     icons::check(&painter, box_r.shrink(2.5), p.on_accent, 1.7);
+                                } else if checked {
+                                    icons::check(&painter, box_r.shrink(2.5), p.accent_text, 1.7);
                                 }
                                 let file_name = Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone());
                                 let name_col = if supported { p.text } else { p.disabled };
                                 let nf = theme::font(theme::scale::BODY);
-                                let shown = self.elide(&painter, &file_name, &nf, row.width() - 100.0);
+                                let shown = self.elide(&painter, &file_name, &nf, row.width() - 145.0);
                                 painter.text(pos2(row.left() + 32.0, row.top() + 13.0), Align2::LEFT_CENTER, shown, nf, name_col);
                                 let parent = Path::new(&path).parent().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
                                 let pf = theme::font(theme::scale::MICRO);
                                 let shown_p = self.elide(&painter, &parent, &pf, row.width() - 44.0);
                                 painter.text(pos2(row.left() + 32.0, row.top() + 29.0), Align2::LEFT_CENTER, shown_p, pf, p.faint);
-                                let badge = subtitle_badge(&path);
+                                let badge = if !supported {
+                                    format!("{} · {}", tr(lang, "subs_incompatible_row_badge"), subtitle_badge(&path))
+                                } else {
+                                    subtitle_badge(&path)
+                                };
                                 let bf = theme::font(theme::scale::MICRO);
                                 painter.text(pos2(row.right() - 10.0, row.center().y), Align2::RIGHT_CENTER, badge, bf, if supported { p.muted } else { p.accent_text });
-                                if resp.clicked() && supported {
-                                    if burn_in {
+                                if resp.clicked() && row_clickable {
+                                    if dlg.burn_in {
                                         // Single-choice radio: burning
                                         // renders exactly one subtitle file.
-                                        if !checked {
-                                            let entry = self.extras.entry(dlg.item_id).or_default();
-                                            entry.burn_in = true;
-                                            entry.subtitles = vec![path.clone()];
+                                        if supported && !checked {
+                                            dlg.burn_in = true;
+                                            dlg.subtitles = vec![path.clone()];
                                             dlg.hint = None;
                                             ctx.request_repaint();
                                         }
-                                    } else if let Some(entry) = self.extras.get_mut(&dlg.item_id) {
-                                        if checked {
-                                            entry.subtitles.retain(|s| !s.eq_ignore_ascii_case(&path));
-                                        } else if !entry.subtitles.iter().any(|s| s.eq_ignore_ascii_case(&path)) {
-                                            entry.subtitles.push(path.clone());
-                                        }
-                                    } else if !checked {
-                                        self.extras.insert(dlg.item_id, TaskExtras { subtitles: vec![path.clone()], ..Default::default() });
+                                    } else if checked {
+                                        dlg.subtitles.retain(|s| !s.eq_ignore_ascii_case(&path));
+                                        ctx.request_repaint();
+                                    } else if supported && !dlg.subtitles.iter().any(|s| s.eq_ignore_ascii_case(&path)) {
+                                        dlg.subtitles.push(path.clone());
+                                        ctx.request_repaint();
                                     }
                                 }
                             }
@@ -1390,23 +1410,32 @@ impl ConverterApp {
                 let (emb_head, _) = ui.allocate_exact_size(vec2(inner_w, 24.0), Sense::hover());
                 painter.text(pos2(emb_head.left(), emb_head.center().y), Align2::LEFT_CENTER, tr(lang, "subs_embedded_section"), theme::font(theme::scale::COMPACT), p.muted);
                 let embedded_snapshot = dlg.embedded.clone();
-                if let Some(label) = &self.extracting_label {
-                    painter.text(pos2(emb_head.right(), emb_head.center().y), Align2::RIGHT_CENTER, tf(lang, "subs_extracting", &[("label", label)]), theme::font(theme::scale::CAPTION), p.accent_text);
-                } else if let Some(list) = embedded_snapshot.as_ref().filter(|list| !list.is_empty()) {
-                    let all_removed = list.iter().all(|stream| removed.contains(&stream.ordinal));
-                    let bulk_label = tr(lang, if all_removed { "subs_restore_all" } else { "subs_remove_all" });
-                    let bulk_font = theme::font(theme::scale::COMPACT);
-                    let bulk_w = self.measure_button(ui, bulk_label, None, bulk_font.clone(), 9.0);
-                    let bulk_rect = Rect::from_min_size(pos2(emb_head.right() - bulk_w, emb_head.center().y - 12.0), vec2(bulk_w, 24.0));
-                    if self.button(ui, bulk_rect, Id::new("p0_subs_bulk_remove"), bulk_label, None, BtnKind::Ghost, true, bulk_font, 7).1 {
-                        if all_removed {
-                            removed.clear();
-                        } else {
-                            removed = list.iter().map(|stream| stream.ordinal).collect();
+                if self.remux_only {
+                    if let Some(label) = &self.extracting_label {
+                        painter.text(pos2(emb_head.right(), emb_head.center().y), Align2::RIGHT_CENTER, tf(lang, "subs_extracting", &[("label", label)]), theme::font(theme::scale::CAPTION), p.accent_text);
+                    } else if let Some(list) = embedded_snapshot.as_ref().filter(|list| !list.is_empty()) {
+                        let all_removed = list.iter().all(|stream| dlg.removed_subtitles.contains(&stream.ordinal));
+                        let bulk_label = tr(lang, if all_removed { "subs_restore_all" } else { "subs_remove_all" });
+                        let bulk_font = theme::font(theme::scale::COMPACT);
+                        let bulk_w = self.measure_button(ui, bulk_label, None, bulk_font.clone(), 9.0);
+                        let bulk_rect = Rect::from_min_size(pos2(emb_head.right() - bulk_w, emb_head.center().y - 12.0), vec2(bulk_w, 24.0));
+                        if self.button(ui, bulk_rect, Id::new("p0_subs_bulk_remove"), bulk_label, None, BtnKind::Ghost, true, bulk_font, 7).1 {
+                            if all_removed {
+                                dlg.removed_subtitles.clear();
+                            } else {
+                                dlg.removed_subtitles = list.iter().map(|stream| stream.ordinal).collect();
+                            }
+                            ctx.request_repaint();
                         }
-                        self.extras.entry(dlg.item_id).or_default().removed_subtitles = removed.clone();
-                        ctx.request_repaint();
                     }
+                } else {
+                    // Re-encoding never carries embedded subtitle tracks, so
+                    // "remove embedded" would be a no-op button. Keep export
+                    // and explain what actually happens in this mode.
+                    let note_font = theme::font(theme::scale::MICRO);
+                    let note = tr(lang, "subs_embedded_reencode_note");
+                    let note = self.elide(&painter, note, &note_font, (emb_head.right() - emb_head.left() - 132.0).max(0.0));
+                    painter.text(pos2(emb_head.right(), emb_head.center().y), Align2::RIGHT_CENTER, note, note_font, p.faint);
                 }
                 ui.add_space(4.0);
                 let (emb_area, _) = ui.allocate_exact_size(vec2(inner_w, embedded_h), Sense::hover());
@@ -1426,12 +1455,11 @@ impl ConverterApp {
                                 for stream in list.clone() {
                                     let row_painter = ui.painter().clone();
                                     let (row, _) = ui.allocate_exact_size(vec2(row_w, 32.0), Sense::hover());
-                                    let is_removed = removed.contains(&stream.ordinal);
+                                    let is_removed = dlg.removed_subtitles.contains(&stream.ordinal);
                                     let extracting = self.extraction_rx.is_some();
                                     let remove_w = 58.0;
                                     let gap = 6.0;
-                                    let remove_rect = Rect::from_min_size(pos2(row.right() - remove_w, row.center().y - 13.0), vec2(remove_w, 26.0));
-                                    let action_left = remove_rect.left();
+                                    let action_left = if self.remux_only { row.right() - remove_w } else { row.right() };
                                     let label_max: f32;
                                     let label = stream.display_label();
                                     let label_font = theme::font_mono(theme::scale::CAPTION);
@@ -1463,18 +1491,20 @@ impl ConverterApp {
                                     let shown = self.elide(&row_painter, &label, &label_font, label_max.max(60.0));
                                     row_painter.text(pos2(row.left() + 2.0, row.center().y), Align2::LEFT_CENTER, shown, label_font, label_col);
 
-                                    let remove_label = tr(lang, if is_removed { "subs_restore_track" } else { "subs_remove_track" });
-                                    let (remove_resp, remove_clicked) = self.button(ui, remove_rect, Id::new(("p0_remove_subs", stream.ordinal)), remove_label, None, BtnKind::Secondary, true, theme::font(theme::scale::COMPACT), 8);
-                                    let _ = remove_resp.on_hover_text(tr(lang, "subs_remove_tip"));
-                                    if remove_clicked {
-                                        if is_removed {
-                                            removed.retain(|ordinal| *ordinal != stream.ordinal);
-                                        } else if !removed.contains(&stream.ordinal) {
-                                            removed.push(stream.ordinal);
-                                            removed.sort_unstable();
+                                    if self.remux_only {
+                                        let remove_rect = Rect::from_min_size(pos2(row.right() - remove_w, row.center().y - 13.0), vec2(remove_w, 26.0));
+                                        let remove_label = tr(lang, if is_removed { "subs_restore_track" } else { "subs_remove_track" });
+                                        let (remove_resp, remove_clicked) = self.button(ui, remove_rect, Id::new(("p0_remove_subs", stream.ordinal)), remove_label, None, BtnKind::Secondary, true, theme::font(theme::scale::COMPACT), 8);
+                                        let _ = remove_resp.on_hover_text(tr(lang, "subs_remove_tip"));
+                                        if remove_clicked {
+                                            if is_removed {
+                                                dlg.removed_subtitles.retain(|ordinal| *ordinal != stream.ordinal);
+                                            } else if !dlg.removed_subtitles.contains(&stream.ordinal) {
+                                                dlg.removed_subtitles.push(stream.ordinal);
+                                                dlg.removed_subtitles.sort_unstable();
+                                            }
+                                            ctx.request_repaint();
                                         }
-                                        self.extras.entry(dlg.item_id).or_default().removed_subtitles = removed.clone();
-                                        ctx.request_repaint();
                                     }
                                 }
                             });
@@ -1493,7 +1523,14 @@ impl ConverterApp {
                 let apply_rect = Rect::from_min_size(pos2(footer.right() - apply_w, footer.top()), vec2(apply_w, 40.0));
                 let cancel_w = 88.0;
                 let cancel_rect = Rect::from_min_size(pos2(apply_rect.left() - 8.0 - cancel_w, footer.top()), vec2(cancel_w, 40.0));
-                if burn_in && !burn_capable {
+                // Recompute after every interaction branch so this frame's
+                // Apply enable state always matches the staged selection.
+                let unsupported: Option<String> = if !dlg.burn_in {
+                    dlg.subtitles.iter().find(|s| !p0::subtitle_supported(s, container)).cloned()
+                } else {
+                    None
+                };
+                if dlg.burn_in && !burn_capable {
                     let g = theme::layout_wrapped(&painter, tr(lang, "subs_burn_unavailable").to_string(), theme::font(theme::scale::CAPTION), p.accent_text, footer.width() - 240.0, theme::scale::LINE_CAPTION);
                     painter.galley(pos2(footer.left() + 2.0, footer.center().y - g.size().y / 2.0), g, p.accent_text);
                 } else if let Some(hint) = &dlg.hint {
@@ -1501,7 +1538,7 @@ impl ConverterApp {
                     // after a drop/pick; show it before generic one-track rules.
                     let g = theme::layout_wrapped(&painter, hint.clone(), theme::font(theme::scale::CAPTION), p.accent_text, footer.width() - 240.0, theme::scale::LINE_CAPTION);
                     painter.galley(pos2(footer.left() + 2.0, footer.center().y - g.size().y / 2.0), g, p.accent_text);
-                } else if burn_in && (selected.len() != 1 || !p0::burn_in_supported(selected.first().map(String::as_str).unwrap_or(""))) {
+                } else if dlg.burn_in && (dlg.subtitles.len() != 1 || !p0::burn_in_supported(dlg.subtitles.first().map(String::as_str).unwrap_or(""))) {
                     let g = theme::layout_wrapped(&painter, tr(lang, "subs_burn_one_only").to_string(), theme::font(theme::scale::CAPTION), p.accent_text, footer.width() - 240.0, theme::scale::LINE_CAPTION);
                     painter.galley(pos2(footer.left() + 2.0, footer.center().y - g.size().y / 2.0), g, p.accent_text);
                 } else if let Some(bad) = &unsupported {
@@ -1512,17 +1549,17 @@ impl ConverterApp {
                     let msg = dlg.error.clone().unwrap_or_default();
                     let g = theme::layout_wrapped(&painter, msg, theme::font(theme::scale::CAPTION), p.danger, footer.width() - 240.0, theme::scale::LINE_CAPTION);
                     painter.galley(pos2(footer.left() + 2.0, footer.center().y - g.size().y / 2.0), g, p.danger);
-                } else if burn_in {
+                } else if dlg.burn_in {
                     let g = theme::layout_wrapped(&painter, tr(lang, "subs_burn_hint").to_string(), theme::font(theme::scale::CAPTION), p.muted, footer.width() - 240.0, theme::scale::LINE_CAPTION);
                     painter.galley(pos2(footer.left() + 2.0, footer.center().y - g.size().y / 2.0), g, p.muted);
                 }
                 if self.button(ui, cancel_rect, Id::new("p0_subs_cancel"), tr(lang, "trim_cancel"), None, BtnKind::Secondary, true, theme::font(theme::scale::BODY), 10).1 {
                     close = true;
                 }
-                let burn_ready = !burn_in
+                let burn_ready = !dlg.burn_in
                     || (burn_capable
-                        && selected.len() == 1
-                        && p0::burn_in_supported(selected.first().map(String::as_str).unwrap_or("")));
+                        && dlg.subtitles.len() == 1
+                        && p0::burn_in_supported(dlg.subtitles.first().map(String::as_str).unwrap_or("")));
                 let can_apply = unsupported.is_none() && burn_ready;
                 if self.button(ui, apply_rect, Id::new("p0_subs_apply"), tr(lang, "subs_apply"), None, BtnKind::Primary, can_apply, theme::font(theme::scale::BODY), 10).1 && can_apply {
                     apply = true;
@@ -1542,9 +1579,12 @@ impl ConverterApp {
             }
         }
         if apply {
-            let chosen = self.extras.get(&dlg.item_id).map(|e| e.subtitles.clone()).unwrap_or_default();
+            let chosen = dlg.subtitles.clone();
             let entry = self.extras.entry(dlg.item_id).or_default();
             entry.subtitles = chosen.clone();
+            entry.removed_subtitles = dlg.removed_subtitles.clone();
+            entry.burn_in = dlg.burn_in;
+            entry.subtitle_style = dlg.subtitle_style;
             let removed_n = entry.removed_subtitles.len();
             if entry.burn_in {
                 let file = chosen.first().map(|p| Path::new(p).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| p.clone())).unwrap_or_default();
@@ -1600,8 +1640,8 @@ mod p0_ui_tests {
         assert!(maximized.2 > normal.2 + 40.0, "preview well must grow: {normal:?} -> {maximized:?}");
         assert!(maximized.0 <= 1920.0 - 24.0 && maximized.1 <= 1040.0 - 24.0, "dialog stays inside the viewport");
         // The picture well always fills the window except for fixed chrome.
-        assert!((normal.1 - normal.2 - 356.0).abs() < 0.01);
-        assert!((maximized.1 - maximized.2 - 356.0).abs() < 0.01);
+        assert!((normal.1 - normal.2 - 396.0).abs() < 0.01);
+        assert!((maximized.1 - maximized.2 - 396.0).abs() < 0.01);
     }
 
     #[test]
@@ -1630,6 +1670,26 @@ mod p0_ui_tests {
             drag: None,
             resume_after_scrub: false,
         }
+    }
+
+    #[test]
+    fn playhead_at_exact_frame_sets_expected_start_end_without_off_by_one() {
+        let meta = p0::ClipMeta { duration_sec: 10.0, fps: 30.0, width: 1920, height: 1080, total_frames: 300 };
+        let mut dlg = scrub_dialog(false);
+        dlg.end_frame = 250;
+        dlg.playhead = meta.frame_start_sec(123);
+        trim_set_boundary_from_playhead(&mut dlg, &meta, false);
+        assert_eq!(dlg.start_frame, 123, "round() avoids a floating-point floor off-by-one");
+        dlg.playhead = meta.frame_start_sec(200);
+        trim_set_boundary_from_playhead(&mut dlg, &meta, true);
+        assert_eq!(dlg.end_frame, 200);
+        // Clamping keeps start <= end in both directions.
+        dlg.playhead = meta.frame_start_sec(50);
+        trim_set_boundary_from_playhead(&mut dlg, &meta, true);
+        assert_eq!(dlg.end_frame, 123);
+        dlg.playhead = meta.frame_start_sec(250);
+        trim_set_boundary_from_playhead(&mut dlg, &meta, false);
+        assert_eq!(dlg.start_frame, 123);
     }
 
     #[test]

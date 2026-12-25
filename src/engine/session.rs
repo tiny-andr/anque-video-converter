@@ -2157,53 +2157,10 @@ impl HeadlessSession {
     }
 
     fn prepare_error_report(&self, err: &PrepareError) -> (FailureReason, String) {
-        match err {
-            PrepareError::Empty => (FailureReason::InvalidCombination, "task has no input files".to_string()),
-            PrepareError::MissingSources(paths) => (
-                FailureReason::SourceMissing,
-                format!("source file is missing or was moved:\n{}", paths.join("\n")),
-            ),
-            PrepareError::OutputDir(dir) => (
-                FailureReason::OutputUnwritable,
-                format!("cannot create or open output directory: {dir}"),
-            ),
-            PrepareError::EncoderUnavailable { codec, key } => (
-                FailureReason::EncoderUnavailable,
-                format!("no usable encoder for {codec} (selected backend: {key})"),
-            ),
-            PrepareError::TrimInRemux(file) => (
-                FailureReason::InvalidCombination,
-                format!("remux only works on whole files; cannot trim: {file}"),
-            ),
-            PrepareError::TrimInVideoCopy(file) => (
-                FailureReason::InvalidCombination,
-                format!("copy video stream only cannot trim compressed video: {file}. Turn it off to re-encode."),
-            ),
-            PrepareError::SubtitleUnsupported { file, subtitle, target } => (
-                FailureReason::SubtitleUnsupported,
-                format!("subtitle is not supported by the target container: {file} / {subtitle} -> {target}"),
-            ),
-            PrepareError::BurnNeedsVideoReencode(file) => (
-                FailureReason::InvalidCombination,
-                format!("burning subtitles into the picture requires video re-encoding; audio-only, remux-only and the copy-video-stream fast path cannot burn subtitles: {file}"),
-            ),
-            PrepareError::BurnNeedsSingleSubtitle(file) => (
-                FailureReason::InvalidCombination,
-                format!("burning subtitles requires exactly one selected external subtitle file: {file}"),
-            ),
-            PrepareError::BurnSubtitleUnsupported { file, subtitle } => (
-                FailureReason::SubtitleUnsupported,
-                format!("subtitle format cannot be burned into the picture: {file} / {subtitle}"),
-            ),
-            PrepareError::MergeNeedsTwoSegments => (
-                FailureReason::InvalidCombination,
-                "a merge needs at least two clips in playback order".to_string(),
-            ),
-            PrepareError::MergeSoftSubtitlesUnsupported { file } => (
-                FailureReason::SubtitleUnsupported,
-                format!("soft subtitle tracks cannot be included in a merge: {file}. Burn them into the picture or remove them before merging."),
-            ),
-        }
+        (
+            crate::task_exec::prepare_error_reason(err),
+            crate::task_exec::prepare_error_detail(self.language, err),
+        )
     }
 
     /// Final outcome counts across every input of a sealed task, including
@@ -3457,6 +3414,8 @@ impl HeadlessSession {
                                 FailKind::SpawnOther(_) => "spawn_other",
                                 FailKind::Exit(_) => "exit",
                                 FailKind::Replace(_) => "replace",
+                                FailKind::TargetSize(_) => "target_size",
+                                FailKind::ColorUnsupported(_) => "color_unsupported",
                             };
                             let reason = classify_worker_failure(&kind, &detail);
                             if let Some(item) = active.items.iter_mut().find(|i| i.id == id) {

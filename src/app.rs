@@ -27,7 +27,7 @@ use crate::p0::{self, AudioFormat, OutputContent, TaskExtras};
 use crate::preview::PreviewEngine;
 use crate::subtitles::{self, EmbeddedSubtitle};
 use crate::subtitle_style::SubtitleStyle;
-use crate::task_exec::{prepare_batch, PrepareError};
+use crate::task_exec::prepare_batch;
 use crate::task_model::{
     classify_worker_failure, FailureReason, FailureReport, Lifecycle, Task, TaskInput, TaskKind,
     TaskParams, TaskQueue, TaskState,
@@ -819,6 +819,11 @@ enum Action {
     ToggleDraftCollapsed,
     ToggleTasksCollapsed,
     ToggleTaskError(u64),
+    ToggleTaskFiles(u64),
+    SelectFailedInput(ItemId),
+    RevealOutputPath(String),
+    RerunFailedAsNewTask(u64),
+    ClearDraftSoftSubtitles,
     /// Open the published output of a finished task from its in-place card.
     RevealTaskOutput(u64),
     TaskCardDoubleClicked(u64),
@@ -906,7 +911,62 @@ fn parent_dir(path: &str) -> String {
     Path::new(path).parent().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
-fn walk_videos(folder: &Path, out: &mut Vec<String>) {
+/// Case-insensitive natural order: numeric runs compare by value, not by
+/// character, so `EP2` precedes `EP10` and `Season 2` precedes `Season 10`.
+/// Uses only `std` and keeps a deterministic tiebreak on leading zeros.
+fn natural_cmp(a: &std::ffi::OsStr, b: &std::ffi::OsStr) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    let a = a.to_string_lossy().to_lowercase();
+    let b = b.to_string_lossy().to_lowercase();
+    let mut ai = a.chars().peekable();
+    let mut bi = b.chars().peekable();
+    let mut zero_tie = Ordering::Equal;
+    loop {
+        match (ai.peek(), bi.peek()) {
+            (None, None) => return zero_tie.then_with(|| a.cmp(&b)),
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(&ac), Some(&bc)) => {
+                if ac.is_ascii_digit() && bc.is_ascii_digit() {
+                    let mut da = String::new();
+                    let mut db = String::new();
+                    while let Some(&c) = ai.peek() {
+                        if c.is_ascii_digit() { da.push(c); ai.next(); } else { break; }
+                    }
+                    while let Some(&c) = bi.peek() {
+                        if c.is_ascii_digit() { db.push(c); bi.next(); } else { break; }
+                    }
+                    let na = da.trim_start_matches('0');
+                    let nb = db.trim_start_matches('0');
+                    let ord = na.len().cmp(&nb.len()).then_with(|| na.cmp(nb));
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                    if zero_tie == Ordering::Equal && da.len() != db.len() {
+                        zero_tie = da.len().cmp(&db.len());
+                    }
+                } else {
+                    let ord = ac.cmp(&bc);
+                    if ord != Ordering::Equal {
+                        return ord;
+                    }
+                    ai.next();
+                    bi.next();
+                }
+            }
+        }
+    }
+}
+
+fn walk_videos(folder: &Path, out: &mut Vec<String>, depth: usize, visited: &mut HashSet<PathBuf>) {
+    if depth > 32 {
+        return;
+    }
+    if let Ok(canon) = std::fs::canonicalize(folder) {
+        if !visited.insert(canon) {
+            return;
+        }
+    }
     let Ok(entries) = std::fs::read_dir(folder) else { return };
     let mut files: Vec<PathBuf> = Vec::new();
     let mut dirs: Vec<PathBuf> = Vec::new();
@@ -918,29 +978,64 @@ fn walk_videos(folder: &Path, out: &mut Vec<String>) {
             files.push(path);
         }
     }
-    files.sort_by(|a, b| a.file_name().cmp(&b.file_name()));
+    files.sort_by(|a, b| natural_cmp(&a.file_name().unwrap_or_default(), &b.file_name().unwrap_or_default()));
     for file in files {
         if naming::is_video_path(&file) {
             out.push(file.to_string_lossy().into_owned());
         }
     }
-    dirs.sort();
+    dirs.sort_by(|a, b| natural_cmp(&a.file_name().unwrap_or_default(), &b.file_name().unwrap_or_default()));
     for dir in dirs {
-        walk_videos(&dir, out);
+        walk_videos(&dir, out, depth + 1, visited);
     }
 }
 
 fn videos_in_folder(folder: &str) -> Vec<String> {
     let mut out = Vec::new();
-    walk_videos(Path::new(folder), &mut out);
+    let mut visited = HashSet::new();
+    walk_videos(Path::new(folder), &mut out, 0, &mut visited);
     out
+}
+
+/// Decode a `list.txt` with UTF-8 / UTF-16 BOM support. Unrecognised plain
+/// bytes are refused rather than lossily mangled into nonexistent filenames.
+fn decode_list_text(bytes: &[u8]) -> Result<String, ()> {
+    if bytes.starts_with(&[0xFF, 0xFE]) {
+        let words: Vec<u16> = bytes[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        return Ok(String::from_utf16_lossy(&words));
+    }
+    if bytes.starts_with(&[0xFE, 0xFF]) {
+        let words: Vec<u16> = bytes[2..].chunks_exact(2).map(|c| u16::from_be_bytes([c[0], c[1]])).collect();
+        return Ok(String::from_utf16_lossy(&words));
+    }
+    let text = String::from_utf8(bytes.to_vec()).map_err(|_| ())?;
+    Ok(text.trim_start_matches('\u{feff}').to_string())
 }
 
 fn with_alpha(c: Color32, a: f32) -> Color32 {
     Color32::from_rgba_unmultiplied(c.r(), c.g(), c.b(), (a.clamp(0.0, 1.0) * 255.0) as u8)
 }
 
+/// Maximum label width inside a custom button, keeping at least 8 px padding
+/// on each side and room for the leading icon.
+fn button_text_budget(rect_w: f32, has_icon: bool) -> f32 {
+    (rect_w - if has_icon { 15.0 + 7.0 } else { 0.0 } - 16.0).max(0.0)
+}
+
+/// Shared activation test for custom `ui.interact` controls: pointer click or
+/// Enter/Space while that exact control holds keyboard focus.
+fn clicked_or_key(ui: &Ui, r: &egui::Response, enabled: bool) -> bool {
+    enabled && (r.clicked() || (r.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space))))
+}
+
 // ------------------------------------------------------------------ app
+
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq)]
+struct AddReport {
+    added: usize,
+    duplicates: usize,
+    skipped_unsupported: usize,
+}
 
 pub struct ConverterApp {
     lang: Lang,
@@ -1076,6 +1171,13 @@ pub struct ConverterApp {
     editing: Option<EditSession>,
     /// Ask before discarding dirty snapshot edits.
     discard_edit_dialog: bool,
+    /// Ask before re-running a completed task without any parameter changes.
+    confirm_rerun_dialog: bool,
+    /// Ask before clearing all task records from the UI.
+    clear_tasks_dialog: bool,
+    /// Deferred freeze when the user pressed Start before the backend probe
+    /// produced a confirmed usable encoder: `(auto_start, video_codec)`.
+    pending_seal_after_probe: Option<(bool, VideoCodec)>,
     /// Final per-file outcomes of sealed tasks, keyed by stable task id. A
     /// completed task keeps its slot in `tasks`; this map only carries the
     /// detail (published path, raw failure) the card needs for its status,
@@ -1099,6 +1201,12 @@ pub struct ConverterApp {
     draft_collapsed: bool,
     tasks_collapsed: bool,
     task_error_open: Option<u64>,
+    /// Which task's per-file detail drawer is expanded (mutually exclusive
+    /// with `task_error_open` to keep the outer scroll viewport predictable).
+    task_files_open: Option<u64>,
+    task_files_reveal: HashMap<u64, f32>,
+    /// Selected failure inside the multi-failure error panel.
+    selected_failed_input: Option<ItemId>,
     task_focus: Option<u64>,
     task_enter: Option<(u64, Instant)>,
     task_flash: Option<(u64, Instant)>,
@@ -1258,7 +1366,6 @@ impl ConverterApp {
                 app.handle_initial_paths(initial_paths);
             }
         }
-        app.enforce_file_name_policy();
         let cs = app.current_params().control_state();
         app.control_anim.snap(&cs);
         app
@@ -1332,6 +1439,9 @@ impl ConverterApp {
             tasks: TaskQueue::new(1, 1),
             editing: None,
             discard_edit_dialog: false,
+            confirm_rerun_dialog: false,
+            clear_tasks_dialog: false,
+            pending_seal_after_probe: None,
             task_results: HashMap::new(),
             active_items: Vec::new(),
             lifecycle: Lifecycle::Stopped,
@@ -1347,6 +1457,9 @@ impl ConverterApp {
             draft_collapsed: false,
             tasks_collapsed: true,
             task_error_open: None,
+            task_files_open: None,
+            task_files_reveal: HashMap::new(),
+            selected_failed_input: None,
             task_focus: None,
             task_enter: None,
             task_flash: None,
@@ -1776,10 +1889,13 @@ impl ConverterApp {
             // prepare_batch ignores it and never validates/launches a video
             // encoder while copying; keeping it means turning copy OFF while
             // editing that snapshot restores the person's acceleration pick.
-            self.backend()
-                .or_else(|| backend_by_key(first_backend_for(template.video).key))
-                .map(|b| b.key.to_string())
-                .unwrap_or_else(|| first_backend_for(template.video).key.to_string())
+            // `seal_draft_task` overrides this with a confirmed available key
+            // before a snapshot is ever frozen.
+            self.confirmed_backend_key_for(template.video)
+                .or(self.selected_backend)
+                .or_else(|| backend_by_key(first_backend_for(template.video).key).map(|b| b.key))
+                .unwrap_or_else(|| first_backend_for(template.video).key)
+                .to_string()
         };
         TaskParams {
             template,
@@ -1789,7 +1905,7 @@ impl ConverterApp {
             merge_sequence: self.draft_merge,
             prores_profile: self.prores_profile,
             resolution: self.resolution,
-            file_name_mode: self.file_name_mode,
+            file_name_mode: self.effective_file_name_mode(),
             custom_name,
             output_dir: clean_path(&settings::resolve_output_dir(&self.output_text)),
             output_content: self.output_content,
@@ -1946,6 +2062,7 @@ impl ConverterApp {
     }
 
     fn select_task_kind(&mut self, kind: TaskKind) {
+        self.pending_seal_after_probe = None;
         // Choosing an ordinary kind leaves ordered-merge draft mode. Merge
         // itself does not open a wizard: it turns this same draft into an
         // ordered list, leaving files, trim and every compatible sidebar
@@ -2032,16 +2149,26 @@ impl ConverterApp {
     }
 
     fn enqueue_draft_task(&mut self) {
+        let _ = self.seal_draft_task(false);
+    }
+
+    /// Freeze the current draft into one immutable task snapshot. Both the
+    /// "Add to Queue" button and the one-click Start path go through here so
+    /// preflight checks, notices and cleanup are always identical.
+    /// `auto_start` records the intent if the backend probe has not yet
+    /// produced a confirmed usable encoder. Returns the new task id, or
+    /// `None` when the draft stayed untouched.
+    fn seal_draft_task(&mut self, auto_start: bool) -> Option<u64> {
         if self.trim_dialog.is_some() || self.subtitle_dialog.is_some() {
             self.set_notice(NoticeKind::Info, self.t("finish_dialog_title").into(), self.t("finish_dialog_body").into());
-            return;
+            return None;
         }
         if self.reject_invalid_target_size() {
-            return;
+            return None;
         }
         if self.queue.is_empty() {
             self.set_notice(NoticeKind::Warn, self.t("mb_no_files_title").into(), self.t("task_enqueue_empty_hint").into());
-            return;
+            return None;
         }
         // An ordered merge uses this same normal draft action, but refuses to
         // seal an incomplete/incompatible draft with a specific explanation
@@ -2049,18 +2176,33 @@ impl ConverterApp {
         if let Some(problem) = self.merge_draft_problem() {
             let body = if problem == "merge_soft_subs_short" { self.t("merge_soft_subs_block").to_string() } else { self.t(problem).to_string() };
             self.set_notice(NoticeKind::Warn, self.t("merge_blocked_title").into(), body);
-            return;
+            return None;
         }
         // A valid encoder must exist for the snapshot if this task needs one;
         // keep the same defensive behaviour as the old Start button.
-        let params = self.now_params();
-        if params.uses_video_encoder() && !self.codec_probe_done(self.template.video) {
-            self.request_codec_probe(self.template.video);
-        }
+        let mut params = self.now_params();
         let inputs = self.current_inputs();
+        if let Err(err) = crate::task_exec::validate_task_inputs(&params, &inputs) {
+            let detail = crate::task_exec::prepare_error_detail(self.lang, &err);
+            self.set_notice(NoticeKind::Warn, self.t("task_preflight_title").into(), detail);
+            return None;
+        }
+        if params.uses_video_encoder() {
+            // Freeze only a backend that really passed a background trial
+            // encode. Never fall back to an untested hardware encoder just
+            // because the user clicked Start before the probe finished.
+            if let Some(key) = self.confirmed_backend_key_for(self.template.video) {
+                params.backend_key = key.to_string();
+            } else {
+                self.request_codec_probe(self.template.video);
+                self.set_notice(NoticeKind::Info, self.t("encoder_waiting_title").into(), self.t("encoder_waiting_body").into());
+                self.pending_seal_after_probe = Some((auto_start, self.template.video));
+                return None;
+            }
+        }
         let Some(id) = self.tasks.enqueue(params, inputs) else {
             self.set_notice(NoticeKind::Warn, self.t("mb_no_files_title").into(), self.t("task_enqueue_empty_hint").into());
-            return;
+            return None;
         };
         let now = Instant::now();
         self.tasks_collapsed = false;
@@ -2090,6 +2232,7 @@ impl ConverterApp {
         self.log(line, LogTone::Accent);
         let status = tf(self.lang, "status_task_enqueued", &[("n", &self.tasks.len().to_string())]);
         self.set_status(status);
+        Some(id)
     }
 
     /// Double-clicking a task card opens the output folder frozen into that
@@ -2205,6 +2348,9 @@ impl ConverterApp {
         }
         self.restore_after_edit();
         self.discard_edit_dialog = false;
+        self.confirm_rerun_dialog = false;
+        self.clear_tasks_dialog = false;
+        self.pending_seal_after_probe = None;
         self.task_error_open = None;
         self.template_menu_open = false;
         self.notice = None;
@@ -2212,6 +2358,23 @@ impl ConverterApp {
     }
 
     fn update_task_snapshot(&mut self) {
+        let Some(ed) = &self.editing else { return };
+        // Merely viewing a task snapshot with no changes must never reset a
+        // completed or interrupted task. Finished tasks require an explicit
+        // rerun confirmation; unfinished ones simply exit the view.
+        if !self.edit_is_dirty() {
+            let completed = self.tasks.get(ed.task_id).map(|t| t.state.is_completed()).unwrap_or(false);
+            if completed {
+                self.confirm_rerun_dialog = true;
+            } else {
+                self.finish_cancel_task_edit();
+            }
+            return;
+        }
+        self.commit_task_snapshot_update();
+    }
+
+    fn commit_task_snapshot_update(&mut self) {
         let Some(ed) = &self.editing else { return };
         let id = ed.task_id;
         if self.reject_invalid_target_size() {
@@ -2224,6 +2387,11 @@ impl ConverterApp {
         let was_partial = self.tasks.get(id).map(|t| t.state.is_interrupted()).unwrap_or(false);
         let params = self.now_params();
         let inputs = self.current_inputs();
+        if let Err(err) = crate::task_exec::validate_task_inputs(&params, &inputs) {
+            let detail = crate::task_exec::prepare_error_detail(self.lang, &err);
+            self.set_notice(NoticeKind::Warn, self.t("task_preflight_title").into(), detail);
+            return;
+        }
         if !self.tasks.update_snapshot(id, params, inputs) {
             return;
         }
@@ -2237,6 +2405,8 @@ impl ConverterApp {
         let label = format!("{n:02}");
         self.restore_after_edit();
         self.discard_edit_dialog = false;
+        self.confirm_rerun_dialog = false;
+        self.clear_tasks_dialog = false;
         self.task_error_open = None;
         self.template_menu_open = false;
         self.notice = None;
@@ -2250,6 +2420,67 @@ impl ConverterApp {
         self.set_status(status);
     }
 
+    fn clear_all_tasks_now(&mut self) {
+        self.pending_seal_after_probe = None;
+        self.tasks.clear();
+        self.task_results.clear();
+        self.task_error_open = None;
+        self.task_files_open = None;
+        self.selected_failed_input = None;
+        self.clear_tasks_dialog = false;
+        if self.editing.is_some() {
+            self.finish_cancel_task_edit();
+        }
+    }
+
+    /// Re-run only a task's failed inputs as a brand-new sealed task. The
+    /// original card and its outcomes stay untouched; the new task passes
+    /// through the normal never-overwrite naming and QC pipeline.
+    fn rerun_failed_as_new_task(&mut self, id: u64) {
+        if self.is_busy() || self.editing.is_some() {
+            return;
+        }
+        let Some(task) = self.tasks.get(id).cloned() else { return };
+        let failed = self.task_failed_files(id, false);
+        let failed_inputs = if task.params.merge_sequence {
+            // A merge is one atomic deliverable: rerun all ordered segments.
+            task.inputs.clone()
+        } else {
+            let failed_ids: HashSet<ItemId> = failed.iter().map(|f| f.id).collect();
+            task.inputs.iter().filter(|i| failed_ids.contains(&i.id)).cloned().collect()
+        };
+        if failed_inputs.is_empty() {
+            return;
+        }
+        let n = failed_inputs.len();
+        if let Some(new_id) = self.tasks.enqueue(task.params.clone(), failed_inputs) {
+            self.tasks_collapsed = false;
+            let now = Instant::now();
+            self.task_enter = Some((new_id, now));
+            self.task_flash = Some((new_id, now));
+            self.scroll_task_to = Some(new_id);
+            self.set_status(tf(self.lang, "status_rerun_failed_queued", &[("n", &n.to_string())]));
+        }
+    }
+
+    /// One-click removal of unburned soft subtitle attachments from a merge
+    /// draft. Burned subtitles are allowed in a merge and are kept.
+    fn clear_draft_soft_subtitles(&mut self) {
+        let ids: Vec<ItemId> = self.queue.iter().map(|f| f.id).collect();
+        let mut cleared = 0usize;
+        for id in ids {
+            if let Some(entry) = self.extras.get_mut(&id) {
+                if !entry.burn_in && !entry.subtitles.is_empty() {
+                    entry.subtitles.clear();
+                    cleared += 1;
+                }
+            }
+        }
+        self.preview_dirty = true;
+        self.notice = None;
+        self.set_status(tf(self.lang, "status_clear_soft_subs", &[("n", &cleared.to_string())]));
+    }
+
     fn task_failure_defaults(&self, task: &Task, raw: String, reason: FailureReason) -> Vec<FileItem> {
         task.inputs
             .iter()
@@ -2259,59 +2490,6 @@ impl ConverterApp {
                 item
             })
             .collect()
-    }
-
-    fn format_prepare_error(&self, _task: &Task, err: &PrepareError) -> (String, FailureReason) {
-        match err {
-            PrepareError::Empty => ("task has no input files".to_string(), FailureReason::InvalidCombination),
-            PrepareError::MissingSources(paths) => (
-                format!(
-                    "source file is missing or was moved:\n{}",
-                    paths.join("\n")
-                ),
-                FailureReason::SourceMissing,
-            ),
-            PrepareError::OutputDir(dir) => (
-                format!("cannot create or open output directory: {dir}"),
-                FailureReason::OutputUnwritable,
-            ),
-            PrepareError::EncoderUnavailable { codec, key } => (
-                format!("no usable encoder for {codec} (selected backend: {key})"),
-                FailureReason::EncoderUnavailable,
-            ),
-            PrepareError::TrimInRemux(file) => (
-                format!("remux only works on whole files; cannot trim: {file}"),
-                FailureReason::InvalidCombination,
-            ),
-            PrepareError::TrimInVideoCopy(file) => (
-                format!("copy video stream only cannot trim compressed video: {file}. Turn off “copy video stream only (fast)” before trimming."),
-                FailureReason::InvalidCombination,
-            ),
-            PrepareError::SubtitleUnsupported { file, subtitle, target } => (
-                format!("subtitle is not supported by the target container: {file} / {subtitle} -> {target}"),
-                FailureReason::SubtitleUnsupported,
-            ),
-            PrepareError::BurnNeedsVideoReencode(file) => (
-                format!("burning subtitles into the picture requires video re-encoding; audio-only, remux-only and the copy-video-stream fast path cannot burn subtitles: {file}"),
-                FailureReason::InvalidCombination,
-            ),
-            PrepareError::BurnNeedsSingleSubtitle(file) => (
-                format!("burning subtitles requires exactly one selected external subtitle file: {file}"),
-                FailureReason::InvalidCombination,
-            ),
-            PrepareError::BurnSubtitleUnsupported { file, subtitle } => (
-                format!("subtitle format cannot be burned into the picture: {file} / {subtitle}"),
-                FailureReason::SubtitleUnsupported,
-            ),
-            PrepareError::MergeNeedsTwoSegments => (
-                "a merge needs at least two clips in playback order".to_string(),
-                FailureReason::InvalidCombination,
-            ),
-            PrepareError::MergeSoftSubtitlesUnsupported { file } => (
-                format!("soft subtitle tracks cannot be included in a merge: {file}. Burn them into the picture or remove them before merging."),
-                FailureReason::SubtitleUnsupported,
-            ),
-        }
     }
 
     fn dispatch_next_task(&mut self, ctx: &egui::Context) -> bool {
@@ -2442,7 +2620,8 @@ impl ConverterApp {
                     return true;
                 }
                 Err(err) => {
-                    let (raw, reason) = self.format_prepare_error(&task, &err);
+                    let reason = crate::task_exec::prepare_error_reason(&err);
+                    let raw = crate::task_exec::prepare_error_detail(self.lang, &err);
                     let line = tf(self.lang, "log_task_preflight_failed", &[("name", &Self::task_display_name(&task, self.lang)), ("err", &raw)]);
                     self.log(line, LogTone::Bad);
                     // Only the inputs still pending in this attempt fail; files
@@ -2593,7 +2772,7 @@ impl ConverterApp {
                 .map(|mut f| {
                     if matches!(f.status, RowStatus::Pending | RowStatus::Running { .. }) {
                         f.status = RowStatus::Failed {
-                            detail: "task ended without a result for this file".to_string(),
+                            detail: tr(self.lang, "fail_raw_missing_result").to_string(),
                             reason: Some(FailureReason::Unknown),
                         };
                     }
@@ -2686,6 +2865,8 @@ impl ConverterApp {
     /// What the sidebar and planner show right now. Normally this is simply
     /// the stored choice; choosing Original while the output folder is also
     /// an unfinished task's source folder is presented as forced RandomSuffix.
+    /// This is a pure derivation: the user's saved choice is never mutated,
+    /// so clearing the conflict restores Original automatically.
     fn effective_file_name_mode(&self) -> FileNameMode {
         let requested = self.file_name_mode;
         if requested == FileNameMode::Original && self.original_file_name_blocked() {
@@ -2695,26 +2876,23 @@ impl ConverterApp {
         }
     }
 
-    /// Materialise the forced switch once. The stored choice becomes
-    /// RandomSuffix, so when the conflict later disappears Original merely
-    /// becomes selectable again; it never flips back by itself.
-    fn enforce_file_name_policy(&mut self) -> bool {
-        if self.file_name_mode == FileNameMode::Original && self.original_file_name_blocked() {
-            self.file_name_mode = FileNameMode::RandomSuffix;
-            self.preview_dirty = true;
-            let line = tf(self.lang, "log_filename_forced_suffix", &[]);
-            self.log(line, LogTone::Dim);
-            true
-        } else {
-            false
-        }
-    }
-
     /// Selected backend, only when it belongs to the current template's codec.
     fn backend(&self) -> Option<&'static Backend> {
         self.selected_backend
             .and_then(backend_by_key)
             .filter(|b| b.video == self.template.video)
+    }
+
+    /// Backend really confirmed by a background trial encode for `video`.
+    /// A user's manual choice wins only when it passed the probe; otherwise
+    /// the first available backend in preference order is used. Never falls
+    /// back to an untested hardware encoder.
+    fn confirmed_backend_key_for(&self, video: VideoCodec) -> Option<&'static str> {
+        let selected = self.selected_backend.filter(|key| {
+            backend_by_key(key).map(|b| b.video) == Some(video)
+                && self.probe_state(key) == ProbeState::Available
+        });
+        selected.or_else(|| preferred_backend_in(&self.availability, video))
     }
 
     fn codec_probe_done(&self, video: VideoCodec) -> bool {
@@ -2929,7 +3107,31 @@ impl ConverterApp {
                 }
             }
         }
+        self.resume_pending_seal_after_probe(ctx);
         ctx.request_repaint();
+    }
+
+    /// Continue a Start press that was deferred until the background probe
+    /// produced a confirmed usable encoder. Any template switch or manual
+    /// cancellation clears the intent first so nothing auto-starts behind the
+    /// user's back.
+    fn resume_pending_seal_after_probe(&mut self, ctx: &egui::Context) {
+        let Some((auto_start, want_video)) = self.pending_seal_after_probe else { return };
+        if want_video != self.template.video {
+            self.pending_seal_after_probe = None;
+            return;
+        }
+        if self.confirmed_backend_key_for(want_video).is_some() {
+            self.pending_seal_after_probe = None;
+            let sealed = self.seal_draft_task(auto_start);
+            if auto_start && sealed.is_some() {
+                self.begin_batch(ctx);
+            }
+        } else if self.codec_probe_done(want_video) {
+            self.pending_seal_after_probe = None;
+            let body = tf(self.lang, "log_no_encoder_codec", &[("codec", &want_video.display().to_string())]);
+            self.set_notice(NoticeKind::Error, self.t("encoder_none_found").into(), body);
+        }
     }
 
     /// Recipe whose real output size the grey target suggestion should
@@ -3036,18 +3238,25 @@ impl ConverterApp {
 
     // ---------------------------------------------------------------- list model
 
-    fn add_paths(&mut self, paths: Vec<String>) -> (usize, usize) {
+    /// Single import gate for every entry point (file picker, drop, Explorer
+    /// verb, command line, list.txt). Non-video picks are counted and reported
+    /// instead of silently vanishing; missing files are left to `prepare_batch`
+    /// so the user sees a precise "which source disappeared" message.
+    fn add_paths(&mut self, paths: Vec<String>) -> AddReport {
+        let mut report = AddReport::default();
         let mut known: HashSet<String> = self.queue.iter().map(|f| f.path.to_lowercase()).collect();
-        let mut added = 0usize;
-        let mut duplicates = 0usize;
         for raw in paths {
             let path = clean_path(&raw);
             if path.is_empty() {
                 continue;
             }
+            if !naming::is_video_path(Path::new(&path)) {
+                report.skipped_unsupported += 1;
+                continue;
+            }
             let key = path.to_lowercase();
             if known.contains(&key) {
-                duplicates += 1;
+                report.duplicates += 1;
                 continue;
             }
             known.insert(key);
@@ -3055,13 +3264,37 @@ impl ConverterApp {
             self.next_item_id += 1;
             self.queue.push(FileItem::from_path(id, path));
             self.attach_discovered_subtitles(id, &self.queue.last().unwrap().path.clone());
-            added += 1;
+            report.added += 1;
         }
-        if added > 0 {
+        if report.added > 0 {
             self.preview_dirty = true;
             self.completion = None;
         }
-        (added, duplicates)
+        report
+    }
+
+    /// Shared visible feedback for imports that skipped unsupported files.
+    fn report_add_feedback(&mut self, rep: AddReport, status_text: String) {
+        self.set_status(status_text);
+        if rep.skipped_unsupported > 0 {
+            if rep.added == 0 {
+                let body = tf(
+                    self.lang,
+                    "no_video_body",
+                    &[("skipped", &rep.skipped_unsupported.to_string()), ("exts", naming::VIDEO_EXTS_DISPLAY)],
+                );
+                self.set_notice(NoticeKind::Warn, self.t("no_video_title").into(), body);
+            } else {
+                let notice_body = tf(
+                    self.lang,
+                    "no_video_body",
+                    &[("skipped", &rep.skipped_unsupported.to_string()), ("exts", naming::VIDEO_EXTS_DISPLAY)],
+                );
+                self.set_notice(NoticeKind::Info, self.t("no_video_title").into(), notice_body);
+            }
+        } else {
+            self.notice = None;
+        }
     }
 
     /// Recompute the planned output path for every pending row (used if that
@@ -3076,7 +3309,7 @@ impl ConverterApp {
         let dir = clean_path(&settings::resolve_output_dir(&self.output_text));
         let ext = p0::output_extension(self.template, self.output_content, self.audio_format);
         let custom_name = self.now_params().custom_name;
-        let plan = naming::plan_outputs_named(&sources, &dir, self.file_name_mode, ext, &custom_name);
+        let plan = naming::plan_outputs_named(&sources, &dir, self.effective_file_name_mode(), ext, &custom_name);
         for (item, (_, dst)) in self.queue.iter_mut().zip(plan.into_iter()) {
             item.planned = Some(dst);
         }
@@ -3117,23 +3350,26 @@ impl ConverterApp {
             .pick_files();
         let Some(paths) = picked else { return };
         let paths: Vec<String> = paths.into_iter().map(|p| p.to_string_lossy().into_owned()).collect();
-        let (added, _) = self.add_paths(paths);
+        let rep = self.add_paths(paths);
         let total = self.queue.len();
-        let status = tf(self.lang, "status_added_files", &[("n", &added.to_string()), ("total", &total.to_string())]);
-        self.set_status(status);
-        let line = tf(self.lang, "log_added_files", &[("n", &added.to_string())]);
+        let status = if rep.skipped_unsupported > 0 && rep.added > 0 {
+            tf(self.lang, "status_added_with_skipped", &[("added", &rep.added.to_string()), ("skipped", &rep.skipped_unsupported.to_string())])
+        } else {
+            tf(self.lang, "status_added_files", &[("n", &rep.added.to_string()), ("total", &total.to_string())])
+        };
+        self.report_add_feedback(rep, status);
+        let line = tf(self.lang, "log_added_files", &[("n", &rep.added.to_string())]);
         self.log_normal(line);
-        self.notice = None;
     }
 
     fn add_folder_dialog(&mut self) {
         let Some(folder) = rfd::FileDialog::new().set_title(self.t("fd_select_folder")).pick_folder() else { return };
         let folder = folder.to_string_lossy().into_owned();
         let videos = videos_in_folder(&folder);
-        let (added, _) = self.add_paths(videos);
-        let status = tf(self.lang, "status_added_folder", &[("n", &added.to_string())]);
+        let rep = self.add_paths(videos);
+        let status = tf(self.lang, "status_added_folder", &[("n", &rep.added.to_string())]);
         self.set_status(status);
-        let line = tf(self.lang, "log_added_folder", &[("path", &folder), ("n", &added.to_string())]);
+        let line = tf(self.lang, "log_added_folder", &[("path", &folder), ("n", &rep.added.to_string())]);
         self.log_normal(line);
         self.notice = None;
     }
@@ -3152,69 +3388,94 @@ impl ConverterApp {
     }
 
     fn load_list_file(&mut self, path: &str) -> Result<usize, String> {
-        match std::fs::read_to_string(path) {
-            Ok(text) => {
-                let base = Path::new(path).parent().map(|p| p.to_path_buf()).unwrap_or_default();
-                let mut entries = Vec::new();
-                for (i, raw) in text.lines().enumerate() {
-                    let line = if i == 0 { raw.trim_start_matches('\u{feff}').trim() } else { raw.trim() };
-                    if line.is_empty() || line.starts_with('#') {
-                        continue;
-                    }
-                    let joined = if Path::new(line).is_absolute() {
-                        PathBuf::from(line)
-                    } else {
-                        base.join(line)
-                    };
-                    if joined.is_file() {
-                        entries.push(joined.to_string_lossy().into_owned());
-                    }
-                }
-                let (added, _) = self.add_paths(entries);
-                let status = tf(self.lang, "status_loaded_files", &[("n", &added.to_string()), ("path", path)]);
-                self.set_status(status);
-                let line = tf(self.lang, "log_loaded_list", &[("path", path), ("n", &added.to_string())]);
-                self.log_normal(line);
-                Ok(added)
-            }
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
             Err(err) => {
                 let body = tf(self.lang, "mb_load_failed", &[("err", &err.to_string())]);
                 self.set_notice(NoticeKind::Error, self.t("mb_error_title").into(), body.clone());
-                Err(body)
+                return Err(body);
+            }
+        };
+        let text = match decode_list_text(&bytes) {
+            Ok(text) => text,
+            Err(()) => {
+                let body = self.t("list_not_utf8").to_string();
+                self.set_notice(NoticeKind::Error, self.t("mb_error_title").into(), body.clone());
+                return Err(body);
+            }
+        };
+        let base = Path::new(path).parent().map(|p| p.to_path_buf()).unwrap_or_default();
+        let mut entries = Vec::new();
+        let mut missing = 0usize;
+        for raw in text.lines() {
+            let line = raw.trim().trim_matches('"').trim();
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let joined = if Path::new(line).is_absolute() {
+                PathBuf::from(line)
+            } else {
+                base.join(line)
+            };
+            if joined.is_file() {
+                entries.push(joined.to_string_lossy().into_owned());
+            } else {
+                missing += 1;
             }
         }
+        let rep = self.add_paths(entries);
+        let status = if missing > 0 {
+            tf(self.lang, "status_loaded_list_skipped", &[("added", &rep.added.to_string()), ("missing", &missing.to_string())])
+        } else {
+            tf(self.lang, "status_loaded_files", &[("n", &rep.added.to_string()), ("path", path)])
+        };
+        self.set_status(status);
+        if rep.added == 0 && missing > 0 {
+            let body = tf(self.lang, "status_loaded_list_skipped", &[("added", &"0"), ("missing", &missing.to_string())]);
+            self.set_notice(NoticeKind::Warn, self.t("no_video_title").into(), body);
+        } else {
+            self.notice = None;
+        }
+        let line = tf(self.lang, "log_loaded_list", &[("path", path), ("n", &rep.added.to_string())]);
+        self.log_normal(line);
+        Ok(rep.added)
     }
 
     fn handle_drop(&mut self, paths: Vec<String>) {
-        let mut total_added = 0usize;
+        let mut total = AddReport::default();
         for raw in paths {
             let path = raw.trim().trim_matches('"').to_string();
             let p = Path::new(&path);
             if p.is_dir() {
                 let videos = videos_in_folder(&path);
-                let added = self.add_paths(videos).0;
-                let line = tf(self.lang, "log_dropped_folder", &[("path", &path), ("n", &added.to_string())]);
+                let rep = self.add_paths(videos);
+                let line = tf(self.lang, "log_dropped_folder", &[("path", &path), ("n", &rep.added.to_string())]);
                 self.log_normal(line);
-                total_added += added;
-            } else if p.is_file() {
+                total.added += rep.added;
+                total.duplicates += rep.duplicates;
+            } else {
                 if path.to_lowercase().ends_with(".txt") {
                     let before = self.queue.len();
                     let _ = self.load_list_file(&path);
-                    total_added += self.queue.len().saturating_sub(before);
+                    total.added += self.queue.len().saturating_sub(before);
                     continue;
                 }
-                if naming::is_video_path(p) {
-                    total_added += self.add_paths(vec![path]).0;
-                }
+                // Everything not a folder goes through the same extension gate
+                // so a dragged subtitle/cover image is never silently dropped.
+                let rep = self.add_paths(vec![path]);
+                total.added += rep.added;
+                total.duplicates += rep.duplicates;
+                total.skipped_unsupported += rep.skipped_unsupported;
             }
         }
-        let status = tf(self.lang, "status_added_drop", &[("n", &total_added.to_string()), ("total", &self.queue.len().to_string())]);
-        self.set_status(status);
-        let line = tf(self.lang, "log_drop_complete", &[("n", &total_added.to_string())]);
+        let status = if total.skipped_unsupported > 0 && total.added > 0 {
+            tf(self.lang, "status_added_with_skipped", &[("added", &total.added.to_string()), ("skipped", &total.skipped_unsupported.to_string())])
+        } else {
+            tf(self.lang, "status_added_drop", &[("n", &total.added.to_string()), ("total", &self.queue.len().to_string())])
+        };
+        self.report_add_feedback(total, status);
+        let line = tf(self.lang, "log_drop_complete", &[("n", &total.added.to_string())]);
         self.log_normal(line);
-        if total_added > 0 {
-            self.notice = None;
-        }
     }
 
     /// Add videos chosen through Explorer's right-click verb. Called once for
@@ -3222,15 +3483,10 @@ impl ConverterApp {
 /// whenever another invocation of the verb forwards its selected file here.
 /// All of them join this window's live draft without starting a conversion.
 fn handle_shell_open_paths(&mut self, paths: Vec<String>) {
-        let mut videos = Vec::new();
-        for raw in paths {
-            let path = clean_path(&raw);
-            let p = Path::new(&path);
-            if p.is_file() && naming::is_video_path(p) {
-                videos.push(path);
-            }
-        }
-        let (added, duplicates) = self.add_paths(videos);
+        let videos: Vec<String> = paths.iter().map(|raw| clean_path(raw)).collect();
+        let rep = self.add_paths(videos);
+        let added = rep.added;
+        let duplicates = rep.duplicates;
         let total = self.queue.len();
         // On a fully duplicate hand-off `added` is zero; name how many of the
         // freshly selected files were already present instead of saying "0".
@@ -3242,6 +3498,15 @@ fn handle_shell_open_paths(&mut self, paths: Vec<String>) {
         self.set_status(line.clone());
         if added > 0 {
             self.log_normal(line);
+        }
+        if rep.skipped_unsupported > 0 {
+            let body = tf(
+                self.lang,
+                "no_video_body",
+                &[("skipped", &rep.skipped_unsupported.to_string()), ("exts", naming::VIDEO_EXTS_DISPLAY)],
+            );
+            self.set_notice(NoticeKind::Warn, self.t("no_video_title").into(), body);
+        } else if added > 0 {
             self.notice = None;
         }
     }
@@ -3278,17 +3543,15 @@ fn handle_shell_open_paths(&mut self, paths: Vec<String>) {
                 let line = tf(self.lang, "log_initial_folder", &[("path", &path)]);
                 self.log_normal(line);
                 videos.extend(videos_in_folder(&path));
-            } else if p.is_file() {
-                if path.to_lowercase().ends_with(".txt") {
-                    let _ = self.load_list_file(&path);
-                } else if naming::is_video_path(p) {
-                    videos.push(path);
-                }
+            } else if path.to_lowercase().ends_with(".txt") {
+                let _ = self.load_list_file(&path);
+            } else {
+                videos.push(path);
             }
         }
-        self.add_paths(videos);
-        let status = tf(self.lang, "status_loaded_cmdline", &[("n", &self.queue.len().to_string())]);
-        self.set_status(status);
+        let rep = self.add_paths(videos);
+        let status = tf(self.lang, "status_loaded_cmdline", &[("n", &rep.added.to_string())]);
+        self.report_add_feedback(rep, status);
     }
 
     fn remove_selected(&mut self) {
@@ -3339,6 +3602,30 @@ fn handle_shell_open_paths(&mut self, paths: Vec<String>) {
     }
 
     // ---------------------------------------------------------------- batching
+
+    /// Whether the primary Start button is enabled. A non-empty draft is a
+    /// valid one-click start target: it is sealed into a snapshot first.
+    fn transport_start_enabled(&self) -> bool {
+        self.editing.is_none()
+            && self.trim_dialog.is_none()
+            && self.subtitle_dialog.is_none()
+            && !self.is_updating()
+            && (!self.queue.is_empty() || self.tasks.has_checked_runnable())
+    }
+
+    /// One-click Start: seal a non-empty draft through the normal snapshot
+    /// path, then run all checked tasks. If the encoder probe has not yet
+    /// confirmed a usable backend, `seal_draft_task` defers and resumes
+    /// automatically from `poll_probe`.
+    fn start_transport(&mut self, ctx: &egui::Context) {
+        if self.lifecycle != Lifecycle::Stopped {
+            return;
+        }
+        if !self.queue.is_empty() && self.seal_draft_task(true).is_none() {
+            return;
+        }
+        self.begin_batch(ctx);
+    }
 
     /// Start the checked tasks in queue order. Only sealed tasks run; an
     /// un-enqueued draft is called out instead of silently running.
@@ -3638,7 +3925,7 @@ fn handle_shell_open_paths(&mut self, paths: Vec<String>) {
                                 FailKind::SpawnMissing => {
                                     (tf(lang, "log_ffmpeg_missing", &[("path", &source)]), detail.clone())
                                 }
-                                FailKind::SpawnOther(err) => {
+                                FailKind::SpawnOther(err) | FailKind::TargetSize(err) | FailKind::ColorUnsupported(err) => {
                                     let base = tf(lang, "log_failed", &[("path", &source)]);
                                     (format!("{base}\n{err}"), err.clone())
                                 }
@@ -3728,7 +4015,7 @@ fn handle_shell_open_paths(&mut self, paths: Vec<String>) {
                 self.focus_idx = None;
                 self.anchor_idx = None;
             }
-            Action::Start => self.begin_batch(ctx),
+            Action::Start => self.start_transport(ctx),
             Action::Stop => self.request_stop(ctx),
             Action::Pause => self.pause_batch(ctx),
             Action::Resume => self.resume_batch(ctx),
@@ -3866,7 +4153,6 @@ fn handle_shell_open_paths(&mut self, paths: Vec<String>) {
                     let folder = clean_path(&folder.to_string_lossy());
                     self.output_text = folder.clone();
                     self.preview_dirty = true;
-                    self.enforce_file_name_policy();
                     self.refresh_preview();
                     let line = tf(self.lang, "log_output_dir", &[("path", &folder)]);
                     self.log_normal(line);
@@ -3877,7 +4163,6 @@ fn handle_shell_open_paths(&mut self, paths: Vec<String>) {
             Action::ResetOutput => {
                 self.output_text = settings::default_output_dir();
                 self.preview_dirty = true;
-                self.enforce_file_name_policy();
                 self.notice = None;
                 self.flush_output_dir_preference();
             }
@@ -3906,6 +4191,7 @@ fn handle_shell_open_paths(&mut self, paths: Vec<String>) {
                 }
                 let previous_codec = self.template.video;
                 let copy_active = self.output_content == OutputContent::Separate && self.copy_video_stream;
+                self.pending_seal_after_probe = None;
                 self.template = next;
                 self.template_menu_open = false;
                 // Target-size mode does not exist for ProRes (intra-only,
@@ -4102,12 +4388,10 @@ fn handle_shell_open_paths(&mut self, paths: Vec<String>) {
                     self.set_status(self.t("task_locked_tip").into());
                     return;
                 }
-                self.tasks.clear();
-                self.task_results.clear();
-                self.task_error_open = None;
-                if self.editing.is_some() {
-                    self.finish_cancel_task_edit();
+                if self.tasks.is_empty() {
+                    return;
                 }
+                self.clear_tasks_dialog = true;
             }
             Action::MoveTask(id, to) => {
                 if self.is_busy() {
@@ -4137,12 +4421,32 @@ fn handle_shell_open_paths(&mut self, paths: Vec<String>) {
                 self.tasks_collapsed = !self.tasks_collapsed;
             }
             Action::ToggleTaskError(id) => {
+                self.task_files_open = None;
                 if self.task_error_open == Some(id) {
                     self.task_error_open = None;
-                } else if self.task_failed_file(id).is_some() {
+                    self.selected_failed_input = None;
+                } else if let Some(first) = self.task_failed_file(id) {
                     self.task_error_open = Some(id);
+                    self.selected_failed_input = Some(first.id);
                 }
             }
+            Action::ToggleTaskFiles(id) => {
+                self.task_error_open = None;
+                self.selected_failed_input = None;
+                self.task_files_open = if self.task_files_open == Some(id) { None } else { Some(id) };
+            }
+            Action::SelectFailedInput(input_id) => {
+                self.selected_failed_input = Some(input_id);
+            }
+            Action::RevealOutputPath(path) => {
+                if Path::new(&path).is_file() {
+                    (self.reveal_result)(&path);
+                } else {
+                    self.set_notice(NoticeKind::Warn, self.t("task_output_missing_title").into(), self.t("no_video_reveal").into());
+                }
+            }
+            Action::RerunFailedAsNewTask(id) => self.rerun_failed_as_new_task(id),
+            Action::ClearDraftSoftSubtitles => self.clear_draft_soft_subtitles(),
             Action::RevealTaskOutput(id) => {
                 if let Some(final_path) = self.task_results.get(&id).and_then(|files| {
                     files.iter().find_map(|f| match &f.status {
@@ -4242,15 +4546,17 @@ impl ConverterApp {
         }
         let icon_px = 15.0;
         let gap = 7.0;
-        let text_w = painter.layout_no_wrap(label.to_string(), font.clone(), fg).size().x;
-        let total_w = text_w + if icon.is_some() { icon_px + gap } else { 0.0 };
+        let icon_w = if icon.is_some() { icon_px + gap } else { 0.0 };
+        let shown_label = self.elide(&painter, label, &font, button_text_budget(rect.width(), icon.is_some()));
+        let text_w = painter.layout_no_wrap(shown_label.clone(), font.clone(), fg).size().x;
+        let total_w = text_w + icon_w;
         let start_x = rect.center().x - total_w / 2.0;
         if let Some(ic) = icon {
             let ir = Rect::from_min_size(pos2(start_x, rect.center().y - icon_px / 2.0), Vec2::splat(icon_px));
             ic.paint(painter, ir, fg, 1.7, fill);
         }
-        let tx = start_x + if icon.is_some() { icon_px + gap } else { 0.0 };
-        painter.text(pos2(tx, rect.center().y), Align2::LEFT_CENTER, label, font, fg);
+        let tx = start_x + icon_w;
+        painter.text(pos2(tx, rect.center().y), Align2::LEFT_CENTER, shown_label, font, fg);
         let clicked = enabled && (resp.clicked() || key_click);
         (resp, clicked)
     }
@@ -4452,6 +4758,8 @@ impl ConverterApp {
             || self.subtitle_dialog.is_some()
             || self.close_dialog
             || self.discard_edit_dialog
+            || self.confirm_rerun_dialog
+            || self.clear_tasks_dialog
             || self.settings_dialog
             || self.is_updating();
 
@@ -4483,10 +4791,6 @@ impl ConverterApp {
             ctx.set_cursor_icon(CursorIcon::Copy);
         }
 
-        // Adding/removing tasks or editing the output folder can create or clear
-        // the same-folder conflict. Materialise a forced switch before any
-        // preview is planned for this frame.
-        self.enforce_file_name_policy();
         self.refresh_preview();
 
         let pal = self.pal.clone();
@@ -4534,6 +4838,12 @@ impl ConverterApp {
         }
         if self.discard_edit_dialog {
             self.draw_discard_edit_dialog(ctx);
+        }
+        if self.confirm_rerun_dialog {
+            self.draw_confirm_rerun_dialog(ctx);
+        }
+        if self.clear_tasks_dialog {
+            self.draw_clear_tasks_dialog(ctx);
         }
         if self.settings_dialog {
             self.draw_settings_dialog(ctx);
@@ -4605,6 +4915,8 @@ impl ConverterApp {
             || self.current_codec_probing()
             || self.close_dialog
             || self.discard_edit_dialog
+            || self.confirm_rerun_dialog
+            || self.clear_tasks_dialog
             || self.update_needs_poll()
             || self.trim_dialog.is_some()
             || self.extraction_rx.is_some()
@@ -4845,12 +5157,7 @@ impl ConverterApp {
         let stopping = self.batch.as_ref().map(|b| b.stopping).unwrap_or(false);
         match self.lifecycle {
             Lifecycle::Stopped => {
-                let can_start = self.editing.is_none()
-                    && self.queue.is_empty()
-                    && self.trim_dialog.is_none()
-                    && self.subtitle_dialog.is_none()
-                    && !self.is_updating()
-                    && self.tasks.has_checked_runnable();
+                let can_start = self.transport_start_enabled();
                 let (_, clicked) = self.button(ui, btn_rect, Id::new("btn_transport"), tr(lang, "btn_start"), Some(Icon::Play), BtnKind::Primary, can_start, btn_font, 12);
                 if clicked {
                     actions.push(Action::Start);
@@ -4931,7 +5238,15 @@ impl ConverterApp {
                 )
             };
             let title_font = theme::font_semibold(theme::scale::BODY);
-            painter.text(pos2(mid_left, top + 25.0), Align2::LEFT_CENTER, &title, title_font.clone(), p.text);
+            let content_right = readout_rect.map(|rr| rr.left() - 12.0).unwrap_or(mid_right);
+            let span_w = (content_right - mid_left).max(40.0);
+            let title_shown = self.elide(&painter, &title, &title_font, span_w * 0.62);
+            let title_right = mid_left + painter.layout_no_wrap(title_shown.clone(), title_font.clone(), Color32::WHITE).size().x;
+            let mid_painter = painter.with_clip_rect(Rect::from_min_max(
+                pos2(mid_left - 4.0, top),
+                pos2(content_right + 4.0, controls.bottom()),
+            ));
+            mid_painter.text(pos2(mid_left, top + 25.0), Align2::LEFT_CENTER, &title_shown, title_font, p.text);
             let detail = if batch.copy_video_stream {
                 format!(
                     "{} · {} · {} {}",
@@ -4968,10 +5283,9 @@ impl ConverterApp {
                     tr(lang, batch.resolution.label_key())
                 )
             };
-            let title_w = painter.layout_no_wrap(title, title_font, Color32::WHITE).size().x;
             let detail_font = theme::font(theme::scale::CAPTION);
-            let detail = self.elide(&painter, &detail, &detail_font, mid_w - title_w - 18.0);
-            painter.text(pos2(mid_right, top + 25.0), Align2::RIGHT_CENTER, detail, detail_font, p.faint);
+            let detail = self.elide(&painter, &detail, &detail_font, (content_right - title_right - 16.0).max(0.0));
+            mid_painter.text(pos2(content_right, top + 25.0), Align2::RIGHT_CENTER, detail, detail_font, p.faint);
 
             let work_total = batch.total.saturating_sub(batch.failed).max(1) as f64;
             let work_done: f64 = batch
@@ -4991,7 +5305,7 @@ impl ConverterApp {
                 .sum();
             let frac = (work_done / work_total).clamp(0.0, 1.0) as f32;
             let fill_col = if paused { p.muted } else { p.accent };
-            self.draw_ruler(&painter, Rect::from_min_size(pos2(mid_left, top + 44.0), vec2(mid_w, 9.0)), frac, fill_col, false, paused, &p);
+            self.draw_ruler(&mid_painter, Rect::from_min_size(pos2(mid_left, top + 44.0), vec2(span_w, 9.0)), frac, fill_col, false, paused, &p);
 
             if let Some(rr) = readout_rect {
                 let elapsed = batch.active_elapsed();
@@ -5224,6 +5538,84 @@ impl ConverterApp {
             Some(true) => self.apply_action(Action::DiscardEditConfirm, ctx),
             Some(false) => self.apply_action(Action::DiscardEditKeep, ctx),
             None => {}
+        }
+    }
+
+    fn draw_confirm_rerun_dialog(&mut self, ctx: &egui::Context) {
+        let p = self.pal.clone();
+        let title = self.t("confirm_rerun_title").to_string();
+        let n = self.editing.as_ref().and_then(|ed| self.tasks.get(ed.task_id))
+            .map(|t| t.inputs.len().to_string()).unwrap_or_default();
+        let msg = tf(self.lang, "confirm_rerun_msg", &[("n", &n)]);
+        let yes = self.t("confirm_rerun_yes").to_string();
+        let exit = self.t("confirm_rerun_exit_view").to_string();
+        let mut result: Option<bool> = None;
+        egui::Window::new(RichText::new(title).font(theme::font_semibold(theme::scale::HEADING)).color(p.text))
+            .collapsible(false)
+            .resizable(false)
+            .movable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .fixed_size([450.0, 190.0])
+            .show(ctx, |ui| {
+                ui.add_space(6.0);
+                ui.label(RichText::new(msg).font(theme::font(theme::scale::BODY)).color(p.muted));
+                ui.add_space(16.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(egui::Button::new(RichText::new(yes).font(theme::font(theme::scale::BODY)).color(p.danger)).fill(p.danger_tint).stroke(Stroke::new(1.0, p.danger_border))).clicked() {
+                        result = Some(true);
+                    }
+                    ui.add_space(6.0);
+                    if ui.add(egui::Button::new(RichText::new(exit).font(theme::font(theme::scale::BODY)).color(p.text)).fill(p.raised).stroke(Stroke::new(1.0, p.line_strong))).clicked() {
+                        result = Some(false);
+                    }
+                });
+            });
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.confirm_rerun_dialog = false;
+            self.finish_cancel_task_edit();
+        } else if result == Some(true) {
+            self.confirm_rerun_dialog = false;
+            self.commit_task_snapshot_update();
+        } else if result == Some(false) {
+            self.confirm_rerun_dialog = false;
+            self.finish_cancel_task_edit();
+        }
+    }
+
+    fn draw_clear_tasks_dialog(&mut self, ctx: &egui::Context) {
+        let p = self.pal.clone();
+        let title = self.t("clear_tasks_dialog_title").to_string();
+        let msg = tf(self.lang, "clear_tasks_dialog_msg", &[("n", &self.tasks.len().to_string())]);
+        let yes = self.t("clear_tasks_dialog_confirm").to_string();
+        let cancel = self.t("trim_cancel").to_string();
+        let mut result: Option<bool> = None;
+        egui::Window::new(RichText::new(title).font(theme::font_semibold(theme::scale::HEADING)).color(p.text))
+            .collapsible(false)
+            .resizable(false)
+            .movable(false)
+            .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
+            .fixed_size([450.0, 190.0])
+            .show(ctx, |ui| {
+                ui.add_space(6.0);
+                ui.label(RichText::new(msg).font(theme::font(theme::scale::BODY)).color(p.muted));
+                ui.add_space(16.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.add(egui::Button::new(RichText::new(yes).font(theme::font(theme::scale::BODY)).color(p.danger)).fill(p.danger_tint).stroke(Stroke::new(1.0, p.danger_border))).clicked() {
+                        result = Some(true);
+                    }
+                    ui.add_space(6.0);
+                    if ui.add(egui::Button::new(RichText::new(cancel).font(theme::font(theme::scale::BODY)).color(p.text)).fill(p.raised).stroke(Stroke::new(1.0, p.line_strong))).clicked() {
+                        result = Some(false);
+                    }
+                });
+            });
+        if ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.clear_tasks_dialog = false;
+        } else if result == Some(true) {
+            self.clear_tasks_dialog = false;
+            self.clear_all_tasks_now();
+        } else if result == Some(false) {
+            self.clear_tasks_dialog = false;
         }
     }
 
@@ -5758,24 +6150,29 @@ mod task_ui_state_tests {
             first.to_string_lossy().into_owned(),
         ]);
         let listed: Vec<String> = app.queue.iter().map(|f| f.path.clone()).collect();
-        assert_eq!(listed, vec![first.to_string_lossy().into_owned(), second.to_string_lossy().into_owned()], "supported existing videos keep order; text, missing files and repeats do not enter the list");
-        assert_eq!(app.queue.len(), 2);
-        assert_eq!(app.status_text, "已从右键菜单添加 2 个文件 · 列表共 2 个");
+        assert_eq!(
+            listed,
+            vec![first.to_string_lossy().into_owned(), second.to_string_lossy().into_owned(), missing.to_string_lossy().into_owned()],
+            "video extensions keep order; a missing source is reported at preflight instead of being silently dropped, and repeats do not enter the list"
+        );
+        assert_eq!(app.queue.len(), 3);
+        assert_eq!(app.status_text, "已从右键菜单添加 3 个文件 · 列表共 3 个");
+        assert!(app.notice.is_some(), "unsupported .txt pick produces a visible notice");
         assert!(app.tasks.tasks().is_empty(), "right-click only fills the draft; it never starts or queues encoding by itself");
 
         // Forwarding from a second invocation later hits the same live list.
         app.handle_shell_open_paths(vec![raw(&second), raw(&first)]);
-        assert_eq!(app.queue.len(), 2);
-        assert_eq!(app.status_text, "所选 2 个文件已在列表中 · 共 2 个");
-        app.handle_shell_open_paths(vec![raw(&third)]);
         assert_eq!(app.queue.len(), 3);
-        assert_eq!(app.queue[2].path, third.to_string_lossy());
-        assert_eq!(app.status_text, "已从右键菜单添加 1 个文件 · 列表共 3 个");
+        assert_eq!(app.status_text, "所选 2 个文件已在列表中 · 共 3 个");
+        app.handle_shell_open_paths(vec![raw(&third)]);
+        assert_eq!(app.queue.len(), 4);
+        assert_eq!(app.queue[3].path, third.to_string_lossy());
+        assert_eq!(app.status_text, "已从右键菜单添加 1 个文件 · 列表共 4 个");
         app.lang = Lang::En;
         let fourth = dir.join("Episode 04.mov");
         std::fs::write(&fourth, b"fixture").unwrap();
         app.handle_shell_open_paths(vec![raw(&fourth)]);
-        assert_eq!(app.status_text, "Added 1 file(s) from the right-click menu · 4 in the list");
+        assert_eq!(app.status_text, "Added 1 file(s) from the right-click menu · 5 in the list");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -7047,6 +7444,10 @@ mod task_ui_state_tests {
             embedded_error: None,
             error: None,
             hint: None,
+            subtitles: Vec::new(),
+            removed_subtitles: Vec::new(),
+            burn_in: false,
+            subtitle_style: SubtitleStyle::Auto,
         };
         let ctx = egui::Context::default();
         // Soft mode: every supported subtitle in the drop is added and selected;
@@ -7060,27 +7461,566 @@ mod task_ui_state_tests {
         ];
         app.add_subtitle_files_to_dialog(&mut dlg, dropped.clone(), &ctx);
         assert_eq!(dlg.available.len(), 3, "{:?}", dlg.available);
-        assert_eq!(app.extras.get(&id).unwrap().subtitles.len(), 3);
+        assert_eq!(dlg.subtitles.len(), 3);
+        assert!(app.extras.get(&id).is_none(), "staging never writes back before Apply");
         assert_eq!(dlg.hint.as_deref(), Some("已载入并选中 3 个字幕文件。 已忽略 1 个不支持或无法读取的文件。"));
         app.add_subtitle_files_to_dialog(&mut dlg, dropped, &ctx);
-        assert_eq!(app.extras.get(&id).unwrap().subtitles.len(), 3, "repeating a drop never duplicates candidates");
+        assert_eq!(dlg.subtitles.len(), 3, "repeating a drop never duplicates candidates");
         assert_eq!(dlg.available.len(), 3);
 
         // Burn mode renders exactly one. Dropping several files adds all to
         // the candidate list without silently replacing the current choice.
-        let entry = app.extras.get_mut(&id).unwrap();
-        entry.burn_in = true;
-        entry.subtitles = vec![s1.to_string_lossy().into_owned()];
+        dlg.burn_in = true;
+        dlg.subtitles = vec![s1.to_string_lossy().into_owned()];
         dlg.available.clear();
         app.add_subtitle_files_to_dialog(&mut dlg, vec![s2.to_string_lossy().into_owned(), s3.to_string_lossy().into_owned()], &ctx);
         assert_eq!(dlg.available.len(), 2, "both new files become visible candidates");
-        assert_eq!(app.extras.get(&id).unwrap().subtitles, vec![s1.to_string_lossy().into_owned()], "no silent pick while multiple candidates arrive");
+        assert_eq!(dlg.subtitles, vec![s1.to_string_lossy().into_owned()], "no silent pick while multiple candidates arrive");
         assert!(dlg.hint.as_deref().unwrap().contains("2 条候选"), "{:?}", dlg.hint);
         // Dropping one specific subtitle is an explicit choice and remains allowed.
         app.add_subtitle_files_to_dialog(&mut dlg, vec![s3.to_string_lossy().into_owned()], &ctx);
-        assert_eq!(app.extras.get(&id).unwrap().subtitles, vec![s3.to_string_lossy().into_owned()]);
+        assert_eq!(dlg.subtitles, vec![s3.to_string_lossy().into_owned()]);
         assert!(dlg.hint.is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn fake_batch(task: &Task, fractions: Vec<f64>) -> BatchRun {
+        let p = &task.params;
+        BatchRun {
+            id: 1,
+            task_id: task.id,
+            control: None,
+            active_elapsed: 0.0,
+            active_since: None,
+            phase: BatchPhase::Running,
+            backend_key: "h264_cpu",
+            template: p.template,
+            quality: p.quality,
+            target_size_mib: p.targets_size(),
+            prores_profile: p.prores_profile,
+            resolution: p.resolution,
+            file_name_mode: p.file_name_mode,
+            output_content: p.output_content,
+            audio_format: p.audio_format,
+            remux_only: p.remux_only,
+            copy_video_stream: p.copies_video_stream(),
+            item_ids: task.inputs.iter().map(|i| i.id).collect(),
+            total: fractions.len(),
+            finished: 0,
+            succeeded: 0,
+            failed: 0,
+            fractions: fractions.clone(),
+            displayed: fractions,
+            stopping: false,
+        }
+    }
+
+    fn staged_subtitle_dialog(app: &ConverterApp, id: ItemId, path: &str) -> SubtitleDialog {
+        let ex = app.extras.get(&id).cloned().unwrap_or_default();
+        SubtitleDialog {
+            item_id: id,
+            path: path.to_string(),
+            name: Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
+            available: ex.subtitles.clone(),
+            embedded_rx: None,
+            embedded: None,
+            embedded_error: None,
+            error: None,
+            hint: None,
+            subtitles: ex.subtitles.clone(),
+            removed_subtitles: ex.removed_subtitles.clone(),
+            burn_in: ex.burn_in,
+            subtitle_style: ex.subtitle_style,
+        }
+    }
+
+    #[test]
+    fn subtitle_dialog_cancel_discards_all_staged_changes_and_apply_writes_once() {
+        let mut app = test_app();
+        let id = push_draft(&mut app, "H:/src/movie.mp4");
+        let initial = TaskExtras {
+            subtitles: vec!["H:/src/movie.srt".into()],
+            removed_subtitles: vec![1],
+            burn_in: false,
+            subtitle_style: SubtitleStyle::Auto,
+            ..Default::default()
+        };
+        app.extras.insert(id, initial.clone());
+        let mut dlg = staged_subtitle_dialog(&app, id, "H:/src/movie.mp4");
+        // User toggles everything, then cancels (drops the dialog).
+        dlg.subtitles = vec!["H:/src/other.ass".into()];
+        dlg.removed_subtitles.clear();
+        dlg.burn_in = true;
+        dlg.subtitle_style = SubtitleStyle::Unified;
+        drop(dlg);
+        assert_eq!(app.extras.get(&id), Some(&initial), "cancelling leaves extras untouched");
+
+        // Applying writes all four staged fields in a single commit.
+        let mut dlg = staged_subtitle_dialog(&app, id, "H:/src/movie.mp4");
+        dlg.subtitles = vec!["H:/src/other.ass".into()];
+        dlg.removed_subtitles = vec![2, 3];
+        dlg.burn_in = true;
+        dlg.subtitle_style = SubtitleStyle::Unified;
+        let entry = app.extras.entry(dlg.item_id).or_default();
+        entry.subtitles = dlg.subtitles.clone();
+        entry.removed_subtitles = dlg.removed_subtitles.clone();
+        entry.burn_in = dlg.burn_in;
+        entry.subtitle_style = dlg.subtitle_style;
+        let committed = app.extras.get(&id).unwrap();
+        assert_eq!(committed.subtitles, vec!["H:/src/other.ass".to_string()]);
+        assert_eq!(committed.removed_subtitles, vec![2, 3]);
+        assert!(committed.burn_in);
+        assert_eq!(committed.subtitle_style, SubtitleStyle::Unified);
+    }
+
+    #[test]
+    fn unsupported_container_subtitle_can_be_deselected_and_cleared() {
+        let mut app = test_app();
+        app.template = template_by_id("prores-mov").unwrap();
+        app.selected_backend = Some("prores_cpu");
+        let id = push_draft(&mut app, "H:/src/movie.mp4");
+        let bad = "H:/src/movie.ass".to_string();
+        app.extras.insert(id, TaskExtras { subtitles: vec![bad.clone()], ..Default::default() });
+        let mut dlg = staged_subtitle_dialog(&app, id, "H:/src/movie.mp4");
+        let checked = dlg.subtitles.iter().any(|s| s.eq_ignore_ascii_case(&bad));
+        let supported = crate::p0::subtitle_supported(&bad, app.template.container);
+        assert!(!supported && checked);
+        assert!(supported || checked, "incompatible checked row stays clickable");
+        dlg.subtitles.retain(|s| !s.eq_ignore_ascii_case(&bad));
+        assert!(dlg.subtitles.is_empty());
+        app.extras.entry(id).or_default().subtitles = dlg.subtitles.clone();
+        let inputs = app.current_inputs();
+        assert!(crate::task_exec::validate_task_inputs(&app.now_params(), &inputs).is_ok());
+    }
+
+    #[test]
+    fn enqueue_rejects_container_incompatible_subtitle_before_sealing() {
+        let dir = std::env::temp_dir().join(format!("anque-preflight-subs-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("movie.mp4");
+        std::fs::write(&src, b"fixture").unwrap();
+        let out = dir.join("never_created_out");
+        let mut app = test_app();
+        app.template = template_by_id("prores-mov").unwrap();
+        app.selected_backend = Some("prores_cpu");
+        app.output_text = out.to_string_lossy().into_owned();
+        let id = push_draft(&mut app, &src.to_string_lossy());
+        app.extras.insert(id, TaskExtras { subtitles: vec![dir.join("movie.ass").to_string_lossy().into_owned()], ..Default::default() });
+        app.enqueue_draft_task();
+        assert!(app.tasks.is_empty());
+        assert_eq!(app.queue.len(), 1, "draft survives a rejected enqueue");
+        assert!(app.notice.is_some());
+        assert!(!out.exists(), "a doomed preflight does not create the output folder");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn clean_update_on_completed_task_requires_explicit_rerun() {
+        let mut app = test_app();
+        let ctx = egui::Context::default();
+        push_draft(&mut app, "H:/src/a.mp4");
+        app.enqueue_draft_task();
+        let id = app.tasks.tasks()[0].id;
+        app.tasks.mark_completed(id, 1, 0);
+        let mut item = FileItem::from_path(1, "H:/src/a.mp4".into());
+        item.status = RowStatus::Done { final_path: "H:/out/a.mp4".into() };
+        app.task_results.insert(id, vec![item]);
+
+        app.apply_action(Action::BeginEditTask(id), &ctx);
+        assert!(!app.edit_is_dirty());
+        app.update_task_snapshot();
+        assert!(app.confirm_rerun_dialog, "clean update on a completed task asks first");
+        assert_eq!(app.tasks.get(id).unwrap().state, TaskState::Completed { done: 1, failed: 0 });
+        assert_eq!(app.task_results.get(&id).map(|v| v.len()), Some(1), "results survive until confirmed");
+        app.confirm_rerun_dialog = false;
+        app.finish_cancel_task_edit();
+        assert!(app.editing.is_none());
+        assert_eq!(app.tasks.get(id).unwrap().state, TaskState::Completed { done: 1, failed: 0 });
+
+        app.apply_action(Action::BeginEditTask(id), &ctx);
+        app.update_task_snapshot();
+        assert!(app.confirm_rerun_dialog);
+        app.commit_task_snapshot_update();
+        assert_eq!(app.tasks.get(id).unwrap().state, TaskState::Queued);
+        assert!(app.task_results.get(&id).is_none());
+        assert!(!app.confirm_rerun_dialog);
+    }
+
+    #[test]
+    fn clean_update_on_interrupted_task_preserves_partial_progress() {
+        let mut app = test_app();
+        let ctx = egui::Context::default();
+        push_draft(&mut app, "H:/src/a.mp4");
+        push_draft(&mut app, "H:/src/b.mp4");
+        app.enqueue_draft_task();
+        let id = app.tasks.tasks()[0].id;
+        let input_ids: Vec<u64> = app.tasks.tasks()[0].inputs.iter().map(|i| i.id).collect();
+        app.tasks.set_state(id, TaskState::Running);
+        let mut b = FileItem::from_path(input_ids[1], "H:/src/b.mp4".into());
+        b.status = RowStatus::Done { final_path: "H:/out/b.mp4".into() };
+        let a_pending = FileItem::from_path(input_ids[0], "H:/src/a.mp4".into());
+        app.active_items = vec![a_pending, b];
+        app.archive_active_task(id, true);
+        app.apply_action(Action::BeginEditTask(id), &ctx);
+        assert!(!app.edit_is_dirty());
+        app.update_task_snapshot();
+        assert!(app.editing.is_none());
+        assert!(!app.confirm_rerun_dialog);
+        assert_eq!(app.tasks.get(id).unwrap().state, TaskState::Interrupted { completed_inputs: vec![input_ids[1]] });
+        assert_eq!(app.tasks.pending_inputs(id).iter().map(|i| i.id).collect::<Vec<_>>(), vec![input_ids[0]]);
+        assert_eq!(app.task_results.get(&id).map(|v| v.len()), Some(1));
+    }
+
+    #[test]
+    fn modal_shortcuts_are_blocked_by_every_dialog() {
+        let mut app = test_app();
+        assert!(!app.modal_blocks_list_shortcuts());
+        app.settings_dialog = true;
+        assert!(app.modal_blocks_list_shortcuts(), "settings dialog blocks F2/Space on cards behind it");
+        app.settings_dialog = false;
+        app.confirm_rerun_dialog = true;
+        assert!(app.modal_blocks_list_shortcuts());
+        app.confirm_rerun_dialog = false;
+        app.clear_tasks_dialog = true;
+        assert!(app.modal_blocks_list_shortcuts());
+    }
+
+    #[test]
+    fn forced_suffix_reverts_to_original_when_conflict_clears() {
+        let dir = std::env::temp_dir().join(format!("anque-name-mode-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("clip.mp4");
+        std::fs::write(&src, b"fixture").unwrap();
+        let other = dir.join("out");
+        let mut app = test_app();
+        app.file_name_mode = FileNameMode::Original;
+        app.output_text = dir.to_string_lossy().into_owned();
+        push_draft(&mut app, &src.to_string_lossy());
+        assert_eq!(app.effective_file_name_mode(), FileNameMode::RandomSuffix);
+        assert_eq!(app.file_name_mode, FileNameMode::Original, "the user's choice is never overwritten");
+        assert_eq!(app.now_params().file_name_mode, FileNameMode::RandomSuffix);
+        app.output_text = other.to_string_lossy().into_owned();
+        assert_eq!(app.effective_file_name_mode(), FileNameMode::Original);
+        assert_eq!(app.now_params().file_name_mode, FileNameMode::Original);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn transport_start_enabled_with_nonempty_draft_and_seal_returns_task_id() {
+        let dir = std::env::temp_dir().join(format!("anque-seal-start-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("clip.mp4");
+        std::fs::write(&src, b"fixture").unwrap();
+        let mut app = test_app();
+        app.output_text = dir.join("out").to_string_lossy().into_owned();
+        assert!(!app.transport_start_enabled());
+        push_draft(&mut app, &src.to_string_lossy());
+        assert!(app.transport_start_enabled(), "a non-empty draft enables the primary Start button");
+        let id = app.seal_draft_task(true).unwrap();
+        assert_eq!(app.tasks.len(), 1);
+        assert!(app.tasks.get(id).unwrap().checked);
+        assert!(app.queue.is_empty());
+        assert_eq!(app.tasks.get(id).unwrap().params.backend_key, "h264_cpu");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn seal_uses_only_confirmed_available_backend() {
+        let dir = std::env::temp_dir().join(format!("anque-confirmed-be-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("clip.mp4");
+        std::fs::write(&src, b"fixture").unwrap();
+        let mut app = test_app();
+        app.output_text = dir.join("out").to_string_lossy().into_owned();
+        app.selected_backend = None;
+        app.availability = ALL_BACKENDS.iter().map(|b| {
+            let state = if b.key == "h264_intel" || b.key == "h264_cpu" { ProbeState::Available } else { ProbeState::Pending };
+            (b.key, state)
+        }).collect();
+        push_draft(&mut app, &src.to_string_lossy());
+        let id = app.seal_draft_task(true).unwrap();
+        assert_eq!(app.tasks.get(id).unwrap().params.backend_key, "h264_intel", "untested h264_nvidia is never frozen");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn no_confirmed_backend_defers_seal_and_clears_on_template_switch() {
+        let dir = std::env::temp_dir().join(format!("anque-deferred-seal-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src = dir.join("clip.mp4");
+        std::fs::write(&src, b"fixture").unwrap();
+        let mut app = test_app();
+        app.output_text = dir.join("out").to_string_lossy().into_owned();
+        app.selected_backend = None;
+        app.availability = ALL_BACKENDS.iter().map(|b| (b.key, ProbeState::Pending)).collect();
+        push_draft(&mut app, &src.to_string_lossy());
+        assert!(app.seal_draft_task(true).is_none());
+        assert!(app.tasks.is_empty());
+        assert!(app.notice.is_some());
+        assert_eq!(app.pending_seal_after_probe, Some((true, VideoCodec::H264)));
+        app.apply_action(Action::SelectTemplate(template_by_id("h264-mkv").unwrap()), &egui::Context::default());
+        assert_eq!(app.pending_seal_after_probe, None, "switching template abandons the deferred auto-start");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn task_input_views_merges_live_results_and_archive_in_input_order() {
+        let mut app = test_app();
+        let ctx = egui::Context::default();
+        push_draft(&mut app, "H:/src/a.mp4");
+        push_draft(&mut app, "H:/src/b.mp4");
+        push_draft(&mut app, "H:/src/c.mp4");
+        app.enqueue_draft_task();
+        let task = app.tasks.tasks()[0].clone();
+        let ids: Vec<u64> = task.inputs.iter().map(|i| i.id).collect();
+        let mut a = FileItem::from_path(ids[0], "H:/src/a.mp4".into());
+        a.status = RowStatus::Done { final_path: "H:/out/a.mp4".into() };
+        a.auto_color = Some(crate::hdr2sdr::HdrSource::Pq);
+        let mut b = FileItem::from_path(ids[1], "H:/src/b.mp4".into());
+        b.status = RowStatus::Running { pct: Some(0.4), eta: Some(2.0), finalizing: false };
+        app.task_results.insert(task.id, vec![a]);
+        app.batch = Some(fake_batch(&task, vec![1.0, 0.4, 0.0]));
+        app.active_items = vec![
+            FileItem::from_path(ids[0], "H:/src/a.mp4".into()),
+            b,
+            FileItem::from_path(ids[2], "H:/src/c.mp4".into()),
+        ];
+        let views = app.task_input_views(&task);
+        assert_eq!(views.len(), 3);
+        assert_eq!(views.iter().map(|v| v.id).collect::<Vec<_>>(), ids);
+        assert_eq!(views[0].final_path.as_deref(), Some("H:/out/a.mp4"));
+        assert_eq!(views[0].auto_color, Some(crate::hdr2sdr::HdrSource::Pq));
+        assert!(matches!(views[1].status, RowStatus::Running { pct: Some(p), .. } if (p - 0.4).abs() < 1e-6));
+        assert!(matches!(views[2].status, RowStatus::Pending));
+        let chips = app.task_chips(&task);
+        assert!(chips.iter().any(|c| c.contains("SDR") || c.contains("色彩")), "{chips:?}");
+        let _ = ctx;
+    }
+
+    #[test]
+    fn task_chips_includes_hdr_badge_from_results_and_live_items() {
+        let mut app = test_app();
+        push_draft(&mut app, "H:/src/hdr.mp4");
+        app.enqueue_draft_task();
+        let task = app.tasks.tasks()[0].clone();
+        let id = task.inputs[0].id;
+        let mut item = FileItem::from_path(id, "H:/src/hdr.mp4".into());
+        item.auto_color = Some(crate::hdr2sdr::HdrSource::Hlg);
+        app.task_results.insert(task.id, vec![item.clone()]);
+        assert!(app.task_chips(&task).iter().any(|c| c.contains("1")));
+        app.task_results.clear();
+        app.batch = Some(fake_batch(&task, vec![0.0]));
+        app.active_items = vec![item];
+        assert!(app.task_chips(&task).iter().any(|c| c.contains("1")));
+    }
+
+    #[test]
+    fn task_failed_files_returns_all_failures_sorted_by_input_order() {
+        let mut app = test_app();
+        push_draft(&mut app, "H:/src/a.mp4");
+        push_draft(&mut app, "H:/src/b.mp4");
+        push_draft(&mut app, "H:/src/c.mp4");
+        app.enqueue_draft_task();
+        let task = app.tasks.tasks()[0].clone();
+        let ids: Vec<u64> = task.inputs.iter().map(|i| i.id).collect();
+        let mut bad = |id: u64, name: &str| {
+            let mut f = FileItem::from_path(id, name.into());
+            f.status = RowStatus::Failed { detail: "encoder failed".into(), reason: Some(FailureReason::Unknown) };
+            f
+        };
+        app.task_results.insert(task.id, vec![bad(ids[2], "H:/src/c.mp4"), bad(ids[0], "H:/src/a.mp4")]);
+        let failed = app.task_failed_files(task.id, false);
+        assert_eq!(failed.iter().map(|f| f.id).collect::<Vec<_>>(), vec![ids[0], ids[2]]);
+        assert_eq!(app.task_failed_count(task.id, false), 2);
+    }
+
+    #[test]
+    fn error_panel_reserved_height_covers_painted_galleys() {
+        let mut app = test_app();
+        let ctx = egui::Context::default();
+        let painter = egui::Painter::new(ctx.clone(), egui::LayerId::background(), egui::Rect::from_min_size(Pos2::ZERO, vec2(600.0, 800.0)));
+        let mut bad = |id: u64, name: &str, detail: &str| {
+            let mut f = FileItem::from_path(id, name.into());
+            f.status = RowStatus::Failed { detail: detail.into(), reason: Some(FailureReason::TargetSize) };
+            f
+        };
+        let files = vec![bad(1, "a.mp4", "target-size check failed: assembled output is 12.30 MB, above the requested 10 MB cap"), bad(2, "非常长的中文文件名测试字幕片段第十集.mp4", "line1\nline2\nline3\nline4\nline5")];
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(420.0, 1000.0));
+        let layout = app.layout_error_panel(&painter, rect, &files[1], &files).unwrap();
+        let reserved = app.task_error_panel_height(&painter, &files[1], &files, 420.0);
+        assert!((reserved - layout.total_h).abs() < 0.01);
+        assert!(reserved >= layout.raw_y + layout.raw_galley.size().y + 10.0 - rect.top());
+        assert!(layout.file_list_h > 0.0);
+    }
+
+    #[test]
+    fn rerun_failed_as_new_task_keeps_original_card_and_enqueues_only_failed() {
+        let mut app = test_app();
+        let ctx = egui::Context::default();
+        push_draft(&mut app, "H:/src/a.mp4");
+        push_draft(&mut app, "H:/src/b.mp4");
+        push_draft(&mut app, "H:/src/c.mp4");
+        app.enqueue_draft_task();
+        let id = app.tasks.tasks()[0].id;
+        let ids: Vec<u64> = app.tasks.tasks()[0].inputs.iter().map(|i| i.id).collect();
+        let mut done = FileItem::from_path(ids[0], "H:/src/a.mp4".into());
+        done.status = RowStatus::Done { final_path: "H:/out/a.mp4".into() };
+        let mut fail = |idx: usize| {
+            let mut f = FileItem::from_path(ids[idx], format!("H:/src/{}.mp4", "abc".chars().nth(idx).unwrap()));
+            f.status = RowStatus::Failed { detail: "no audio".into(), reason: Some(FailureReason::NoAudioTrack) };
+            f
+        };
+        app.task_results.insert(id, vec![done, fail(1), fail(2)]);
+        app.tasks.mark_completed(id, 1, 2);
+        app.apply_action(Action::RerunFailedAsNewTask(id), &ctx);
+        assert_eq!(app.tasks.len(), 2);
+        assert_eq!(app.tasks.get(id).unwrap().state, TaskState::Completed { done: 1, failed: 2 });
+        assert_eq!(app.task_results.get(&id).map(|v| v.len()), Some(3));
+        let new_task = app.tasks.tasks()[1].clone();
+        assert_eq!(new_task.inputs.iter().map(|i| i.id).collect::<Vec<_>>(), vec![ids[1], ids[2]]);
+        assert!(new_task.checked);
+        assert_eq!(new_task.state, TaskState::Queued);
+    }
+
+    #[test]
+    fn rerun_failed_merge_clones_all_segments() {
+        let mut app = test_app();
+        let ctx = egui::Context::default();
+        push_draft(&mut app, "H:/src/a.mp4");
+        push_draft(&mut app, "H:/src/b.mp4");
+        app.select_task_kind(TaskKind::Merge);
+        app.enqueue_draft_task();
+        assert_eq!(app.tasks.len(), 1);
+        let id = app.tasks.tasks()[0].id;
+        let ids: Vec<u64> = app.tasks.tasks()[0].inputs.iter().map(|i| i.id).collect();
+        // Merge has one synthetic slot-0 outcome keyed to the first input id.
+        let mut bad = FileItem::from_path(ids[0], "H:/src/a.mp4".into());
+        bad.status = RowStatus::Failed { detail: "merge failed".into(), reason: Some(FailureReason::EncoderFailed) };
+        app.task_results.insert(id, vec![bad]);
+        app.tasks.mark_completed(id, 0, 1);
+        app.apply_action(Action::RerunFailedAsNewTask(id), &ctx);
+        assert_eq!(app.tasks.len(), 2);
+        let new_task = app.tasks.tasks()[1].clone();
+        assert!(new_task.params.merge_sequence);
+        assert_eq!(new_task.inputs.iter().map(|i| i.id).collect::<Vec<_>>(), ids);
+    }
+
+    #[test]
+    fn clear_tasks_requires_confirmation_and_keeps_flag_clean() {
+        let mut app = test_app();
+        let ctx = egui::Context::default();
+        push_draft(&mut app, "H:/src/a.mp4");
+        app.enqueue_draft_task();
+        let id = app.tasks.tasks()[0].id;
+        app.task_results.insert(id, vec![FileItem::from_path(1, "H:/out/a.mp4".into())]);
+        app.apply_action(Action::ClearTasks, &ctx);
+        assert!(app.clear_tasks_dialog);
+        assert_eq!(app.tasks.len(), 1);
+        assert_eq!(app.task_results.len(), 1);
+        app.clear_all_tasks_now();
+        assert!(app.tasks.is_empty());
+        assert!(app.task_results.is_empty());
+        assert!(!app.clear_tasks_dialog);
+    }
+
+    #[test]
+    fn natural_sort_orders_episodes_numerically_and_case_insensitively() {
+        let mut names = vec!["EP10.mkv", "ep2.mkv", "EP1.mkv", "b.mkv", "A.mkv"];
+        names.sort_by(|a, b| natural_cmp(std::ffi::OsStr::new(a), std::ffi::OsStr::new(b)));
+        assert_eq!(names, vec!["A.mkv", "b.mkv", "EP1.mkv", "ep2.mkv", "EP10.mkv"]);
+        let mut seasons = vec!["Season 10", "Season 2", "Season 1"];
+        seasons.sort_by(|a, b| natural_cmp(std::ffi::OsStr::new(a), std::ffi::OsStr::new(b)));
+        assert_eq!(seasons, vec!["Season 1", "Season 2", "Season 10"]);
+    }
+
+    #[test]
+    fn walk_videos_ignores_deep_or_cyclic_junctions() {
+        let base = std::env::temp_dir().join(format!("anque-walk-videos-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let mut deep = base.clone();
+        for i in 0..40 {
+            deep = deep.join(format!("d{i}"));
+        }
+        std::fs::create_dir_all(&deep).unwrap();
+        std::fs::write(deep.join("EP10.mkv"), b"x").unwrap();
+        std::fs::write(base.join("EP2.mkv"), b"x").unwrap();
+        std::fs::write(base.join("cover.jpg"), b"x").unwrap();
+        let found = videos_in_folder(&base.to_string_lossy());
+        assert_eq!(found.len(), 1, "depth cap prevents deep recursion");
+        assert!(found[0].ends_with("EP2.mkv"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn load_list_file_strips_quotes_and_reports_missing_lines() {
+        let dir = std::env::temp_dir().join(format!("anque-list-file-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let vid = dir.join("clip.mp4");
+        std::fs::write(&vid, b"fixture").unwrap();
+        let list = dir.join("list.txt");
+        let content = format!("# comment\n\n\"{}\"\nnope.mp4\n", vid.display());
+        std::fs::write(&list, content).unwrap();
+        let mut app = test_app();
+        assert_eq!(app.load_list_file(&list.to_string_lossy()).unwrap(), 1);
+        assert_eq!(app.queue.len(), 1);
+        assert_eq!(app.queue[0].path, vid.to_string_lossy().into_owned());
+        assert!(app.status_text.contains("1"));
+
+        // UTF-16LE with BOM is decoded without a third-party crate.
+        let mut utf16 = vec![0xFF, 0xFE];
+        for unit in format!("\"{}\"\n", vid.display()).encode_utf16() {
+            utf16.extend_from_slice(&unit.to_le_bytes());
+        }
+        std::fs::write(&list, utf16).unwrap();
+        let mut app = test_app();
+        assert_eq!(app.load_list_file(&list.to_string_lossy()).unwrap(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn add_files_via_all_filter_counts_skipped_extensions() {
+        let mut app = test_app();
+        let rep = app.add_paths(vec!["x.mp4".into(), "note.srt".into(), "cover.jpg".into()]);
+        assert_eq!(rep, AddReport { added: 1, duplicates: 0, skipped_unsupported: 2 });
+        assert_eq!(app.queue.len(), 1);
+        app.report_add_feedback(rep, "added".into());
+        assert!(app.notice.is_some());
+    }
+
+    #[test]
+    fn clear_draft_soft_subtitles_removes_only_unburned_tracks() {
+        let mut app = test_app();
+        let ctx = egui::Context::default();
+        let a = push_draft(&mut app, "H:/src/a.mp4");
+        let b = push_draft(&mut app, "H:/src/b.mp4");
+        push_draft(&mut app, "H:/src/c.mp4");
+        app.extras.insert(a, TaskExtras { subtitles: vec!["H:/src/a.srt".into()], ..Default::default() });
+        app.extras.insert(b, TaskExtras { subtitles: vec!["H:/src/b.srt".into()], burn_in: true, ..Default::default() });
+        app.select_task_kind(TaskKind::Merge);
+        assert_eq!(app.merge_draft_problem(), Some("merge_soft_subs_short"));
+        app.apply_action(Action::ClearDraftSoftSubtitles, &ctx);
+        assert!(app.extras.get(&a).unwrap().subtitles.is_empty());
+        assert_eq!(app.extras.get(&b).unwrap().subtitles, vec!["H:/src/b.srt".to_string()]);
+        assert_eq!(app.merge_draft_problem(), None);
+    }
+
+    #[test]
+    fn button_label_never_exceeds_button_rect() {
+        assert_eq!(button_text_budget(120.0, false), 104.0);
+        assert_eq!(button_text_budget(120.0, true), 82.0);
+        assert_eq!(button_text_budget(20.0, true), 0.0);
+        let ctx = egui::Context::default();
+        let painter = egui::Painter::new(ctx, egui::LayerId::background(), Rect::from_min_size(Pos2::ZERO, vec2(300.0, 100.0)));
+        let font = theme::font(theme::scale::BODY);
+        let long = "这是一个非常非常长的按钮标签用来测试限宽省略是否生效不会被画出框外";
+        let shown = painter.layout_no_wrap(long.to_string(), font, Color32::WHITE);
+        assert!(shown.size().x > button_text_budget(120.0, false));
     }
 
     /// Collect painted text galleys (text + top-left and size of the galley

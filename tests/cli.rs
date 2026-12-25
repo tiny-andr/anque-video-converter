@@ -225,6 +225,31 @@ fn quiet_human_renderer_suppresses_progress_but_keeps_failures() {
 }
 
 #[test]
+fn human_renderer_localizes_labels_for_zh_and_ja_and_keeps_failed_visible_in_quiet() {
+    use anque_video_converter::cli::render::Renderer;
+    use anque_video_converter::i18n::Lang;
+
+    for (lang, failed_label, hint_label) in [(Lang::Zh, "失败", "建议"), (Lang::Ja, "失敗", "対処")] {
+        let mut r = Renderer::new(false, true, true).with_lang(lang);
+        let mut out = Vec::new();
+        let mut err = Vec::new();
+        r.handle_event(&serde_json::json!({"type":"file_finished","file_id":1,"outcome":"failed","error":{"human":"原因","suggestion":"建议"}}), &mut out, &mut err);
+        let text = String::from_utf8(err).unwrap();
+        assert!(text.contains(failed_label), "{lang:?}: {text}");
+        assert!(text.contains(hint_label), "{lang:?}: {text}");
+        assert!(!text.contains("next: fix"), "{lang:?}: {text}");
+    }
+    // JSON mode stays byte-for-byte contract-safe even with a language set.
+    let mut r = Renderer::new(true, false, true).with_lang(Lang::Zh);
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    r.handle_event(&serde_json::json!({"type":"log","text":"plain"}), &mut out, &mut err);
+    let line = String::from_utf8(out).unwrap();
+    assert!(serde_json::from_str::<serde_json::Value>(line.trim()).is_ok());
+    assert!(err.is_empty());
+}
+
+#[test]
 fn help_language_flag_is_not_mistaken_for_a_topic_and_all_three_languages_work() {
     use anque_video_converter::cli::help_text;
     use anque_video_converter::i18n::Lang;

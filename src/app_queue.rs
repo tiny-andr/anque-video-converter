@@ -3,6 +3,33 @@
 /// Compact two-line task card height (badge/name line + parameter summary).
 const TASK_CARD_H: f32 = 56.0;
 
+/// One row of a task's expandable per-file detail drawer.
+#[derive(Clone, Debug)]
+struct TaskInputView {
+    id: ItemId,
+    name: String,
+    status: RowStatus,
+    final_path: Option<String>,
+    auto_color: Option<crate::hdr2sdr::HdrSource>,
+}
+
+/// Shared measured geometry for the inline error panel.
+struct ErrorPanelLayout {
+    x: f32,
+    w: f32,
+    file_list_top: f32,
+    file_list_h: f32,
+    path_y: f32,
+    human_y: f32,
+    human_galley: std::sync::Arc<egui::Galley>,
+    suggestion_y: f32,
+    suggestion_galley: std::sync::Arc<egui::Galley>,
+    raw_label_y: f32,
+    raw_y: f32,
+    raw_galley: std::sync::Arc<egui::Galley>,
+    total_h: f32,
+}
+
 /// Section chrome for the two-zone workspace column.
 const STEP1_ROW_H: f32 = 30.0;
 const SECTION_HEADER_H: f32 = 32.0;
@@ -38,13 +65,24 @@ fn draft_chip_top(row_top: f32, row_h: f32, chip_h: f32) -> f32 {
     row_top + (row_h - chip_h) / 2.0
 }
 
+impl ConverterApp {
+    /// Single source of truth for modal input blocking: egui's `ui.disable()`
+    /// stops pointer clicks, but raw `ctx.input(|i| i.key_pressed(...))` in
+    /// the list views bypasses it. Every modal bool must be listed here.
+    fn modal_blocks_list_shortcuts(&self) -> bool {
+        self.trim_dialog.is_some()
+            || self.subtitle_dialog.is_some()
+            || self.close_dialog
+            || self.discard_edit_dialog
+            || self.confirm_rerun_dialog
+            || self.clear_tasks_dialog
+            || self.settings_dialog
+            || self.is_updating()
+    }
+}
+
 fn had_modal_overlay(app: &ConverterApp) -> bool {
-    app.trim_dialog.is_some()
-        || app.subtitle_dialog.is_some()
-        || app.close_dialog
-        || app.discard_edit_dialog
-        || app.settings_dialog
-        || app.is_updating()
+    app.modal_blocks_list_shortcuts()
 }
 
 /// Width available to a draft row's name and path. The old completed-ledger
@@ -262,9 +300,75 @@ impl ConverterApp {
         }
     }
 
+    /// Unified per-file view of a sealed task: input order from the snapshot,
+    /// live status from the active batch, archived status from `task_results`.
+    fn task_input_views(&self, task: &Task) -> Vec<TaskInputView> {
+        let batch_for_task = self.batch.as_ref().map(|b| b.task_id == task.id).unwrap_or(false);
+        let live: HashMap<ItemId, &FileItem> = if batch_for_task {
+            self.active_items.iter().map(|f| (f.id, f)).collect()
+        } else {
+            HashMap::new()
+        };
+        let stored: HashMap<ItemId, &FileItem> = self
+            .task_results
+            .get(&task.id)
+            .map(|files| files.iter().map(|f| (f.id, f)).collect())
+            .unwrap_or_default();
+        let first_id = task.inputs.first().map(|i| i.id).unwrap_or(0);
+        if task.params.merge_sequence {
+            // A merge is one atomic deliverable: never present segment-level
+            // "done" rows or paths that were never published on their own.
+            let item = live.get(&first_id).or_else(|| stored.get(&first_id)).or_else(|| live.values().next()).or_else(|| stored.values().next());
+            let status = item.map(|f| f.status.clone()).unwrap_or(RowStatus::Pending);
+            let final_path = match &status {
+                RowStatus::Done { final_path } if !final_path.is_empty() => Some(final_path.clone()),
+                _ => None,
+            };
+            let name = task
+                .inputs
+                .first()
+                .map(|i| Path::new(&i.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| i.path.clone()))
+                .unwrap_or_default();
+            return vec![TaskInputView { id: first_id, name, status, final_path, auto_color: item.and_then(|f| f.auto_color) }];
+        }
+        task.inputs
+            .iter()
+            .map(|input| {
+                let item = live.get(&input.id).filter(|f| !matches!(f.status, RowStatus::Pending))
+                    .or_else(|| stored.get(&input.id).filter(|f| !matches!(f.status, RowStatus::Pending)))
+                    .or_else(|| live.get(&input.id))
+                    .or_else(|| stored.get(&input.id));
+                let status = item.map(|f| f.status.clone()).unwrap_or(RowStatus::Pending);
+                let final_path = match &status {
+                    RowStatus::Done { final_path } if !final_path.is_empty() => Some(final_path.clone()),
+                    _ => None,
+                };
+                TaskInputView {
+                    id: input.id,
+                    name: Path::new(&input.path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| input.path.clone()),
+                    status,
+                    final_path,
+                    auto_color: item.and_then(|f| f.auto_color),
+                }
+            })
+            .collect()
+    }
+
+    /// Height of the expandable per-file detail drawer (header, summary and
+    /// one 34 px row per deliverable). The outer task scroll area owns the
+    /// vertical scrollbar, so no nested scroll view is created here.
+    fn task_files_drawer_height(&self, task: &Task) -> f32 {
+        let views = self.task_input_views(task);
+        26.0 + views.len() as f32 * 34.0 + if task.params.merge_sequence { 18.0 } else { 0.0 }
+    }
+
     fn task_chips(&self, task: &Task) -> Vec<String> {
         let lang = self.lang;
         let mut chips = Vec::new();
+        let color_count = self.task_input_views(task).iter().filter(|v| v.auto_color.is_some()).count();
+        if color_count > 0 {
+            chips.push(tf(lang, "task_chip_color_adapted", &[("n", &color_count.to_string())]));
+        }
         if task.params.loudness && !task.params.remux_only {
             chips.push(tr(lang, "task_chip_loudness").to_string());
         }
@@ -313,116 +417,257 @@ impl ConverterApp {
         }
     }
 
-    /// The first failed file of a task, whether its task is still running or
-    /// already finished/interrupted in place. Stored outcomes cover completed
-    /// tasks; the live batch covers failures reported so far for the current
-    /// run. Healthy queued tasks have no error to show.
-    fn task_failed_file(&self, task_id: u64) -> Option<FileItem> {
+    /// All failed files of a task in snapshot order, combining stored outcomes
+    /// and live failures of the running batch without duplicates.
+    fn task_failed_files(&self, task_id: u64, is_running: bool) -> Vec<FileItem> {
+        let mut by_id: HashMap<ItemId, FileItem> = HashMap::new();
         if let Some(stored) = self.task_results.get(&task_id) {
-            if let Some(failed) = stored.iter().find(|f| matches!(f.status, RowStatus::Failed { .. })) {
-                return Some(failed.clone());
+            for f in stored {
+                if matches!(f.status, RowStatus::Failed { .. }) {
+                    by_id.insert(f.id, f.clone());
+                }
             }
         }
-        let active_for_task = self.batch.as_ref().map(|b| b.task_id == task_id).unwrap_or(false)
+        let active_for_task = (is_running && self.batch.as_ref().map(|b| b.task_id == task_id).unwrap_or(false))
             || self.tasks.get(task_id).map(|t| matches!(t.state, TaskState::Running)).unwrap_or(false);
-        if !active_for_task {
-            return None;
+        if active_for_task {
+            for f in &self.active_items {
+                if matches!(f.status, RowStatus::Failed { .. }) {
+                    by_id.insert(f.id, f.clone());
+                }
+            }
         }
-        self.active_items.iter().find(|f| matches!(f.status, RowStatus::Failed { .. })).cloned()
+        let Some(task) = self.tasks.get(task_id) else { return by_id.into_values().collect() };
+        let order: HashMap<ItemId, usize> = task.inputs.iter().enumerate().map(|(i, input)| (input.id, i)).collect();
+        let mut out: Vec<FileItem> = by_id.into_values().collect();
+        out.sort_by_key(|f| order.get(&f.id).copied().unwrap_or(usize::MAX));
+        out
+    }
+
+    /// The first failed file of a task, whether its task is still running or
+    /// already finished/interrupted in place. Healthy queued tasks have none.
+    fn task_failed_file(&self, task_id: u64) -> Option<FileItem> {
+        let running = self.tasks.get(task_id).map(|t| matches!(t.state, TaskState::Running)).unwrap_or(false);
+        self.task_failed_files(task_id, running).into_iter().next()
     }
 
     /// Number of failed files owned by a task: stored outcomes from earlier
     /// portions plus live failures of the running batch for that same task.
     fn task_failed_count(&self, task_id: u64, is_running: bool) -> usize {
-        let stored = self
-            .task_results
-            .get(&task_id)
-            .map(|files| files.iter().filter(|f| matches!(f.status, RowStatus::Failed { .. })).count())
-            .unwrap_or(0);
-        let live = if is_running && self.batch.as_ref().map(|b| b.task_id == task_id).unwrap_or(false) {
-            self.active_items.iter().filter(|f| matches!(f.status, RowStatus::Failed { .. })).count()
-        } else {
-            0
-        };
-        stored + live
+        self.task_failed_files(task_id, is_running).len()
     }
 
-    fn task_error_panel_height(&self, painter: &egui::Painter, file: &FileItem, width: f32) -> f32 {
-        let Some(report) = Self::task_error_report(file) else { return 0.0 };
-        let inner_w = (width - 24.0).max(60.0);
-        // Same helper and leading as draw_task_error_panel so the reserved
-        // height always matches the rows actually painted below.
-        let human = theme::layout_wrapped(
+    /// One shared measurement for both the reserved trough height and the
+    /// painted error panel. Keeping every galley here makes drift impossible.
+    fn layout_error_panel(
+        &self,
+        painter: &egui::Painter,
+        rect: Rect,
+        file: &FileItem,
+        failed_files: &[FileItem],
+    ) -> Option<ErrorPanelLayout> {
+        let report = Self::task_error_report(file)?;
+        let lang = self.lang;
+        let x = rect.left() + 12.0;
+        let w = (rect.width() - 24.0).max(60.0);
+        let mut y = rect.top() + 8.0;
+        let file_list_h = if failed_files.len() > 1 { failed_files.len() as f32 * 18.0 + 6.0 } else { 0.0 };
+        y += file_list_h;
+        if file_list_h > 0.0 {
+            y += 2.0;
+        }
+        let path_y = y;
+        y += 16.0;
+        y += 18.0; // "Reason" label line
+        let human_galley = theme::layout_wrapped(
             painter,
-            tr(self.lang, report.reason.human_key()),
+            tr(lang, report.reason.human_key()),
             theme::font_semibold(theme::scale::BODY),
             Color32::WHITE,
-            inner_w,
+            w,
             theme::scale::LINE_BODY,
-        )
-        .size()
-        .y;
-        let suggestion = theme::layout_wrapped(
+        );
+        let human_y = y;
+        y += human_galley.size().y + 4.0;
+        let suggestion_galley = theme::layout_wrapped(
             painter,
-            format!("• {}", tr(self.lang, report.reason.suggestion_key())),
+            format!("• {}", tr(lang, report.reason.suggestion_key())),
             theme::font(theme::scale::CAPTION),
             Color32::WHITE,
-            inner_w,
+            w,
             theme::scale::LINE_CAPTION,
-        )
-        .size()
-        .y;
-        let raw = theme::layout_wrapped(
+        );
+        let suggestion_y = y;
+        y += suggestion_galley.size().y + 8.0;
+        let raw_label_y = y;
+        y += 20.0;
+        let raw_galley = theme::layout_wrapped(
             painter,
             report.raw.clone(),
             theme::font_mono(theme::scale::CAPTION),
             Color32::WHITE,
-            inner_w,
+            w,
             theme::scale::LINE_CODE,
-        )
-        .size()
-        .y;
-        76.0 + human + suggestion + raw
+        );
+        let raw_y = y;
+        y += raw_galley.size().y + 18.0;
+        Some(ErrorPanelLayout {
+            x,
+            w,
+            file_list_top: rect.top() + 8.0,
+            file_list_h,
+            path_y,
+            human_y,
+            human_galley,
+            suggestion_y,
+            suggestion_galley,
+            raw_label_y,
+            raw_y,
+            raw_galley,
+            total_h: y - rect.top(),
+        })
     }
 
-    fn draw_task_error_panel(&self, ui: &mut Ui, rect: Rect, clip: Rect, file: &FileItem, actions: &mut Vec<Action>) {
+    fn task_error_panel_height(&self, painter: &egui::Painter, file: &FileItem, failed_files: &[FileItem], width: f32) -> f32 {
+        let rect = Rect::from_min_size(Pos2::ZERO, vec2(width, 1000.0));
+        self.layout_error_panel(painter, rect, file, failed_files).map(|l| l.total_h).unwrap_or(0.0)
+    }
+
+    fn draw_task_error_panel(
+        &self,
+        ui: &mut Ui,
+        rect: Rect,
+        clip: Rect,
+        task_id: u64,
+        file: &FileItem,
+        failed_files: &[FileItem],
+        actions: &mut Vec<Action>,
+    ) {
         let p = self.pal.clone();
         let lang = self.lang;
         let painter = ui.painter().with_clip_rect(clip.intersect(ui.clip_rect()));
         painter.rect_filled(rect, CornerRadius::same(8), p.danger_tint);
         painter.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, with_alpha(p.danger_border, 0.75)), StrokeKind::Inside);
+        let Some(layout) = self.layout_error_panel(&painter, rect, file, failed_files) else { return };
         let Some(report) = Self::task_error_report(file) else { return };
-        let x = rect.left() + 12.0;
-        let w = rect.width() - 24.0;
-        let mut y = rect.top() + 8.0;
-        let reason_font = theme::font_semibold(theme::scale::BODY);
-        let body_font = theme::font(theme::scale::CAPTION);
-        let raw_font = theme::font_mono(theme::scale::CAPTION);
-        painter.text(pos2(x, y + 8.0), Align2::LEFT_CENTER, tr(lang, "err_reason_label"), theme::font(theme::scale::MICRO), p.danger);
-        let human = tr(lang, report.reason.human_key());
-        let suggestion = tr(lang, report.reason.suggestion_key());
-        y += 18.0;
-        let g = theme::layout_wrapped(&painter, human, reason_font, p.text, w, theme::scale::LINE_BODY);
-        painter.galley(pos2(x, y), g.clone(), p.text);
-        y += g.size().y + 4.0;
-        let g = theme::layout_wrapped(&painter, format!("• {suggestion}"), body_font, p.muted, w, theme::scale::LINE_CAPTION);
-        painter.galley(pos2(x, y), g.clone(), p.muted);
-        y += g.size().y + 8.0;
-        painter.text(pos2(x, y + 8.0), Align2::LEFT_CENTER, tr(lang, "err_raw_label"), theme::font(theme::scale::MICRO), p.danger);
+        let x = layout.x;
+        let w = layout.w;
+
+        // All failed filenames are visible at once; click one to read its
+        // exact reason and suggestion without guessing which failed.
+        if layout.file_list_h > 0.0 {
+            let mut ly = layout.file_list_top;
+            for failed in failed_files {
+                let row = Rect::from_min_size(pos2(x, ly), vec2(w, 18.0));
+                let selected = failed.id == file.id;
+                if selected {
+                    painter.rect_filled(row, CornerRadius::same(4), with_alpha(p.danger, 0.16));
+                }
+                let resp = ui.interact(row, Id::new(("err_file_pick", failed.id)), Sense::click());
+                if resp.hovered() && !selected {
+                    painter.rect_filled(row, CornerRadius::same(4), p.row_hover);
+                }
+                let name_font = theme::font(theme::scale::CAPTION);
+                let shown = self.elide(&painter, &failed.name, &name_font, w - 16.0);
+                painter.text(pos2(x + 6.0, ly + 9.0), Align2::LEFT_CENTER, shown, name_font, if selected { p.danger } else { p.muted });
+                if resp.clicked() {
+                    actions.push(Action::SelectFailedInput(failed.id));
+                }
+                ly += 18.0;
+            }
+        }
+        let path_font = theme::font(theme::scale::MICRO);
+        let shown_path = self.elide(&painter, &file.path, &path_font, w);
+        painter.text(pos2(x, layout.path_y + 8.0), Align2::LEFT_CENTER, shown_path, path_font, p.faint);
+        painter.text(pos2(x, layout.raw_label_y - 10.0), Align2::LEFT_CENTER, tr(lang, "err_reason_label"), theme::font(theme::scale::MICRO), p.danger);
+        painter.galley(pos2(x, layout.human_y), layout.human_galley.clone(), p.text);
+        painter.galley(pos2(x, layout.suggestion_y), layout.suggestion_galley.clone(), p.muted);
+        painter.text(pos2(x, layout.raw_label_y + 8.0), Align2::LEFT_CENTER, tr(lang, "err_raw_label"), theme::font(theme::scale::MICRO), p.danger);
         let copy_label = tr(lang, "btn_copy_raw");
         let cf = theme::font(theme::scale::MICRO);
         let cw = self.measure_button(ui, copy_label, Some(Icon::Copy), cf.clone(), 9.0);
-        let crect = Rect::from_min_size(pos2(rect.right() - 12.0 - cw, y - 2.0), vec2(cw, 22.0));
+        let crect = Rect::from_min_size(pos2(rect.right() - 12.0 - cw, layout.raw_label_y - 2.0), vec2(cw, 22.0));
         if self.button(ui, crect, Id::new(("btn_copy_raw", file.id)), copy_label, Some(Icon::Copy), BtnKind::Ghost, true, cf, 6).1 {
             actions.push(Action::CopyPath(report.raw.clone()));
         }
-        y += 20.0;
-        let raw_galley = theme::layout_wrapped(&painter, report.raw.clone(), raw_font, p.danger, w, theme::scale::LINE_CODE);
-        let raw_h = raw_galley.size().y;
-        let raw_rect = Rect::from_min_size(pos2(x, y), vec2(w, raw_h + 10.0));
+        // Rerun failed files as a fresh task right where the user reads the
+        // explanation; the original card and its outcomes stay intact.
+        let rerun_label = tr(lang, "menu_rerun_failed_new");
+        let rf = theme::font(theme::scale::MICRO);
+        let rw = self.measure_button(ui, rerun_label, None, rf.clone(), 9.0);
+        let rrect = Rect::from_min_size(pos2(crect.left() - 8.0 - rw, layout.raw_label_y - 2.0), vec2(rw, 22.0));
+        let busy = self.is_busy() || self.editing.is_some();
+        if self.button(ui, rrect, Id::new(("btn_rerun_failed", task_id)), rerun_label, None, BtnKind::Secondary, !busy, rf, 6).1 && !busy {
+            actions.push(Action::RerunFailedAsNewTask(task_id));
+        }
+        let raw_rect = Rect::from_min_size(pos2(x, layout.raw_y), vec2(w, layout.raw_galley.size().y + 10.0));
         painter.rect_filled(raw_rect, CornerRadius::same(6), p.well);
         painter.rect_stroke(raw_rect, CornerRadius::same(6), Stroke::new(1.0, p.line), StrokeKind::Inside);
-        painter.galley(pos2(raw_rect.left() + 8.0, raw_rect.top() + 5.0), raw_galley, p.danger);
+        painter.galley(pos2(raw_rect.left() + 8.0, raw_rect.top() + 5.0), layout.raw_galley, p.danger);
+    }
+
+    /// Per-file progress, filename and published output path for one task,
+    /// drawn inline inside the outer scroll area (no nested scroll view).
+    fn draw_task_files_drawer(&self, ui: &mut Ui, rect: Rect, clip: Rect, task: &Task, actions: &mut Vec<Action>) {
+        let p = self.pal.clone();
+        let lang = self.lang;
+        let painter = ui.painter().with_clip_rect(clip.intersect(ui.clip_rect()));
+        painter.rect_filled(rect, CornerRadius::same(8), p.well);
+        painter.rect_stroke(rect, CornerRadius::same(8), Stroke::new(1.0, p.line), StrokeKind::Inside);
+        let views = self.task_input_views(task);
+        let done = views.iter().filter(|v| matches!(v.status, RowStatus::Done { .. })).count();
+        let failed = views.iter().filter(|v| matches!(v.status, RowStatus::Failed { .. })).count();
+        let x = rect.left() + 12.0;
+        let w = rect.width() - 24.0;
+        let summary = tf(lang, "task_files_summary", &[("done", &done.to_string()), ("failed", &failed.to_string()), ("total", &views.len().to_string())]);
+        painter.text(pos2(x, rect.top() + 13.0), Align2::LEFT_CENTER, summary, theme::font(theme::scale::CAPTION), p.muted);
+        let mut y = rect.top() + 26.0;
+        if task.params.merge_sequence {
+            let note = tf(lang, "task_merge_files_note", &[("n", &task.inputs.len().to_string())]);
+            let nf = theme::font(theme::scale::MICRO);
+            painter.text(pos2(x, y + 9.0), Align2::LEFT_CENTER, self.elide(&painter, &note, &nf, w), nf, p.faint);
+            y += 18.0;
+        }
+        let name_font = theme::font(theme::scale::CAPTION);
+        let status_font = theme::font(theme::scale::CAPTION);
+        let locate_font = theme::font(theme::scale::MICRO);
+        let locate_w = self.measure_button(ui, tr(lang, "btn_locate"), None, locate_font.clone(), 6.0);
+        let status_w = 96.0f32;
+        for view in &views {
+            let row = Rect::from_min_size(pos2(x, y), vec2(w, 34.0));
+            let (dot_col, status_text, status_col) = match &view.status {
+                RowStatus::Pending => (p.muted, tr(lang, "row_waiting").to_string(), p.faint),
+                RowStatus::Running { pct, finalizing, .. } => {
+                    let label = if *finalizing { tr(lang, "row_finalizing_short").to_string() } else { format!("{:.0}%", pct.unwrap_or(0.0) * 100.0) };
+                    (p.accent, label, p.accent_text)
+                }
+                RowStatus::Done { .. } => (p.success, tr(lang, "task_status_done").to_string(), p.success),
+                RowStatus::Failed { .. } => (p.danger, tr(lang, "task_status_failed").to_string(), p.danger),
+            };
+            let row_clickable = matches!(view.status, RowStatus::Failed { .. });
+            let resp = ui.interact(row, Id::new(("task_file_row", task.id, view.id)), if row_clickable { Sense::click() } else { Sense::hover() });
+            if row_clickable {
+                if resp.hovered() {
+                    painter.rect_filled(row, CornerRadius::same(6), p.row_hover);
+                }
+                if resp.clicked() {
+                    actions.push(Action::SelectFailedInput(view.id));
+                    actions.push(Action::ToggleTaskError(task.id));
+                }
+            }
+            painter.circle_filled(pos2(row.left() + 7.0, row.center().y), 3.5, dot_col);
+            let shown = self.elide(&painter, &view.name, &name_font, w - 22.0 - status_w - locate_w - 12.0);
+            painter.text(pos2(row.left() + 18.0, row.center().y), Align2::LEFT_CENTER, shown, name_font.clone(), p.text);
+            let status_right = row.right() - if view.final_path.is_some() { locate_w + 8.0 } else { 4.0 };
+            painter.text(pos2(status_right, row.center().y), Align2::RIGHT_CENTER, &status_text, status_font.clone(), status_col);
+            if let Some(final_path) = &view.final_path {
+                let loc_rect = Rect::from_min_size(pos2(row.right() - locate_w, row.center().y - 11.0), vec2(locate_w, 22.0));
+                if self.button(ui, loc_rect, Id::new(("task_locate", view.id)), tr(lang, "btn_locate"), None, BtnKind::Ghost, true, locate_font.clone(), 5).1 {
+                    actions.push(Action::RevealOutputPath(final_path.clone()));
+                }
+            }
+            y += 34.0;
+        }
     }
 
     fn draw_queue(&mut self, ui: &mut Ui, ctx: &egui::Context, area: Rect, drop_hover: bool, time: f32, actions: &mut Vec<Action>) {
@@ -745,9 +990,12 @@ impl ConverterApp {
             if cr.hovered() {
                 painter.circle_filled(close_rect.center(), 11.0, with_alpha(p.text, 0.08));
             }
+            if cr.has_focus() {
+                painter.rect_stroke(close_rect.expand(1.5), CornerRadius::same(6), Stroke::new(1.5, p.accent), StrokeKind::Inside);
+            }
             icons::close(&painter, Rect::from_center_size(close_rect.center(), Vec2::splat(11.0)), if cr.hovered() { p.text } else { p.muted }, 1.5);
             let cr = cr.on_hover_text(tr(lang, "dismiss"));
-            if cr.clicked() {
+            if clicked_or_key(ui, &cr, true) {
                 actions.push(Action::DismissNotice);
             }
             y += banner_h + 10.0;
@@ -769,9 +1017,16 @@ impl ConverterApp {
         if !tasks_snapshot.is_empty() {
             let error_w = (w - 2.0 - 36.0).max(80.0);
             for task in &tasks_snapshot {
-                let failed = self.task_failed_file(task.id);
-                let target = if self.task_error_open == Some(task.id) && failed.is_some() { 1.0 } else { 0.0 };
-                let full = failed.as_ref().map(|f| self.task_error_panel_height(&painter, f, error_w)).unwrap_or(0.0);
+                let files_open = self.task_files_open == Some(task.id);
+                let error_open = self.task_error_open == Some(task.id);
+                let failed_files = self.task_failed_files(task.id, false);
+                let selected_failed = if error_open {
+                    failed_files.iter().find(|f| Some(f.id) == self.selected_failed_input).or_else(|| failed_files.first())
+                } else {
+                    None
+                };
+                let target = if error_open && selected_failed.is_some() { 1.0 } else { 0.0 };
+                let full = selected_failed.map(|f| self.task_error_panel_height(&painter, f, &failed_files, error_w)).unwrap_or(0.0);
                 let mut p = *self.error_reveal.entry(task.id).or_insert(target);
                 if full > 0.0 || p > 0.0 {
                     let k = 1.0 - (-self.frame_dt.clamp(0.0, 0.1) * 16.0).exp();
@@ -783,6 +1038,26 @@ impl ConverterApp {
                 }
                 if p > 0.001 {
                     expanded_error_h += 6.0 + full * p.clamp(0.0, 1.0);
+                }
+                // Per-file detail drawer is mutually exclusive with the error
+                // panel, so both share the same trough expansion budget.
+                let files_target = if files_open { 1.0 } else { 0.0 };
+                let files_full = if files_open || self.task_files_reveal.get(&task.id).copied().unwrap_or(0.0) > 0.001 {
+                    self.task_files_drawer_height(task)
+                } else {
+                    0.0
+                };
+                let mut fp = *self.task_files_reveal.entry(task.id).or_insert(files_target);
+                if files_full > 0.0 || fp > 0.0 {
+                    let k = 1.0 - (-self.frame_dt.clamp(0.0, 0.1) * 16.0).exp();
+                    fp += (files_target - fp) * k;
+                    if (files_target - fp).abs() < 0.004 {
+                        fp = files_target;
+                    }
+                    self.task_files_reveal.insert(task.id, fp);
+                }
+                if fp > 0.001 {
+                    expanded_error_h += 6.0 + files_full * fp.clamp(0.0, 1.0);
                 }
             }
         }
@@ -849,7 +1124,10 @@ impl ConverterApp {
         } else if any_checked {
             painter.hline(egui::Rangef::new(cb.left() + 4.0, cb.right() - 4.0), cb.center().y, Stroke::new(1.6, p.accent_text));
         }
-        if master.clicked() && !busy && active_total > 0 {
+        if master.has_focus() && !busy && active_total > 0 {
+            painter.rect_stroke(cb.expand(2.0), CornerRadius::same(6), Stroke::new(1.5, p.accent), StrokeKind::Inside);
+        }
+        if clicked_or_key(ui, &master, !busy && active_total > 0) {
             actions.push(Action::SetAllTasksChecked(!all_checked));
         }
         let stats = tf(
@@ -867,7 +1145,7 @@ impl ConverterApp {
             let crect = Rect::from_min_size(pos2(rx - cw, tasks_header_mid - 13.0), vec2(cw, 26.0));
             rx -= cw + 6.0;
             let (cr, cc) = self.button(ui, crect, Id::new("btn_clear_tasks"), clear_label, Some(Icon::Trash), BtnKind::Ghost, !busy, btn_font.clone(), 7);
-            let _ = cr.on_hover_text(tr(lang, "task_locked_tip"));
+            let _ = cr.on_hover_text(if busy { tr(lang, "task_locked_tip") } else { tr(lang, "clear_tasks_tip") });
             if cc {
                 actions.push(Action::ClearTasks);
             }
@@ -891,7 +1169,7 @@ impl ConverterApp {
             let inv_rect = Rect::from_min_size(pos2(stats_rect.right() + 10.0, tasks_header_mid - 11.0), vec2(inv_w, 22.0));
             if inv_rect.right() <= sx - 14.0 {
                 let (ir, ic) = self.button(ui, inv_rect, Id::new("btn_invert_tasks"), inv_label, None, BtnKind::Ghost, !busy, inv_font, 7);
-                let _ = ir.on_hover_text(tr(lang, "task_locked_tip"));
+                let _ = ir.on_hover_text(if busy { tr(lang, "task_locked_tip") } else { tr(lang, "invert_tasks_tip") });
                 if ic && !busy {
                     actions.push(Action::InvertTasksChecked);
                 }
@@ -913,10 +1191,16 @@ impl ConverterApp {
         icons::minus(&painter, Rect::from_center_size(minus_r.center(), Vec2::splat(11.0)), if can_minus { if mr.hovered() { p.accent_text } else { p.text } } else { p.disabled }, 1.6);
         icons::plus(&painter, Rect::from_center_size(plus_r.center(), Vec2::splat(11.0)), if can_plus { if pr.hovered() { p.accent_text } else { p.text } } else { p.disabled }, 1.6);
         painter.text(stepper.center(), Align2::CENTER_CENTER, self.concurrency.to_string(), theme::font(theme::scale::BODY), if can_conc { p.text } else { p.muted });
-        if mr.clicked() && can_minus {
+        if mr.has_focus() && can_minus {
+            painter.rect_stroke(minus_r.expand(1.0), CornerRadius::same(7), Stroke::new(1.5, p.accent), StrokeKind::Inside);
+        }
+        if pr.has_focus() && can_plus {
+            painter.rect_stroke(plus_r.expand(1.0), CornerRadius::same(7), Stroke::new(1.5, p.accent), StrokeKind::Inside);
+        }
+        if clicked_or_key(ui, &mr, can_minus) {
             actions.push(Action::StepConcurrency(-1));
         }
-        if pr.clicked() && can_plus {
+        if clicked_or_key(ui, &pr, can_plus) {
             actions.push(Action::StepConcurrency(1));
         }
         if !unit.is_empty() {
@@ -949,9 +1233,10 @@ impl ConverterApp {
         let lang = self.lang;
         let inner = list_rect.shrink2(vec2(1.0, 2.0));
         let inner_w = inner.width();
-        let input_allowed = self.trim_dialog.is_none() && self.subtitle_dialog.is_none() && !self.close_dialog && !self.is_updating() && !self.discard_edit_dialog;
+        let input_allowed = !self.modal_blocks_list_shortcuts();
         let scroll_to = self.scroll_task_to.take();
         let mut card_rects: Vec<(u64, Rect)> = Vec::new();
+        let mut egui_focused_card: Option<u64> = None;
         let dragging = self.drag_task;
 
         ui.scope_builder(UiBuilder::new().max_rect(inner), |ui| {
@@ -974,21 +1259,30 @@ impl ConverterApp {
                         let x = enter_progress - 1.0;
                         1.0 + 2.70158 * x * x * x + 1.70158 * x * x
                     };
-                    let failed_file = self.task_failed_file(id);
+                    let failed_files = self.task_failed_files(id, is_running);
+                    let selected_failed = if self.task_error_open == Some(id) {
+                        failed_files.iter().find(|f| Some(f.id) == self.selected_failed_input).or_else(|| failed_files.first()).cloned()
+                    } else {
+                        None
+                    };
                     let error_w = (width - 36.0).max(80.0);
                     // Measure the full panel even while it is folded so opening
                     // and closing can glide through intermediate heights.
-                    let error_h_full = failed_file
+                    let error_h_full = selected_failed
                         .as_ref()
-                        .map(|f| self.task_error_panel_height(&painter, f, error_w))
+                        .map(|f| self.task_error_panel_height(&painter, f, &failed_files, error_w))
                         .unwrap_or(0.0);
                     // draw_queue already advanced this task's reveal clock
                     // before it measured the trough for this frame.
                     let error_p = self.error_reveal.get(&id).copied().unwrap_or(0.0);
                     let reveal_h = error_h_full * error_p.clamp(0.0, 1.0);
                     let error_extra = if reveal_h > 0.01 { 6.0 + reveal_h } else { 0.0 };
+                    let files_p = self.task_files_reveal.get(&id).copied().unwrap_or(0.0);
+                    let files_full = if files_p > 0.001 { self.task_files_drawer_height(task) } else { 0.0 };
+                    let files_reveal_h = files_full * files_p.clamp(0.0, 1.0);
+                    let files_extra = if files_reveal_h > 0.01 { 6.0 + files_reveal_h } else { 0.0 };
                     let base_h = if enter_progress < 1.0 { (TASK_CARD_H * back.max(0.0)).clamp(8.0, TASK_CARD_H * 1.04) } else { TASK_CARD_H };
-                    let card_h = base_h + if enter_progress >= 1.0 { error_extra } else { 0.0 };
+                    let card_h = base_h + if enter_progress >= 1.0 { error_extra.max(files_extra) } else { 0.0 };
                     let (rect, resp) = ui.allocate_exact_size(vec2(width, card_h), Sense::click());
                     if scroll_to == Some(id) {
                         ui.scroll_to_rect(rect, None);
@@ -1007,6 +1301,10 @@ impl ConverterApp {
                         painter.multiply_opacity(f * f * (3.0 - 2.0 * f));
                     }
                     let alert_dx = self.task_alerts.get(&id).map(|at| failure_shake_dx(at.elapsed().as_secs_f32())).unwrap_or(0.0);
+                    let card_has_focus = resp.has_focus() && click_allowed;
+                    if card_has_focus {
+                        egui_focused_card = Some(id);
+                    }
 
                     // Background and editing / flash borders.
                     let card_bg = Rect::from_min_max(pos2(rect.left() + 5.0, rect.top() + 2.0), pos2(rect.right() - 5.0, rect.top() + TASK_CARD_H - 2.0));
@@ -1015,6 +1313,9 @@ impl ConverterApp {
                         painter.rect_stroke(card_bg, CornerRadius::same(10), Stroke::new(1.5, p.accent), StrokeKind::Inside);
                     } else if hovered {
                         painter.rect_filled(card_bg, CornerRadius::same(10), p.row_hover);
+                    }
+                    if card_has_focus {
+                        painter.rect_stroke(card_bg.expand(1.0), CornerRadius::same(10), Stroke::new(1.5, p.accent), StrokeKind::Inside);
                     }
                     if let Some((fid, at)) = self.task_flash {
                         if fid == id {
@@ -1079,7 +1380,7 @@ impl ConverterApp {
                         if cb_resp.has_focus() {
                             painter.rect_stroke(cb.expand(2.0), CornerRadius::same(6), Stroke::new(1.5, p.accent), StrokeKind::Inside);
                         }
-                        if cb_resp.clicked() && cb_selectable {
+                        if clicked_or_key(ui, &cb_resp, cb_selectable) {
                             actions.push(Action::ToggleTaskChecked(id));
                         }
                     }
@@ -1113,8 +1414,9 @@ impl ConverterApp {
                     painter.text(badge.center(), Align2::CENTER_CENTER, kind_label, badge_font, p.text);
                     let head_x = badge.right() + 8.0;
 
-                    // Name and right-side status.
-                    let right_w = 128.0f32;
+                    // Name and right-side status. Extra width reserves a
+                    // visible Edit action on non-running cards.
+                    let right_w = 176.0f32;
                     let name_font = theme::font_semibold(theme::scale::BODY);
                     let name_w = (rect.right() - 18.0 - right_w - head_x).max(60.0);
                     let name_y = rect.top() + 17.0;
@@ -1175,6 +1477,15 @@ impl ConverterApp {
                     // Right status column: live progress while running; once a task
                     // finishes, its outcome is marked right here on the same card.
                     let rx_right = rect.right() - 16.0;
+                    let show_edit_btn = !is_running && click_allowed;
+                    let edit_rect = Rect::from_min_size(pos2(rx_right - 44.0, rect.top() + 4.0), vec2(44.0, 26.0));
+                    let status_right = if show_edit_btn { edit_rect.left() - 8.0 } else { rx_right };
+                    if show_edit_btn {
+                        let edit_label = tr(lang, "btn_edit_short");
+                        if self.button(ui, edit_rect, Id::new(("task_edit_btn", id)), edit_label, None, BtnKind::Ghost, true, theme::font(theme::scale::CAPTION), 6).1 {
+                            actions.push(Action::BeginEditTask(id));
+                        }
+                    }
                     let failed_count = self.task_failed_count(id, is_running);
                     if is_running {
                         let (pct, paused_now) = self
@@ -1190,8 +1501,8 @@ impl ConverterApp {
                             .unwrap_or((0, false));
                         let pct_text = format!("{pct}%");
                         let pf = theme::font_readout(theme::scale::BODY);
-                        painter.text(pos2(rx_right, rect.top() + 17.0), Align2::RIGHT_CENTER, pct_text, pf, if paused_now { p.muted } else { p.accent_text });
-                        let track = Rect::from_min_size(pos2(rx_right - 92.0, rect.top() + 35.0), vec2(92.0, 4.0));
+                        painter.text(pos2(status_right, rect.top() + 17.0), Align2::RIGHT_CENTER, pct_text, pf, if paused_now { p.muted } else { p.accent_text });
+                        let track = Rect::from_min_size(pos2(status_right - 92.0, rect.top() + 35.0), vec2(92.0, 4.0));
                         painter.rect_filled(track, CornerRadius::same(2), if p.dark { p.well } else { p.line });
                         let frac = (pct as f32 / 100.0).clamp(0.0, 1.0);
                         if frac > 0.0 {
@@ -1202,7 +1513,7 @@ impl ConverterApp {
                         let sf = theme::font(theme::scale::CAPTION);
                         let y_status = if failed_count > 0 { rect.top() + 17.0 } else { cy };
                         let shown = self.elide(&painter, tr(lang, "editing_badge"), &sf, 108.0);
-                        painter.text(pos2(rx_right, y_status), Align2::RIGHT_CENTER, shown, sf, p.accent_text);
+                        painter.text(pos2(status_right, y_status), Align2::RIGHT_CENTER, shown, sf, p.accent_text);
                     } else if is_completed {
                         let (done, failed) = task.state.completion_counts().unwrap_or((0, 0));
                         let sf = theme::font(theme::scale::CAPTION);
@@ -1210,13 +1521,13 @@ impl ConverterApp {
                             // Green check + word: kept work reads as completed at a glance.
                             let label = tr(lang, "task_status_done");
                             let tw = painter.layout_no_wrap(label.to_string(), sf.clone(), Color32::WHITE).size().x;
-                            let left = rx_right - (13.0 + 5.0 + tw);
+                            let left = status_right - (13.0 + 5.0 + tw);
                             icons::check(&painter, Rect::from_center_size(pos2(left + 6.0, cy), Vec2::splat(12.0)), p.success, 1.9);
-                            painter.text(pos2(rx_right, cy), Align2::RIGHT_CENTER, label, sf, p.success);
+                            painter.text(pos2(status_right, cy), Align2::RIGHT_CENTER, label, sf, p.success);
                         } else {
                             // Failure stays coral; the count chip below opens the reason.
                             let label = if done == 0 { tr(lang, "task_status_failed") } else { tr(lang, "task_status_partial") };
-                            painter.text(pos2(rx_right, rect.top() + 17.0), Align2::RIGHT_CENTER, label, sf, p.danger);
+                            painter.text(pos2(status_right, rect.top() + 17.0), Align2::RIGHT_CENTER, label, sf, p.danger);
                         }
                     } else {
                         let (label, col) = if task.state.is_interrupted() {
@@ -1231,7 +1542,23 @@ impl ConverterApp {
                         let sf = theme::font(theme::scale::CAPTION);
                         let shown = self.elide(&painter, label, &sf, 108.0);
                         let y_status = if failed_count > 0 { rect.top() + 17.0 } else { cy };
-                        painter.text(pos2(rx_right, y_status), Align2::RIGHT_CENTER, shown, sf, col);
+                        painter.text(pos2(status_right, y_status), Align2::RIGHT_CENTER, shown, sf, col);
+                    }
+                    // Visible per-file detail toggle: every task exposes its
+                    // file-by-file progress and published paths without logs.
+                    let files_label = tr(lang, "btn_task_files");
+                    let flf = theme::font(theme::scale::MICRO);
+                    let flw = self.measure_button(ui, files_label, None, flf.clone(), 6.0);
+                    let files_btn_right = if failed_count > 0 {
+                        let flabel = tf(lang, "task_failed_count", &[("n", &failed_count.to_string())]);
+                        let cw = painter.layout_no_wrap(flabel, flf.clone(), Color32::WHITE).size().x + 26.0;
+                        rx_right - cw - 6.0
+                    } else {
+                        rx_right
+                    };
+                    let files_btn = Rect::from_min_size(pos2(files_btn_right - flw, rect.top() + TASK_CARD_H - 24.0), vec2(flw, 20.0));
+                    if self.button(ui, files_btn, Id::new(("task_files_btn", id)), files_label, None, BtnKind::Ghost, true, flf, 5).1 {
+                        actions.push(Action::ToggleTaskFiles(id));
                     }
                     // Failures stay actionable in place: running, interrupted and
                     // completed cards all expose the count chip when they own one.
@@ -1274,6 +1601,7 @@ impl ConverterApp {
                     let l_remove = tr(lang, "menu_remove_task").to_string();
                     let l_err = tr(lang, "failed_detail").to_string();
                     let l_output = tr(lang, "show_output").to_string();
+                    let l_rerun_failed = tr(lang, "menu_rerun_failed_new").to_string();
                     let has_output = self
                         .task_results
                         .get(&id)
@@ -1290,8 +1618,12 @@ impl ConverterApp {
                         // Error details only exist for a failed file. Healthy
                         // tasks omit the entry entirely instead of offering a
                         // dead click target that looks like a normal action.
-                        if failed_file.is_some() && ui.button(&l_err).clicked() {
+                        if !failed_files.is_empty() && ui.button(&l_err).clicked() {
                             actions.push(Action::ToggleTaskError(id));
+                            ui.close();
+                        }
+                        if !failed_files.is_empty() && !busy && ui.add_enabled(!busy, egui::Button::new(&l_rerun_failed)).clicked() {
+                            actions.push(Action::RerunFailedAsNewTask(id));
                             ui.close();
                         }
                         if has_output && ui.button(&l_output).clicked() {
@@ -1318,11 +1650,15 @@ impl ConverterApp {
                     });
 
                     if reveal_h > 0.01 {
-                        if let Some(file) = failed_file.as_ref() {
+                        if let Some(file) = selected_failed.as_ref() {
                             let panel = Rect::from_min_size(pos2(rect.left() + 18.0, rect.top() + TASK_CARD_H + 2.0), vec2(error_w, error_h_full));
                             let clip = Rect::from_min_max(panel.min, pos2(panel.max.x, panel.min.y + reveal_h));
-                            self.draw_task_error_panel(ui, panel, clip, file, actions);
+                            self.draw_task_error_panel(ui, panel, clip, id, file, &failed_files, actions);
                         }
+                    } else if files_reveal_h > 0.01 {
+                        let panel = Rect::from_min_size(pos2(rect.left() + 18.0, rect.top() + TASK_CARD_H + 2.0), vec2(error_w, files_full));
+                        let clip = Rect::from_min_max(panel.min, pos2(panel.max.x, panel.min.y + files_reveal_h));
+                        self.draw_task_files_drawer(ui, panel, clip, task, actions);
                     }
                 }
                 ui.add_space(6.0);
@@ -1369,7 +1705,8 @@ impl ConverterApp {
         // Keyboard support for the focused task card: Space toggles checked,
         // Alt+Up/Down reorders, F2 explicitly opens snapshot editing.
         if input_allowed {
-            if let Some(focus_id) = self.task_focus {
+            let focus_target = egui_focused_card.or(self.task_focus);
+            if let Some(focus_id) = focus_target {
                 if let Some(focused_task) = tasks.iter().find(|t| t.id == focus_id) {
                     let focused_completed = focused_task.state.is_completed();
                     let (space, f2, alt_up, alt_down) = ctx.input(|i| {
@@ -1481,7 +1818,7 @@ impl ConverterApp {
             painter.text(
                 pos2(center.x, formats_y),
                 Align2::CENTER_CENTER,
-                "MP4 · MOV · MKV · AVI · WMV · FLV · WEBM · M4V · MTS · M2TS",
+                crate::naming::VIDEO_EXTS_DISPLAY,
                 theme::font(theme::scale::CAPTION),
                 p.faint,
             );
@@ -1501,7 +1838,7 @@ impl ConverterApp {
         let list_focus_id = Id::new("queue_list_focus");
         // Focus may still point at the list when a per-file dialog opens. Raw
         // keyboard handlers below must ignore it until the dialog closes.
-        let input_allowed = self.trim_dialog.is_none() && self.subtitle_dialog.is_none() && !self.close_dialog && !self.is_updating();
+        let input_allowed = !self.modal_blocks_list_shortcuts();
         let bg_resp = ui.interact(Rect::from_min_max(inner.min, inner.max), list_focus_id, Sense::click());
 
         let scroll_to = self.scroll_to_idx.take();
@@ -1635,10 +1972,11 @@ impl ConverterApp {
                             let fill = if !enabled { p.well } else if resp.hovered() { p.raised_hover } else { p.raised };
                             let fg = if enabled { p.text } else { p.disabled };
                             painter.rect_filled(ar, CornerRadius::same(7), fill);
-                            painter.rect_stroke(ar, CornerRadius::same(7), Stroke::new(1.0, if resp.hovered() && enabled { p.accent_border } else { p.line }), StrokeKind::Inside);
+                            let focus_ring = resp.has_focus() && enabled;
+                            painter.rect_stroke(ar, CornerRadius::same(7), Stroke::new(if focus_ring { 1.5 } else { 1.0 }, if focus_ring || (resp.hovered() && enabled) { p.accent_border } else { p.line }), StrokeKind::Inside);
                             painter.text(ar.center(), Align2::CENTER_CENTER, if dir { "↓" } else { "↑" }, arrow_font.clone(), fg);
                             let resp = resp.on_hover_text(tr(lang, if dir { "merge_move_down" } else { "merge_move_up" }));
-                            if enabled && resp.clicked() {
+                            if clicked_or_key(ui, &resp, enabled) {
                                 actions.push(Action::MoveDraftItem(item_id, if dir { idx + 1 } else { idx - 1 }));
                             }
                         }

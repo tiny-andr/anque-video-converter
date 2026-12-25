@@ -99,6 +99,10 @@ pub enum FailKind {
     Exit(i32),
     /// The finished encode could not be moved to its final name.
     Replace(String),
+    /// Target-size budget could not be met or was impossible to compute.
+    TargetSize(String),
+    /// The source's HDR / Dolby Vision format cannot be safely converted.
+    ColorUnsupported(String),
 }
 
 #[derive(Clone, Debug)]
@@ -1042,6 +1046,9 @@ fn run_merge(shared: &Arc<Shared>) {
     let fail = |msg: String| {
         fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
     };
+    let fail_target = |msg: String| {
+        fail_task(shared, &task, FailKind::TargetSize(msg.clone()), msg);
+    };
     if sources.len() < 2 {
         fail("a merge needs at least two input segments".into());
         return;
@@ -1206,7 +1213,7 @@ fn run_merge(shared: &Arc<Shared>) {
         Some(mib) => match plan_target_size(mib, total_duration, audio_out) {
             Ok(plan) => Some(plan),
             Err(msg) => {
-                fail(msg);
+                fail_target(msg);
                 return;
             }
         },
@@ -1221,13 +1228,13 @@ fn run_merge(shared: &Arc<Shared>) {
     };
     let mut video_args = if let Some(plan) = target_plan {
         let Some(backend) = backend_by_key(&job.backend_key) else {
-            fail(format!("target-size compression: unknown encoder backend {}", job.backend_key));
+            fail_target(format!("target-size compression: unknown encoder backend {}", job.backend_key));
             return;
         };
         let pass = if backend.runs_two_pass() { Some(2) } else { None };
         let a = target_video_args(backend, plan.video_kbps, pass);
         if a.is_empty() {
-            fail(format!("target-size compression is not available for encoder {}", backend.key));
+            fail_target(format!("target-size compression is not available for encoder {}", backend.key));
             return;
         }
         a
@@ -1265,7 +1272,7 @@ fn run_merge(shared: &Arc<Shared>) {
                     return;
                 }
                 Ok(Err(detail)) => {
-                    fail(format!("target-size analysis pass failed: {detail}"));
+                    fail_target(format!("target-size analysis pass failed: {detail}"));
                     return;
                 }
                 Ok(Ok(())) => {}
@@ -1278,7 +1285,7 @@ fn run_merge(shared: &Arc<Shared>) {
                 .map(|entries| entries.flatten().any(|e| e.file_name().to_string_lossy().starts_with(PASSLOG_PREFIX)))
                 .unwrap_or(false);
             if !stats_written {
-                fail("target-size analysis pass finished without writing encoder statistics; output was not published".into());
+                fail_target("target-size analysis pass finished without writing encoder statistics; output was not published".into());
                 return;
             }
         }
@@ -1311,7 +1318,7 @@ fn run_merge(shared: &Arc<Shared>) {
     }
     if let Some(plan) = target_plan {
         if assembled_bytes > plan.target_bytes {
-            fail(format!(
+            fail_target(format!(
                 "target-size check failed: merged output is {:.2} MB, above the requested {} MB cap (video aimed at {} kbps). Output was not published; a CPU encoder with two-pass mode tracks the target more closely.",
                 assembled_bytes as f64 / (1024.0 * 1024.0),
                 plan.target_mib,
@@ -1619,7 +1626,7 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
             match plan_target_size(mib, seconds, encode_audio_here) {
                 Ok(plan) => Some(plan),
                 Err(msg) => {
-                    fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
+                    fail_task(shared, &task, FailKind::TargetSize(msg.clone()), msg);
                     return;
                 }
             }
@@ -1748,7 +1755,7 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
         HdrTreatment::PassThrough => None,
         HdrTreatment::ToneMap(source) => Some(source),
         HdrTreatment::Unsupported(msg) => {
-            fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
+            fail_task(shared, &task, FailKind::ColorUnsupported(msg.clone()), msg);
             return;
         }
     };
@@ -1779,14 +1786,14 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
     let mut per_file_video_args = if let Some(plan) = target_plan {
         let Some(backend) = backend_by_key(&shared.job.backend_key) else {
             let msg = format!("target-size compression: unknown encoder backend {}", shared.job.backend_key);
-            fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
+            fail_task(shared, &task, FailKind::TargetSize(msg.clone()), msg);
             return;
         };
         let pass = if backend.runs_two_pass() { Some(2) } else { None };
         let mut a = target_video_args(backend, plan.video_kbps, pass);
         if a.is_empty() {
             let msg = format!("target-size compression is not available for encoder {}", backend.key);
-            fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
+            fail_task(shared, &task, FailKind::TargetSize(msg.clone()), msg);
             return;
         }
         if let Some(vf) = scale_filter(shared.job.resolution) {
@@ -1875,7 +1882,7 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
                 Err(()) => { canceled(shared, &task); return; }
                 Ok(Err(detail)) => {
                     let msg = format!("target-size analysis pass failed: {detail}");
-                    fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
+                    fail_task(shared, &task, FailKind::TargetSize(msg.clone()), msg);
                     return;
                 }
                 Ok(Ok(())) => {}
@@ -1892,7 +1899,7 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
                 .unwrap_or(false);
             if !stats_written {
                 let msg = "target-size analysis pass finished without writing encoder statistics; output was not published".to_string();
-                fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
+                fail_task(shared, &task, FailKind::TargetSize(msg.clone()), msg);
                 return;
             }
         }
@@ -2140,7 +2147,7 @@ fn run_one(shared: &Arc<Shared>, slot: usize) {
                 plan.target_mib,
                 plan.video_kbps
             );
-            fail_task(shared, &task, FailKind::SpawnOther(msg.clone()), msg);
+            fail_task(shared, &task, FailKind::TargetSize(msg.clone()), msg);
             return;
         }
     }

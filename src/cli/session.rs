@@ -766,9 +766,12 @@ pub fn run_session(raw_args: &[String], out: &mut dyn Write, err: &mut dyn Write
             return EXIT_USAGE;
         }
     }
+    let active_lang = lang.as_deref().and_then(crate::i18n::Lang::from_key)
+        .or_else(|| driver.snapshot()["settings"]["language"].as_str().and_then(crate::i18n::Lang::from_key))
+        .unwrap_or(crate::i18n::Lang::En);
     let mut repl = Repl {
         driver,
-        renderer: Renderer::new(json, false, false),
+        renderer: Renderer::new(json, false, false).with_lang(active_lang),
         json,
         running: false,
         force_quit: false,

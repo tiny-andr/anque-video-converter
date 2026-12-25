@@ -566,6 +566,9 @@ pub enum FailureReason {
     InvalidCombination,
     EncoderFailed,
     Unknown,
+    TargetSize,
+    ColorUnsupported,
+    SubtitleConfig,
 }
 
 impl FailureReason {
@@ -583,6 +586,9 @@ impl FailureReason {
             FailureReason::InvalidCombination => "fail_human_invalid_combination",
             FailureReason::EncoderFailed => "fail_human_encoder_failed",
             FailureReason::Unknown => "fail_human_unknown",
+            FailureReason::TargetSize => "fail_human_target_size",
+            FailureReason::ColorUnsupported => "fail_human_color_unsupported",
+            FailureReason::SubtitleConfig => "fail_human_subtitle_config",
         }
     }
 
@@ -600,6 +606,9 @@ impl FailureReason {
             FailureReason::InvalidCombination => "fail_fix_invalid_combination",
             FailureReason::EncoderFailed => "fail_fix_encoder_failed",
             FailureReason::Unknown => "fail_fix_unknown",
+            FailureReason::TargetSize => "fail_fix_target_size",
+            FailureReason::ColorUnsupported => "fail_fix_color_unsupported",
+            FailureReason::SubtitleConfig => "fail_fix_subtitle_config",
         }
     }
 }
@@ -670,6 +679,8 @@ pub fn classify_failure(detail: &str) -> FailureReason {
 pub fn classify_worker_failure(kind: &crate::worker::FailKind, detail: &str) -> FailureReason {
     use crate::worker::FailKind;
     match kind {
+        FailKind::TargetSize(_) => FailureReason::TargetSize,
+        FailKind::ColorUnsupported(_) => FailureReason::ColorUnsupported,
         FailKind::SpawnMissing => FailureReason::FfmpegMissing,
         FailKind::Replace(_) => FailureReason::OutputPublishFailed,
         FailKind::SpawnOther(_) if detail.to_ascii_lowercase().contains("subtitle") => FailureReason::SubtitleUnsupported,
@@ -907,6 +918,19 @@ mod tests {
         assert_eq!(classify_failure("something completely unexpected"), FailureReason::Unknown);
         assert_eq!(classify_worker_failure(&crate::worker::FailKind::SpawnMissing, ""), FailureReason::FfmpegMissing);
         assert_eq!(classify_worker_failure(&crate::worker::FailKind::Replace("exists".into()), "x"), FailureReason::OutputPublishFailed);
+    }
+
+    #[test]
+    fn structured_failures_pick_specific_human_and_fix_keys() {
+        use crate::worker::FailKind;
+
+        let target = "target-size check failed: assembled output is 12.30 MB, above the requested 10 MB cap (CPU encoder)";
+        assert_eq!(classify_worker_failure(&FailKind::TargetSize(target.into()), target), FailureReason::TargetSize);
+        assert_eq!(classify_worker_failure(&FailKind::ColorUnsupported("Dolby Vision Profile 5 无法安全转换".into()), "中文"), FailureReason::ColorUnsupported);
+        assert_eq!(
+            crate::task_exec::prepare_error_reason(&crate::task_exec::PrepareError::BurnNeedsSingleSubtitle("a.mp4".into())),
+            FailureReason::SubtitleConfig
+        );
     }
 
     #[test]

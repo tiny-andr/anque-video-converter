@@ -38,6 +38,10 @@ pub const VIDEO_EXTS: &[&str] = &[
     ".mp4", ".mov", ".mkv", ".avi", ".wmv", ".flv", ".webm", ".m4v", ".mts", ".m2ts",
 ];
 
+/// Display form of [`VIDEO_EXTS`] for user-facing hints. Keep in sync with
+/// the table above (the installer registry and file dialog filters too).
+pub const VIDEO_EXTS_DISPLAY: &str = "MP4 · MOV · MKV · AVI · WMV · FLV · WEBM · M4V · MTS · M2TS";
+
 pub fn is_video_path(path: &Path) -> bool {
     match path.extension().and_then(|e| e.to_str()) {
         Some(ext) => {

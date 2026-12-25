@@ -268,7 +268,8 @@ fn execute(args: &RecipeArgs, out: &mut dyn Write, err: &mut dyn Write) -> Resul
     }
 
     let mut snap = driver.snapshot();
-    let mut renderer = Renderer::new(plan.json, plan.quiet, true);
+    let lang = snap["settings"]["language"].as_str().and_then(crate::i18n::Lang::from_key).unwrap_or(crate::i18n::Lang::En);
+    let mut renderer = Renderer::new(plan.json, plan.quiet, true).with_lang(lang);
     renderer.learn_snapshot(&snap);
     // Discard events emitted during setup; the run's own stream starts now.
     driver.drain();

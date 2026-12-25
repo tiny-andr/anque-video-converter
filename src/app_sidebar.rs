@@ -288,7 +288,8 @@ impl ConverterApp {
                 // uses the existing amber tonal treatment; nothing here adds a
                 // second primary accent.
                 let out_content_y0 = y;
-                painter.text(pos2(x, y + 9.0), Align2::LEFT_CENTER, tr(lang, "output_content_section"), sec_font.clone(), p.muted);
+                let section_title = if self.remux_only { tr(lang, "encoding_remux") } else { tr(lang, "output_content_section") };
+                painter.text(pos2(x, y + 9.0), Align2::LEFT_CENTER, section_title, sec_font.clone(), p.muted);
                 if let Some(b) = &self.batch {
                     let copy_changed = self.output_content == OutputContent::Separate && b.copy_video_stream != self.copy_video_stream;
                     if b.output_content != self.output_content || b.audio_format != self.audio_format || copy_changed {
@@ -326,7 +327,7 @@ impl ConverterApp {
                         painter.rect_stroke(cell.expand(1.0), CornerRadius::same(8), Stroke::new(1.5, p.accent), StrokeKind::Inside);
                     }
                     let r = r.on_hover_text(tr(lang, output_content_label_key(*content)));
-                    if r.clicked() && cs.output_content {
+                    if clicked_or_key(ui, &r, cs.output_content) {
                         actions.push(Action::SetOutputContent(*content));
                     }
                 }
@@ -368,7 +369,7 @@ impl ConverterApp {
                     let idle_knob = if copy_enabled { p.muted } else { p.disabled };
                     painter.circle_filled(knob.center(), knob.width() * 0.5, icons::lerp_color(idle_knob, p.accent, on_t));
                     let cr = cr.on_hover_text(tr(lang, "tip_copy_video"));
-                    if cr.clicked() && copy_enabled {
+                    if clicked_or_key(ui, &cr, copy_enabled) {
                         actions.push(Action::SetCopyVideoStream(!self.copy_video_stream));
                     }
                     y += 34.0 + 12.0;
@@ -405,7 +406,7 @@ impl ConverterApp {
                         if r.has_focus() {
                             painter.rect_stroke(cell.expand(1.0), CornerRadius::same(8), Stroke::new(1.5, p.accent), StrokeKind::Inside);
                         }
-                        if r.clicked() && cs.audio_format {
+                        if clicked_or_key(ui, &r, cs.audio_format) {
                             actions.push(Action::SetAudioFormat(*fmt));
                         }
                     }
@@ -453,7 +454,7 @@ impl ConverterApp {
                     if !summary.is_empty() {
                         painter.text(pos2(hdr.right() - 2.0, hdr.center().y), Align2::RIGHT_CENTER, summary, mode_font, p.faint);
                     }
-                    if hr.clicked() {
+                    if clicked_or_key(ui, &hr, true) {
                         actions.push(Action::ToggleAdvanced);
                     }
                     y += 32.0 + 10.0;
@@ -490,7 +491,7 @@ impl ConverterApp {
                                     painter.rect_stroke(cell.expand(1.0), CornerRadius::same(8), Stroke::new(1.5, p.accent), StrokeKind::Inside);
                                 }
                                 let r = r.on_hover_text(tr(lang, if remux_cell_flag { "tip_remux" } else { "tip_reencode" }));
-                                if r.clicked() && cs.remux_switch {
+                                if clicked_or_key(ui, &r, cs.remux_switch) {
                                     actions.push(Action::SetRemuxOnly(remux_cell_flag));
                                 }
                             }
@@ -538,8 +539,17 @@ impl ConverterApp {
                         );
                         let idle_knob = if loud_enabled { p.muted } else { p.disabled };
                         painter.circle_filled(knob.center(), knob.width() * 0.5, icons::lerp_color(idle_knob, p.accent, on_t));
-                        let lr = lr.on_hover_text(if loud_enabled { tr(lang, "tip_loudness") } else { tr(lang, "tip_loudness_disabled_remux") });
-                        if lr.clicked() && loud_enabled {
+                        let loud_tip = if loud_enabled {
+                            tr(lang, "tip_loudness")
+                        } else if self.remux_only {
+                            tr(lang, "tip_loudness_disabled_remux")
+                        } else if self.draft_merge {
+                            tr(lang, "tip_loudness_disabled_merge")
+                        } else {
+                            tr(lang, "tip_loudness_disabled_video_only")
+                        };
+                        let lr = lr.on_hover_text(loud_tip);
+                        if clicked_or_key(ui, &lr, loud_enabled) {
                             actions.push(Action::SetLoudness(!self.loudness));
                         }
                         y += 34.0 + 12.0;
@@ -751,7 +761,7 @@ impl ConverterApp {
                         if r.has_focus() {
                             painter.rect_stroke(cell.expand(1.0), CornerRadius::same(8), Stroke::new(1.5, p.accent), StrokeKind::Inside);
                         }
-                        if r.clicked() && cs.quality {
+                        if clicked_or_key(ui, &r, cs.quality) {
                             actions.push(Action::SetProResProfile(*profile));
                         }
                     }
@@ -800,7 +810,7 @@ impl ConverterApp {
                         if r.has_focus() {
                             painter.rect_stroke(cell.expand(1.0), CornerRadius::same(8), Stroke::new(1.5, p.accent), StrokeKind::Inside);
                         }
-                        if r.clicked() && cs.quality {
+                        if clicked_or_key(ui, &r, cs.quality) {
                             actions.push(Action::SetQuality(*q));
                         }
                     }
@@ -1014,7 +1024,7 @@ impl ConverterApp {
                     if r.has_focus() {
                         painter.rect_stroke(cell.expand(1.0), CornerRadius::same(8), Stroke::new(1.5, p.accent), StrokeKind::Inside);
                     }
-                    if r.clicked() && cs.resolution {
+                    if clicked_or_key(ui, &r, cs.resolution) {
                         actions.push(Action::SetResolution(*res));
                     }
                 }
@@ -1082,7 +1092,7 @@ impl ConverterApp {
                     if !disabled && r.has_focus() {
                         painter.rect_stroke(cell.expand(1.0), CornerRadius::same(8), Stroke::new(1.5, p.accent), StrokeKind::Inside);
                     }
-                    let clicked = !disabled && r.clicked();
+                    let clicked = clicked_or_key(ui, &r, !disabled);
                     if *mode == FileNameMode::Original {
                         let tip = if name_blocked {
                             format!("{}\n{}", tr(lang, "tip_file_name_original"), tr(lang, "file_name_original_blocked_tip"))
@@ -1238,7 +1248,7 @@ impl ConverterApp {
         let fw = inner.width();
         if self.editing.is_some() {
             let dirty = self.edit_is_dirty();
-            let update_label = tr(lang, "btn_update_snapshot");
+            let update_label = if dirty { tr(lang, "btn_update_snapshot") } else { tr(lang, "btn_finish_view") };
             let cancel_label = tr(lang, "btn_cancel_edit");
             let uf = theme::font(theme::scale::BODY);
             let cf = theme::font(theme::scale::COMPACT);
@@ -1257,15 +1267,24 @@ impl ConverterApp {
             if dirty {
                 let dot = pos2(update_rect.right() - 8.0, update_rect.top() + 6.0);
                 painter.circle_filled(dot, 4.0, p.accent);
-                let msg = tr(lang, "unsaved_changes");
-                painter.text(pos2(fx, fixed_top - 6.0), Align2::LEFT_CENTER, msg, theme::font(theme::scale::CAPTION), p.accent_text);
+                let has_history = self.editing.as_ref().and_then(|ed| self.tasks.get(ed.task_id))
+                    .map(|t| t.state.is_completed() || t.state.is_interrupted()).unwrap_or(false);
+                let msg = if has_history { tr(lang, "edit_full_rerun_warning") } else { tr(lang, "unsaved_changes") };
+                let font = theme::font(theme::scale::CAPTION);
+                let shown = self.elide(&painter, msg, &font, fw);
+                painter.text(pos2(fx, fixed_top - 6.0), Align2::LEFT_CENTER, shown, font, p.accent_text);
+                if has_history {
+                    let tip_r = Rect::from_min_max(pos2(fx, fixed_top - 18.0), pos2(fx + fw, fixed_top + 6.0));
+                    ui.interact(tip_r, Id::new("sidebar_rerun_warning_tip"), Sense::hover()).on_hover_text(tr(lang, "edit_full_rerun_warning"));
+                }
             }
         } else {
             let enqueue_label = tr(lang, "btn_add_to_queue");
             let ef = theme::font(theme::scale::BODY);
             let btn_rect = Rect::from_min_size(pos2(fx, fixed_top + 4.0), vec2(fw, 40.0));
             let enabled = !self.queue.is_empty();
-            let (_, clicked) = self.button(ui, btn_rect, Id::new("btn_sidebar_enqueue"), enqueue_label, Some(Icon::Plus), BtnKind::Tonal, enabled, ef, 9);
+            let (enqueue_resp, clicked) = self.button(ui, btn_rect, Id::new("btn_sidebar_enqueue"), enqueue_label, Some(Icon::Plus), BtnKind::Tonal, enabled, ef, 9);
+            enqueue_resp.on_hover_text(tr(lang, "tip_add_to_queue"));
             if clicked {
                 actions.push(Action::EnqueueTask);
             }
@@ -1279,11 +1298,28 @@ impl ConverterApp {
                 );
             } else if let Some(problem) = self.merge_draft_problem() {
                 // Show the concrete merge precondition right above the same
-                // Add to Queue button used by every other draft kind.
-                let hint = tr(lang, problem);
-                let font = theme::font(theme::scale::CAPTION);
-                let shown = self.elide(&painter, hint, &font, fw);
-                painter.text(pos2(fx + fw / 2.0, fixed_top - 6.0), Align2::CENTER_CENTER, shown, font, p.accent_text);
+                // Add to Queue button used by every other draft kind. When
+                // unburned soft subtitles are the only blocker, offer a one-click
+                // clear without touching burned tracks or files on disk.
+                if problem == "merge_soft_subs_short" {
+                    let clear_label = tr(lang, "merge_clear_soft_subs");
+                    let cf = theme::font(theme::scale::CAPTION);
+                    let bw = self.measure_button(ui, clear_label, None, cf.clone(), 8.0);
+                    let brect = Rect::from_min_size(pos2(fx + fw - bw, fixed_top - 19.0), vec2(bw, 24.0));
+                    let hint = tr(lang, problem);
+                    let shown = self.elide(&painter, hint, &cf, (fw - bw - 8.0).max(0.0));
+                    painter.text(pos2(fx, fixed_top - 6.0), Align2::LEFT_CENTER, shown, cf.clone(), p.accent_text);
+                    let (resp, clicked) = self.button(ui, brect, Id::new("btn_clear_draft_soft_subs"), clear_label, None, BtnKind::Secondary, true, cf, 7);
+                    resp.on_hover_text(tr(lang, "tip_clear_soft_subs"));
+                    if clicked {
+                        actions.push(Action::ClearDraftSoftSubtitles);
+                    }
+                } else {
+                    let hint = tr(lang, problem);
+                    let font = theme::font(theme::scale::CAPTION);
+                    let shown = self.elide(&painter, hint, &font, fw);
+                    painter.text(pos2(fx + fw / 2.0, fixed_top - 6.0), Align2::CENTER_CENTER, shown, font, p.accent_text);
+                }
             }
         }
 

@@ -13,7 +13,7 @@ use crate::formats::{backend_by_key, first_backend_for};
 use crate::naming;
 use crate::p0;
 use crate::p0::{OutputContent, TaskExtras};
-use crate::task_model::Task;
+use crate::task_model::{FailureReason, Task, TaskInput, TaskParams};
 use crate::worker::BatchJob;
 
 /// A reason the snapshot cannot be handed to the encoder yet. These are
@@ -82,6 +82,110 @@ fn file_name(path: &str) -> String {
     Path::new(path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.to_string())
 }
 
+/// Pure pre-flight validation of a snapshot's parameter/input combination.
+/// Both the GUI (before freezing or updating a task) and `prepare_batch` call
+/// this, so an incompatible subtitle or trim range is reported at the exact
+/// moment the user commits instead of failing only when the worker starts.
+pub fn validate_task_inputs(params: &TaskParams, inputs: &[TaskInput]) -> Result<(), PrepareError> {
+    let params = params.clone().normalized();
+    let extras: Vec<TaskExtras> = inputs.iter().map(|i| i.extras.clone()).collect();
+    if params.merge_sequence {
+        if inputs.len() < 2 {
+            return Err(PrepareError::MergeNeedsTwoSegments);
+        }
+        if let Some((input, _)) = inputs.iter().zip(extras.iter()).find(|(_, e)| !e.burn_in && !e.subtitles.is_empty()) {
+            return Err(PrepareError::MergeSoftSubtitlesUnsupported { file: file_name(&input.path) });
+        }
+    }
+    if params.remux_only {
+        if let Some((input, _)) = inputs.iter().zip(extras.iter()).find(|(_, e)| e.trim.is_some()) {
+            return Err(PrepareError::TrimInRemux(file_name(&input.path)));
+        }
+    }
+    if params.copies_video_stream() {
+        if let Some((input, _)) = inputs.iter().zip(extras.iter()).find(|(_, e)| e.trim.is_some()) {
+            return Err(PrepareError::TrimInVideoCopy(file_name(&input.path)));
+        }
+    }
+    for (input, e) in inputs.iter().zip(extras.iter()) {
+        if e.burn_in {
+            if !params.uses_video_encoder() {
+                return Err(PrepareError::BurnNeedsVideoReencode(file_name(&input.path)));
+            }
+            if e.subtitles.len() != 1 {
+                return Err(PrepareError::BurnNeedsSingleSubtitle(file_name(&input.path)));
+            }
+            if !p0::burn_in_supported(&e.subtitles[0]) {
+                return Err(PrepareError::BurnSubtitleUnsupported {
+                    file: file_name(&input.path),
+                    subtitle: file_name(&e.subtitles[0]),
+                });
+            }
+        }
+    }
+    if params.output_content != OutputContent::AudioOnly {
+        for (input, e) in inputs.iter().zip(extras.iter()) {
+            if e.burn_in {
+                // Burned subtitles are rendered to pixels; the target
+                // container never has to carry a subtitle track codec.
+                continue;
+            }
+            if let Some(bad) = e.subtitles.iter().find(|s| !p0::subtitle_supported(s, params.template.container)) {
+                return Err(PrepareError::SubtitleUnsupported {
+                    file: file_name(&input.path),
+                    subtitle: file_name(bad),
+                    target: params.template.label().to_string(),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Friendly reason for a pre-flight finding, shared by GUI and headless engine.
+pub fn prepare_error_reason(err: &PrepareError) -> FailureReason {
+    use PrepareError::*;
+    match err {
+        Empty => FailureReason::InvalidCombination,
+        MissingSources(_) => FailureReason::SourceMissing,
+        OutputDir(_) => FailureReason::OutputUnwritable,
+        EncoderUnavailable { .. } => FailureReason::EncoderUnavailable,
+        SubtitleUnsupported { .. } | BurnSubtitleUnsupported { .. } | MergeSoftSubtitlesUnsupported { .. } => FailureReason::SubtitleUnsupported,
+        BurnNeedsVideoReencode(_) | BurnNeedsSingleSubtitle(_) => FailureReason::SubtitleConfig,
+        TrimInRemux(_) | TrimInVideoCopy(_) | MergeNeedsTwoSegments => FailureReason::InvalidCombination,
+    }
+}
+
+/// Localized plain-language detail for a pre-flight finding. The GUI error
+/// panel and the headless engine's JSON `error.raw` both use this so users
+/// never have to read English internal strings.
+pub fn prepare_error_detail(lang: crate::i18n::Lang, err: &PrepareError) -> String {
+    use crate::i18n::tf;
+    use PrepareError::*;
+    match err {
+        Empty => tf(lang, "prep_err_empty", &[]),
+        MissingSources(paths) => tf(lang, "prep_err_missing_sources", &[("files", &paths.join("\n"))]),
+        OutputDir(dir) => tf(lang, "prep_err_output_dir", &[("dir", dir)]),
+        EncoderUnavailable { codec, key } => tf(lang, "prep_err_encoder_unavailable", &[("codec", codec), ("key", key)]),
+        TrimInRemux(file) => tf(lang, "prep_err_trim_in_remux", &[("file", file)]),
+        TrimInVideoCopy(file) => tf(lang, "prep_err_trim_in_video_copy", &[("file", file)]),
+        SubtitleUnsupported { file, subtitle, target } => tf(
+            lang,
+            "prep_err_subtitle_unsupported",
+            &[("file", file), ("subtitle", subtitle), ("target", target)],
+        ),
+        BurnNeedsVideoReencode(file) => tf(lang, "prep_err_burn_needs_video_reencode", &[("file", file)]),
+        BurnNeedsSingleSubtitle(file) => tf(lang, "prep_err_burn_needs_single_subtitle", &[("file", file)]),
+        BurnSubtitleUnsupported { file, subtitle } => tf(
+            lang,
+            "prep_err_burn_subtitle_unsupported",
+            &[("file", file), ("subtitle", subtitle)],
+        ),
+        MergeNeedsTwoSegments => tf(lang, "prep_err_merge_needs_two_segments", &[]),
+        MergeSoftSubtitlesUnsupported { file } => tf(lang, "prep_err_merge_soft_subtitles", &[("file", file)]),
+    }
+}
+
 /// Seal `task` into a worker job. `batch_id` is allocated by the caller so
 /// event routing can ignore late messages from a previous run.
 ///
@@ -109,6 +213,7 @@ pub fn prepare_batch(
     if !missing.is_empty() {
         return Err(PrepareError::MissingSources(missing));
     }
+    validate_task_inputs(&params, &task.inputs)?;
 
     let output_dir = clean_path(&crate::settings::resolve_output_dir(&params.output_dir));
     let output_ready = std::fs::create_dir_all(&output_dir).is_ok() && Path::new(&output_dir).is_dir();
@@ -136,56 +241,6 @@ pub fn prepare_batch(
     };
 
     let extras: Vec<TaskExtras> = task.inputs.iter().map(|i| i.extras.clone()).collect();
-    if params.merge_sequence {
-        if task.inputs.len() < 2 {
-            return Err(PrepareError::MergeNeedsTwoSegments);
-        }
-        if let Some((input, _)) = task.inputs.iter().zip(extras.iter()).find(|(_, e)| !e.burn_in && !e.subtitles.is_empty()) {
-            return Err(PrepareError::MergeSoftSubtitlesUnsupported { file: file_name(&input.path) });
-        }
-    }
-    if params.remux_only {
-        if let Some((input, _)) = task.inputs.iter().zip(extras.iter()).find(|(_, e)| e.trim.is_some()) {
-            return Err(PrepareError::TrimInRemux(file_name(&input.path)));
-        }
-    }
-    if params.copies_video_stream() {
-        if let Some((input, _)) = task.inputs.iter().zip(extras.iter()).find(|(_, e)| e.trim.is_some()) {
-            return Err(PrepareError::TrimInVideoCopy(file_name(&input.path)));
-        }
-    }
-    for (input, e) in task.inputs.iter().zip(extras.iter()) {
-        if e.burn_in {
-            if !params.uses_video_encoder() {
-                return Err(PrepareError::BurnNeedsVideoReencode(file_name(&input.path)));
-            }
-            if e.subtitles.len() != 1 {
-                return Err(PrepareError::BurnNeedsSingleSubtitle(file_name(&input.path)));
-            }
-            if !p0::burn_in_supported(&e.subtitles[0]) {
-                return Err(PrepareError::BurnSubtitleUnsupported {
-                    file: file_name(&input.path),
-                    subtitle: file_name(&e.subtitles[0]),
-                });
-            }
-        }
-    }
-    if params.output_content != OutputContent::AudioOnly {
-        for (input, e) in task.inputs.iter().zip(extras.iter()) {
-            if e.burn_in {
-                // Burned subtitles are rendered to pixels; the target
-                // container never has to carry a subtitle track codec.
-                continue;
-            }
-            if let Some(bad) = e.subtitles.iter().find(|s| !p0::subtitle_supported(s, params.template.container)) {
-                return Err(PrepareError::SubtitleUnsupported {
-                    file: file_name(&input.path),
-                    subtitle: file_name(bad),
-                    target: params.template.label().to_string(),
-                });
-            }
-        }
-    }
 
     let effective_mode = naming::effective_file_name_mode(params.file_name_mode, &output_dir, &sources);
     let file_name_mode_forced = effective_mode != params.file_name_mode;
@@ -610,4 +665,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn validate_task_inputs_matches_prepare_batch_and_localizes_details() {
+        let dir = scratch("validate-parity");
+        let a = dir.join("a.mp4");
+        std::fs::write(&a, b"x").unwrap();
+        let out = dir.join("out");
+        let mut q = TaskQueue::new(1, 1);
+        let mut p = params("h264-mp4", &out);
+        p.remux_only = true;
+        let mut extras = TaskExtras::default();
+        extras.trim = FrameRange::new(0, 10);
+        let input = TaskInput { id: q.alloc_input_id(), path: a.to_string_lossy().into_owned(), extras };
+        let id = q.enqueue(p, vec![input.clone()]).unwrap();
+        let task = q.get(id).unwrap().clone();
+        let expected = prepare_batch(1, "ffmpeg", &task, 1, true).unwrap_err();
+        assert_eq!(expected, PrepareError::TrimInRemux("a.mp4".into()));
+        assert_eq!(validate_task_inputs(&task.params, &task.inputs), Err(expected.clone()));
+
+        let mut burn = params("h264-mp4", &out);
+        burn.remux_only = false;
+        let mut e = TaskExtras::default();
+        e.burn_in = true;
+        let mut bi = input.clone();
+        bi.id = q.alloc_input_id();
+        bi.extras = e;
+        let bid = q.enqueue(burn, vec![bi]).unwrap();
+        let btask = q.get(bid).unwrap().clone();
+        assert_eq!(validate_task_inputs(&btask.params, &btask.inputs), Err(PrepareError::BurnNeedsSingleSubtitle("a.mp4".into())));
+        assert_eq!(prepare_batch(2, "ffmpeg", &btask, 1, true).unwrap_err(), PrepareError::BurnNeedsSingleSubtitle("a.mp4".into()));
+
+        let mut soft = params("prores-mov", &out);
+        soft.backend_key = "prores_cpu".into();
+        let mut se = TaskExtras::default();
+        se.subtitles = vec![dir.join("a.ass").to_string_lossy().into_owned()];
+        let mut si = input.clone();
+        si.id = q.alloc_input_id();
+        si.extras = se;
+        let sid = q.enqueue(soft, vec![si]).unwrap();
+        let stask = q.get(sid).unwrap().clone();
+        let sub_err = validate_task_inputs(&stask.params, &stask.inputs).unwrap_err();
+        assert_eq!(prepare_batch(3, "ffmpeg", &stask, 1, true).unwrap_err(), sub_err);
+        for lang in [crate::i18n::Lang::En, crate::i18n::Lang::Zh, crate::i18n::Lang::Ja] {
+            let detail = prepare_error_detail(lang, &sub_err);
+            assert!(!detail.contains('{'), "unfilled placeholder in {detail}");
+            assert!(detail.contains("a.mp4") && detail.contains("a.ass"), "{detail}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
