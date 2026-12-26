@@ -1,0 +1,5 @@
+# Link the MSVC C runtime statically into the executable.
+# A clean Windows 10/11 install does not ship VCRUNTIME140.dll; without this the
+# installed app fails to start with "VCRUNTIME140.dll was not found".
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

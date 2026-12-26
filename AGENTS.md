@@ -65,7 +65,7 @@ Windows 10/11 x64 原生桌面应用：Rust + egui/eframe（glow），纯 Rust �
 
 `tests/`：默认单测/集成测试 + 以 `_e2e`、`pause_resume`、`test_hooks` 为代表的真实媒体 ignored 用例。改校验、滤镜、编码参数时先写能失败的测试，再用真实 FFmpeg 样本验证；不要只验能解码或容器时长。
 
-依赖与生成的运行库：`vendor/ffmpeg/`、`vendor/libmpv/`、`target/`、`dist/`、`build/`、`tmp/` 均被忽略，不进 git；FFmpeg/libmpv 由固定版本、SHA-256 校验的脚本获取。
+依赖与生成的运行库：`vendor/ffmpeg/`、`vendor/libmpv/`、`vendor/mesa/`、`target/`、`dist/`、`build/`、`tmp/` 均被忽略，不进 git；FFmpeg/libmpv/Mesa 由固定版本、SHA-256 校验的脚本获取。
 
 ## 6. 工作区与 Git
 

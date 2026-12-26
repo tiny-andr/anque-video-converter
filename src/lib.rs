@@ -15,6 +15,7 @@ pub mod explorer;
 pub mod estimate;
 pub mod ffmpeg;
 pub mod formats;
+pub mod gl_fallback;
 pub mod hdr2sdr;
 pub mod i18n;
 pub mod icons;

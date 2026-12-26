@@ -92,24 +92,25 @@ mod sys {
         pub fn GetModuleHandleW(name: *const u16) -> Hmodule;
     }
 
-    #[link(name = "opengl32")]
-    unsafe extern "system" {
-        fn wglGetProcAddress(name: *const c_char) -> *mut c_void;
-    }
-
     pub fn wide(s: &str) -> Vec<u16> {
         std::ffi::OsStr::new(s).encode_wide().chain(std::iter::once(0)).collect()
     }
 
     /// Resolver handed to libmpv when it creates its OpenGL renderer.
+    /// `opengl32.dll` is resolved at runtime (not a static import) so the app
+    /// can choose the bundled Mesa module on machines without OpenGL 2.0.
     pub unsafe extern "C" fn gl_proc(_ctx: *mut c_void, name: *const c_char) -> *mut c_void {
-        let p = wglGetProcAddress(name);
-        if !p.is_null() && p != usize::MAX as *mut c_void && p != 1 as *mut c_void && p != 2 as *mut c_void && p != 3 as *mut c_void {
-            return p;
-        }
         let module = GetModuleHandleW(wide("opengl32.dll").as_ptr());
         if module.is_null() {
             return std::ptr::null_mut();
+        }
+        let wgl_ptr = GetProcAddress(module, b"wglGetProcAddress\0".as_ptr() as *const c_char);
+        if !wgl_ptr.is_null() {
+            let wgl_get_proc_address: unsafe extern "system" fn(*const c_char) -> *mut c_void = std::mem::transmute(wgl_ptr);
+            let p = wgl_get_proc_address(name);
+            if !p.is_null() && p != usize::MAX as *mut c_void && p != 1 as *mut c_void && p != 2 as *mut c_void && p != 3 as *mut c_void {
+                return p;
+            }
         }
         GetProcAddress(module, name) as *mut c_void
     }

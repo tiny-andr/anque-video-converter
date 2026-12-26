@@ -81,3 +81,9 @@ opt-level = 2
 # (vendor/winit/src/platform_impl/windows/event_loop.rs, WM_DPICHANGED).
 [patch.crates-io]
 winit = { path = "vendor/winit" }
+# Dynamic WGL entry points so the app can activate bundled Mesa on systems
+# whose system OpenGL is only 1.1 (upstream statically imports opengl32.dll).
+glutin_wgl_sys = { path = "vendor/glutin_wgl_sys" }
+# Replace the last static wglCreateContext/MakeCurrent/DeleteContext imports
+# in glutin's WGL probe with the dynamic bindings above.
+glutin = { path = "vendor/glutin" }

@@ -27,6 +27,10 @@ vendor/ffmpeg/
 # hash-verified by vendor/fetch_libmpv.py. Releases ship it beside the exe.
 vendor/libmpv/
 
+# Mesa llvmpipe software OpenGL fallback (~62 MB), fetched and hash-verified
+# by vendor/fetch_mesa.py. Only loaded when the system OpenGL is older than 2.0.
+vendor/mesa/
+
 # Local design-tool runtime and sidecars. DESIGN.md and PRODUCT.md are the
 # committed design sources; Impeccable state stays on the authoring machine.
 .impeccable/

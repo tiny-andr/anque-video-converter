@@ -2,7 +2,7 @@
 setlocal EnableExtensions
 pushd "%~dp0"
 
-echo [1/3] Checking the pinned ffmpeg and libmpv runtimes ...
+echo [1/3] Checking the pinned ffmpeg, libmpv and Mesa runtimes ...
 where python >nul 2>nul
 if errorlevel 1 (
     echo [ERROR] Python 3 was not found on PATH. It is only used to fetch ffmpeg.
@@ -16,6 +16,11 @@ if errorlevel 1 (
 python "vendor\fetch_libmpv.py"
 if errorlevel 1 (
     echo [ERROR] could not obtain vendor\libmpv\libmpv-2.dll
+    goto :fail
+)
+python "vendor\fetch_mesa.py"
+if errorlevel 1 (
+    echo [ERROR] could not obtain the Mesa software OpenGL fallback in vendor\mesa
     goto :fail
 )
 

@@ -232,6 +232,11 @@ fn hide_owned_console_for_gui() {
 fn hide_owned_console_for_gui() {}
 
 fn main() -> eframe::Result<()> {
+    // Internal OpenGL probe helper: runs before anything else so it never
+    // touches the GUI, CLI parser or the bundled Mesa fallback.
+    if let Some(code) = anque_video_converter::gl_fallback::probe_child_exit_code() {
+        std::process::exit(code);
+    }
     // Explicit CLI commands/help/version stay headless and exit before any
     // eframe/winit initialization. Legacy GUI launches (no args, bare paths,
     // updater/Explorer flags) and the opt-in debug test server keep working.
@@ -257,6 +262,9 @@ fn main() -> eframe::Result<()> {
         other => std::process::exit(anque_video_converter::cli::run(other)),
     };
     hide_owned_console_for_gui();
+    // Select system OpenGL when it is at least 2.0; otherwise load the bundled
+    // Mesa software renderer before winit/glutin touches opengl32.dll.
+    anque_video_converter::gl_fallback::ensure_opengl_for_gui();
     let initial: Vec<String> = parsed.initial;
     let update_report: Option<std::path::PathBuf> = parsed.update_report;
     let opened_from_shell = parsed.shell_open;

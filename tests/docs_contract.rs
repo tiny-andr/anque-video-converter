@@ -219,6 +219,48 @@ fn markdown_docs() -> Vec<PathBuf> {
 }
 
 #[test]
+fn windows_release_statically_links_the_msvc_crt() {
+    let config = fs::read_to_string(repo_root().join(".cargo/config.toml"))
+        .expect("read .cargo/config.toml");
+    assert!(
+        config.contains("x86_64-pc-windows-msvc") && config.contains("+crt-static"),
+        ".cargo/config.toml must keep `[target.x86_64-pc-windows-msvc] rustflags = [\"-C\", \"target-feature=+crt-static\"]`; \
+         otherwise the installed app needs VCRUNTIME140.dll, which clean Windows 10/11 machines do not ship"
+    );
+}
+
+#[test]
+fn installer_offers_locales_tasks_and_forced_uninstall_cleanup() {
+    let script = fs::read_to_string(repo_root().join("installer/anque-video-converter.iss"))
+        .expect("read installer/anque-video-converter.iss");
+    for language in ["chinesesimplified", "english", "japanese"] {
+        assert!(script.contains(&format!("Name: \"{language}\"")), "installer is missing the `{language}` language choice");
+    }
+    let desktop = script.lines().find(|l| l.contains("Name: \"desktopicon\"")).expect("desktopicon task");
+    assert!(!desktop.contains("unchecked"), "desktop shortcut must be checked by default: {desktop}");
+    let autostart = script.lines().find(|l| l.contains("Name: \"autostart\"")).expect("autostart task");
+    assert!(autostart.contains("Flags: unchecked"), "autostart must be unchecked by default: {autostart}");
+    let launch = script
+        .lines()
+        .find(|l| l.trim_start().starts_with("Filename:") && l.contains("postinstall"))
+        .expect("postinstall launch entry");
+    assert!(launch.contains("skipifsilent"), "launch entry must stay postinstall-only: {launch}");
+    assert!(script.contains("ValueName: \"{#MyAutostartValueName}\""), "autostart Run registry value missing");
+    assert!(script.contains("function TerminateInstalledProcesses"), "uninstall must terminate running app processes");
+    assert!(script.contains("CurUninstallStepChanged"), "uninstall cleanup callback missing");
+    assert!(script.contains("WinTerminateProcess"), "uninstall must call TerminateProcess");
+}
+
+#[test]
+fn mesa_fallback_is_part_of_the_installer_payload() {
+    let script = fs::read_to_string(repo_root().join("installer/anque-video-converter.iss"))
+        .expect("read installer/anque-video-converter.iss");
+    assert!(script.contains("vendor\\mesa\\opengl32.dll") && script.contains("vendor\\mesa\\libgallium_wgl.dll"));
+    let build = fs::read_to_string(repo_root().join("build.bat")).expect("read build.bat");
+    assert!(build.contains("vendor\\fetch_mesa.py"), "build.bat must fetch and verify the Mesa fallback");
+}
+
+#[test]
 fn agent_doc_links_point_to_existing_files() {
     let root = repo_root();
     let mut broken = Vec::new();
