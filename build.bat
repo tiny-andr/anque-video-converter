@@ -70,7 +70,6 @@ if not exist "%INSTALLER%" (
 echo.
 echo [OK] %INSTALLER% is ready.
 echo      dist\ contains only this installer.
-echo      Auto-update payload (not in dist): target\release\anque_video_converter.exe
 popd
 exit /b 0
 

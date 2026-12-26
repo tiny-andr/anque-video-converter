@@ -18,10 +18,10 @@
 
 ## 发布（维护者）
 
-1. 只改 `Cargo.toml` 的 `version`，让测试报出的同步点一起对齐。
-2. 先上传不可变资产：原始 `target\release\anque_video_converter.exe` 给应用内更新，安装包给新用户。资产 URL 带版本号，发布后不复用。
-3. 用最终分发的原始 exe 计算 `sha256` 与 `size`，更新 `update.json` 和三语 notes，最后提交并推送清单。清单最后生效，出错时回滚清单即可停止提示。
-4. 不改已发布清单的语义；notes 写给从任意旧版直接升上来的用户。
+1. 只改 `Cargo.toml` 的 `version`，让测试报出的同步点一起对齐（`update.json` 的 `version` 必须同步，`docs_contract` 会检查）。
+2. 跑 `build.bat`，只得到 `dist\AnqueVideoConverter-Setup-<version>.exe`。
+3. 创建 tag 与 GitHub Release，只上传这一个安装包。不发布、不上传单文件独立版 exe（不要把 `target\release\anque_video_converter.exe` 作为 Release 资产），Release 也不挂许可证 txt。资产 URL 带版本号，发布后不复用。
+4. 新用户一律从 Release 下载最新安装包；`update.json` 只保留版本与三语 notes，不再指向可下载的单文件 exe。
 
 ## 发布记录
 
