@@ -1,18 +1,18 @@
 {
   "schema": 1,
-  "version": "1.1.1",
+  "version": "1.1.2",
   "channel": "stable",
-  "published_at": "2026-12-24T21:35:19Z",
+  "published_at": "2026-12-26T02:47:07Z",
   "notes": {
-    "zh": "• 新增原生无界面命令行：同一个 anque_video_converter.exe 通过 -h、run、session 等子命令完成探测、体积估算、转码、剪辑、字幕、合并与队列控制；双击或无参数启动仍进入原来的图形界面。\n• 编码器选择更简单：通常不用指定，自动优先可用硬件并回退 CPU；需要时可用 --accelerator auto|nvidia|amd|intel|cpu 按模板自动选择，encoders 会直接给出本机推荐。\n• 命令行支持逐行 JSON 事件与汇总、明确退出码、运行中暂停/继续/停止，以及可编排多任务和逐文件剪辑/字幕的 session；帮助、手册和 SKILL 文档提供中文、日语和英语说明。",
-    "ja": "• ネイティブのヘッドレス CLI を追加しました。同じ anque_video_converter.exe の -h、run、session などのサブコマンドで、プローブ、サイズ見積もり、変換、トリム、字幕、結合、キューの操作ができます。ダブルクリックや引数なしの起動は従来どおり GUI です。\n• エンコーダーの選択が簡単になりました。通常は指定不要で、使えるハードウェアを優先し、なければ CPU に回ります。必要なら --accelerator auto|nvidia|amd|intel|cpu がテンプレートに合わせて選び、encoders はこの PC でのおすすめを表示します。\n• CLI は NDJSON のイベントと集計、明確な終了コード、実行中の一時停止・再開・停止に対応し、session では複数タスクやファイルごとのトリム・字幕を扱えます。ヘルプ、マニュアル、SKILL ドキュメントは中国語・日本語・英語で用意しました。",
-    "en": "• New native headless CLI: the same anque_video_converter.exe handles probing, size estimates, transcoding, trimming, subtitles, merging and queue control through -h, run, session and other subcommands. Double-click or launch with no arguments still opens the GUI.\n• Easier encoder choice: normally specify nothing; automatic selection prefers working hardware and falls back to CPU. When needed, --accelerator auto|nvidia|amd|intel|cpu maps to the right encoder for the chosen template, and encoders shows the real recommendation for this PC.\n• Command-line runs emit NDJSON events and a summary, return clear exit codes, accept pause/resume/stop while running, and session supports multi-task queues plus per-file trim and subtitles. Help, the manual and the SKILL document ship in Chinese, Japanese and English."
+    "zh": "• 新增出队前预检和清楚的失败说明：不兼容的剪辑、字幕或合并设置会在加入队列前被拦下，失败文件也会直接说明原因和改法。\n• 任务队列更好用：开始按钮同样先冻结任务快照，编码器探测完成前自动等待；可展开每个文件的处理状态和输出位置，一键重跑失败项，并保留原任务记录。\n• 添加文件更省心：按自然数字顺序排列，支持带 BOM 的 UTF-8/UTF-16 list.txt 和含 junction 的文件夹，并明确提示被跳过的非视频文件。\n• 字幕、剪辑与键盘操作更顺手：字幕修改可先预览再应用，可跳过不兼容的字幕或一键移除合并草稿里的软字幕，按播放器当前帧精确设置剪辑边界；常用控件支持屏幕阅读器和键盘操作。\n• 命令行说明支持中文、日语和英语切换，NDJSON 输出保持不变。",
+    "ja": "• キューに入る前の事前チェックと分かりやすい失敗説明を追加しました。互換性のないトリム・字幕・結合設定は追加前に止まり、失敗したファイルは原因と直し方をそのまま表示します。\n• タスクキューを使いやすくしました。開始ボタンもタスクのスナップショットを固定し、エンコーダーの確認が終わるまで自動で待機します。ファイルごとの状態と出力先を開けて確認でき、失敗項目だけを新しいタスクとして再実行し、元の記録は残せます。\n• ファイル追加が楽になりました。自然な番号順に並べ、BOM 付き UTF-8/UTF-16 の list.txt やジャンクションを含むフォルダーに対応し、スキップした非動画ファイルを分かりやすく知らせます。\n• 字幕・トリム・キーボード操作を改善しました。字幕の変更は適用前に確認でき、互換性のない字幕の除外や結合ドラフトからのソフト字幕の一括削除、プレーヤーの現在フレームでのトリム境界設定ができます。一般的なコントロールはスクリーンリーダーとキーボードに対応しています。\n• コマンドラインの説明を中国語・日本語・英語で切り替えられます。NDJSON 出力は変わりません。",
+    "en": "• Added pre-flight checks and clear failure explanations: incompatible trim, subtitle or merge settings are stopped before queueing, and failed files explain the reason and how to fix it.\n• Better task queue workflow: Start freezes the same task snapshot as before, waits automatically for encoder probing, shows each file's status and output path, and lets you rerun only failed items as a new task while keeping the original card.\n• Easier file adding: natural numeric ordering, UTF-8/UTF-16 list.txt with BOM, junction-safe folder scanning, and visible feedback for skipped non-video files.\n• Smoother subtitles, trimming and keyboard use: stage subtitle edits before applying, skip incompatible subtitles, remove soft subtitles from a merge draft in one click, set trim bounds on the exact playhead frame, and use screen readers or the keyboard with common controls.\n• Command-line narration now switches between Chinese, Japanese and English while NDJSON output stays unchanged."
   },
   "downloads": {
     "windows-x86_64": {
-      "url": "https://github.com/tiny-andr/anque-video-converter/releases/download/v1.1.1/anque_video_converter.exe",
-      "sha256": "b3304973a1fcd902364f3aca83fe8446818bc5c7cd7f030b8937380e3d6bd97f",
-      "size": 119981056
+      "url": "https://github.com/tiny-andr/anque-video-converter/releases/download/v1.1.2/anque_video_converter.exe",
+      "sha256": "8a3513d490afef7bb4b0867083823b58ce96d96f3ed4e19f790ade48cb514da3",
+      "size": 120419328
     }
   }
 }

@@ -2,7 +2,7 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md) | **日本語**
 
-動画をまとめて複数の形式へ変換する Windows デスクトップ アプリです。1.1.1 は最新の **Rust + egui** ネイティブ版で、複数のコーデック・コンテナと **出力テンプレート** の選択（既定は **H.264/AVC + AAC + MP4**）、フレーム単位のトリム、目標サイズ指定エンコード、順序付き結合、字幕、UI 拡縮、エクスプローラー連携、ネイティブのヘッドレス CLI、標準 Windows インストーラーを備えています。製品名とリポジトリ名は **Anque Video Converter** / `anque-video-converter` です。
+動画をまとめて複数の形式へ変換する Windows デスクトップ アプリです。1.1.2 は最新の **Rust + egui** ネイティブ版で、複数のコーデック・コンテナと **出力テンプレート** の選択（既定は **H.264/AVC + AAC + MP4**）、フレーム単位のトリム、目標サイズ指定エンコード、順序付き結合、字幕、UI 拡縮、エクスプローラー連携、ネイティブのヘッドレス CLI、標準 Windows インストーラーを備えています。製品名とリポジトリ名は **Anque Video Converter** / `anque-video-converter` です。
 
 ![Anque Video Converter ライトテーマ](docs/screenshot-light-en.png)
 
