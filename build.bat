@@ -2,7 +2,7 @@
 setlocal EnableExtensions
 pushd "%~dp0"
 
-echo [1/4] Checking the pinned ffmpeg and libmpv runtimes ...
+echo [1/3] Checking the pinned ffmpeg and libmpv runtimes ...
 where python >nul 2>nul
 if errorlevel 1 (
     echo [ERROR] Python 3 was not found on PATH. It is only used to fetch ffmpeg.
@@ -27,7 +27,7 @@ if not defined APP_VERSION (
 )
 
 echo.
-echo [2/4] Building Anque Video Converter %APP_VERSION% with Rust + egui ...
+echo [2/3] Building Anque Video Converter %APP_VERSION% with Rust + egui ...
 where cargo >nul 2>nul
 if errorlevel 1 (
     echo [ERROR] cargo was not found. Install Rust from https://rustup.rs first.
@@ -40,24 +40,7 @@ if errorlevel 1 (
 )
 
 echo.
-echo [3/4] Staging dist\ ...
-if not exist "dist" mkdir "dist"
-copy /Y "target\release\anque_video_converter.exe" "dist\anque_video_converter.exe" >nul
-if errorlevel 1 (
-    echo [ERROR] could not copy the executable into dist
-    goto :fail
-)
-copy /Y "LICENSE" "dist\LICENSE.txt" >nul
-copy /Y "vendor\ffmpeg\LICENSE" "dist\FFmpeg-LICENSE.txt" >nul
-copy /Y "vendor\ffmpeg\README-ffmpeg.txt" "dist\FFmpeg-README.txt" >nul
-copy /Y "vendor\libmpv\libmpv-2.dll" "dist\libmpv-2.dll" >nul
-if errorlevel 1 (
-    echo [ERROR] could not copy libmpv-2.dll into dist
-    goto :fail
-)
-
-echo.
-echo [4/4] Building the Windows installer ...
+echo [3/3] Building the Windows installer ...
 set "ISCC_EXE="
 if defined ISCC if exist "%ISCC%" set "ISCC_EXE=%ISCC%"
 if not defined ISCC_EXE (
@@ -72,6 +55,7 @@ if not defined ISCC_EXE (
     echo [ERROR] Inno Setup 6 was not found. Install it or set ISCC to the full path of ISCC.exe.
     goto :fail
 )
+if exist "dist" rd /s /q "dist"
 "%ISCC_EXE%" /DMyAppVersion=%APP_VERSION% "installer\anque-video-converter.iss"
 if errorlevel 1 (
     echo [ERROR] Inno Setup compilation failed
@@ -85,8 +69,8 @@ if not exist "%INSTALLER%" (
 
 echo.
 echo [OK] %INSTALLER% is ready.
-echo      Update payload: dist\anque_video_converter.exe (ffmpeg is embedded inside it).
-echo      License notices are in dist\.
+echo      dist\ contains only this installer.
+echo      Auto-update payload (not in dist): target\release\anque_video_converter.exe
 popd
 exit /b 0
 

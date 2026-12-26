@@ -51,11 +51,10 @@ Name: "chinesesimplified"; MessagesFile: "compiler:Languages\ChineseSimplified.i
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
 
 [Files]
-Source: "..\dist\{#MyAppExe}"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\dist\libmpv-2.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\dist\LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\dist\FFmpeg-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\dist\FFmpeg-README.txt"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\target\release\{#MyAppExe}"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\vendor\libmpv\libmpv-2.dll"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
+Source: "..\FFmpeg-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExe}"

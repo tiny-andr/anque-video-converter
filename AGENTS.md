@@ -40,7 +40,7 @@ Windows 10/11 x64 原生桌面应用：Rust + egui/eframe（glow），纯 Rust �
 | 测试接口默认套件 | `cargo test --offline --locked --features test-hooks`（debug，不碰 `target/release`）；需要带接口的可执行文件给 `tools/test-hooks-smoke.ps1` 时用 `cargo build --offline --locked --features bundled,test-hooks`，产物在 `target/debug/anque_video_converter.exe`。`build.rs` 直接拒绝 release + `test-hooks`，不要再想办法把测试接口编进 `target/release` |
 | 真实媒体 E2E | `#[ignore]` 用例会启动真实 FFmpeg，按需跑相关文件，例如 `cargo test --offline --locked --test p1_e2e -- --ignored --test-threads=1`；不要用默认套件全绿冒充实跑过 E2E |
 | 常规发行构建 | `cargo build --release --offline --locked`，更新 `target/release/anque_video_converter.exe`；用户实测的是这个 release 二进制，只跑 debug 或只跑测试不算交付 |
-| 完整打包 | `build.bat`：校验/获取固定版本运行时 → `--features bundled` 构建 → 暂存 `dist\` → Inno Setup 6 生成安装包；会动 `dist/`，只在需要打包或发版时跑 |
+| 完整打包 | `build.bat`：校验/获取固定版本运行时 → `--features bundled` 构建 → Inno Setup 6 生成安装包（`dist/` 只含安装包，不生成任何其他文件）；会清空重建 `dist/`，只在需要打包或发版时跑 |
 
 - 改动代码或影响运行行为的资源后，跑相关测试并完成规范 release 构建；构建日志/临时产物放 `tmp/`，收尾清理自己的临时文件。
 - `cargo test --offline --locked --test docs_contract` 锁定文档契约：`DESIGN.md` frontmatter 色板必须等于 `src/theme.rs` 调色板，`update.json` 版本必须等于 `Cargo.toml`，文档内相对链接必须有效。改主题、版本、文档时一起对齐。

@@ -96,7 +96,7 @@ cargo run --release --features bundled
 
 - `--features bundled` 会把 `vendor\ffmpeg\ffmpeg.exe` 嵌进可执行文件。获取脚本下载固定版本并校验 SHA-256。
 - 不带该特性的 `cargo run`（调试）或 `cargo build --release` 生成较小的程序：开发时使用校验过的 vendor 二进制，运行时也可找 exe 旁边的 `ffmpeg\` 或 `PATH`。
-- `build.bat` 会获取 ffmpeg、以 `bundled` 构建，把 `dist\anque_video_converter.exe` 与许可说明整理到 `dist\`，并用 Inno Setup 6 生成 Windows 安装器 `dist\AnqueVideoConverter-Setup-<版本>.exe`（按当前用户安装、带开始菜单快捷方式、可选桌面快捷方式和卸载程序）。
+- `build.bat` 会获取 ffmpeg、以 `bundled` 构建，并用 Inno Setup 6 生成 Windows 安装器 `dist\AnqueVideoConverter-Setup-<版本>.exe`（`dist\` 目录只包含该安装包；按当前用户安装、带开始菜单快捷方式、可选桌面快捷方式和卸载程序）。
 - `cargo test --offline` 运行单元与集成测试（核心 ffmpeg 参数、命名、进度解析、设置、i18n、不覆盖已有文件的发布路径，以及更新器的静态清单、流式下载、校验、原子替换、回滚与结果报告）。
 
 Rust 模块划分、设计说明与验证记录见 [DEVELOPMENT.md](DEVELOPMENT.md)。

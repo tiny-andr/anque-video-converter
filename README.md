@@ -96,7 +96,7 @@ cargo run --release --features bundled
 
 - `--features bundled` embeds `vendor\ffmpeg\ffmpeg.exe` into the executable. The fetch script downloads a pinned release and verifies its SHA-256.
 - `cargo run` (debug) or `cargo build --release` without the feature builds a smaller app that uses the verified vendor binary during development, or an ffmpeg beside the exe / on `PATH`.
-- `build.bat` fetches ffmpeg, builds with `bundled`, stages `dist\anque_video_converter.exe` with the license notices, and builds the Windows installer `dist\AnqueVideoConverter-Setup-<version>.exe` with Inno Setup 6 (per-user install, Start Menu shortcut, optional desktop shortcut and uninstaller).
+- `build.bat` fetches ffmpeg, builds with `bundled`, and builds the Windows installer `dist\AnqueVideoConverter-Setup-<version>.exe` with Inno Setup 6 (`dist\` contains only the installer; per-user install, Start Menu shortcut, optional desktop shortcut and uninstaller).
 - `cargo test --offline` runs the unit and integration tests (core parameters, naming, progress parsing, settings, i18n, the no-overwrite publish path, and the updater's static manifest, streaming download, verification, atomic swap, rollback and result report).
 
 See [DEVELOPMENT.md](DEVELOPMENT.md) for the Rust module map, design notes, and verification details.
