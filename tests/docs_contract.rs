@@ -249,6 +249,10 @@ fn installer_offers_locales_tasks_and_forced_uninstall_cleanup() {
     assert!(script.contains("function TerminateInstalledProcesses"), "uninstall must terminate running app processes");
     assert!(script.contains("CurUninstallStepChanged"), "uninstall cleanup callback missing");
     assert!(script.contains("WinTerminateProcess"), "uninstall must call TerminateProcess");
+    assert!(
+        script.contains("[InstallDelete]") && script.contains("{app}\\FFmpeg-README.txt"),
+        "upgrades must remove the retired FFmpeg-README.txt left by older installers"
+    );
 }
 
 #[test]

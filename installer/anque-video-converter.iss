@@ -77,6 +77,10 @@ Source: "..\vendor\mesa\libgallium_wgl.dll"; DestDir: "{app}\mesa"; Flags: ignor
 Source: "..\LICENSE"; DestDir: "{app}"; DestName: "LICENSE.txt"; Flags: ignoreversion
 Source: "..\FFmpeg-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 
+[InstallDelete]
+; Retired from older releases; the current installer no longer ships this file.
+Type: files; Name: "{app}\FFmpeg-README.txt"
+
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExe}"; Tasks: desktopicon
