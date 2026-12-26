@@ -12,6 +12,7 @@ use eframe::egui::{
     ViewportCommand,
 };
 
+use crate::a11y::{self, ButtonSemantic};
 use crate::estimate::{EstimateRequest, EstimateWindow, SampleEstimator};
 use crate::ffmpeg::FfmpegSource;
 use crate::hdr2sdr::HdrSource;
@@ -1025,6 +1026,8 @@ fn button_text_budget(rect_w: f32, has_icon: bool) -> f32 {
 /// Shared activation test for custom `ui.interact` controls: pointer click or
 /// Enter/Space while that exact control holds keyboard focus.
 fn clicked_or_key(ui: &Ui, r: &egui::Response, enabled: bool) -> bool {
+    // AccessKit's Toggle/SelectionItem/Invoke requests arrive as a synthetic
+    // click on click-sensed widgets; it feeds this same pointer/keyboard path.
     enabled && (r.clicked() || (r.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space))))
 }
 
@@ -4519,12 +4522,37 @@ impl ConverterApp {
         font: FontId,
         radius: u8,
     ) -> (Response, bool) {
+        self.button_ex(ui, rect, id, label, icon, kind, enabled, font, radius, ButtonSemantic::Push)
+    }
+
+    /// Shared custom-painted button. `semantic` only describes the control to
+    /// assistive technology; pointer, keyboard and command handling below stay
+    /// one path for every flavour.
+    #[allow(clippy::too_many_arguments)]
+    fn button_ex(
+        &self,
+        ui: &mut Ui,
+        rect: Rect,
+        id: Id,
+        label: &str,
+        icon: Option<Icon>,
+        kind: BtnKind,
+        enabled: bool,
+        font: FontId,
+        radius: u8,
+        semantic: ButtonSemantic,
+    ) -> (Response, bool) {
         let p = &self.pal;
         // A parent `ui.disable()` used while a modal owns input must also silence
         // our custom-painted buttons (including their Enter/Space shortcut).
         let enabled = enabled && ui.is_enabled();
         let sense = if enabled { Sense::click() } else { Sense::hover() };
         let mut resp = ui.interact(rect, id, sense);
+        match semantic {
+            ButtonSemantic::Push => a11y::button(&resp, enabled, label),
+            ButtonSemantic::Radio(selected) => a11y::radio(&resp, enabled, selected, label),
+            ButtonSemantic::Disclosure(expanded) => a11y::disclosure(&resp, enabled, expanded, label),
+        }
         if enabled {
             resp = resp.on_hover_cursor(CursorIcon::PointingHand);
         }
@@ -4557,7 +4585,11 @@ impl ConverterApp {
         }
         let tx = start_x + icon_w;
         painter.text(pos2(tx, rect.center().y), Align2::LEFT_CENTER, shown_label, font, fg);
-        let clicked = enabled && (resp.clicked() || key_click);
+        let at_action = match semantic {
+            ButtonSemantic::Disclosure(expanded) => a11y::disclosure_action(ui, &resp, enabled, expanded),
+            _ => false,
+        };
+        let clicked = enabled && (resp.clicked() || key_click || at_action);
         (resp, clicked)
     }
 
@@ -4822,7 +4854,9 @@ impl ConverterApp {
                 // Registered before every real control so it only wins hit-testing on
                 // inert canvas space. Clicking controls, rows, scrollbar handles keeps
                 // selection; clicking genuine blank space dismisses it.
-                let blank_click = ui.interact(full, Id::new("canvas_blank_dismiss"), Sense::click());
+                // Inert canvas hit area only: never a keyboard tab stop and
+                // never an accessibility control.
+                let blank_click = ui.interact(full, Id::new("canvas_blank_dismiss"), Sense::CLICK);
                 self.draw_header(ui, ctx, header, &mut actions);
                 self.draw_sidebar(ui, ctx, sidebar, &mut actions);
                 self.draw_queue(ui, ctx, queue, drop_hover, now as f32, &mut actions);
@@ -4967,6 +5001,8 @@ impl ConverterApp {
         let theme_rect = Rect::from_center_size(pos2(x - 17.0, cy), Vec2::splat(34.0));
         x -= 34.0 + 8.0;
         let (resp, clicked) = self.button(ui, theme_rect, Id::new("btn_theme"), "", None, BtnKind::Ghost, true, theme::font(theme::scale::COMPACT), 9);
+        // Icon-only on screen; give assistive technology the localized action.
+        a11y::button(&resp, ui.is_enabled(), tr(lang, "tip_theme"));
         let hovered = resp.hovered();
         let glyph_bg = if hovered { p.raised } else { p.bar };
         let glyph_col = if hovered { p.accent_text } else { p.muted };
@@ -5002,6 +5038,9 @@ impl ConverterApp {
             let cell = Rect::from_min_size(pos2(pill_rect.left() + 3.0 + off, pill_rect.top() + 3.0), vec2(*sw, 26.0));
             let active = *l == lang;
             let r = ui.interact(cell, Id::new(("lang_seg", l.key())), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            // Language options are spoken by their autonym, not just the
+            // two-letter painted badge, and report the active selection.
+            a11y::radio(&r, ui.is_enabled(), active, l.autonym());
             let key_click = r.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space));
             if active {
                 painter.text(cell.center(), Align2::CENTER_CENTER, *label, theme::font(theme::scale::COMPACT), p.accent_text);
@@ -5036,6 +5075,7 @@ impl ConverterApp {
         let sr = ui
             .interact(settings_rect, Id::new("btn_settings"), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
+        a11y::button(&sr, ui.is_enabled(), settings_label);
         let skey = sr.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space));
         let shov = sr.hovered();
         let (sfill, sstroke, sfg) = if settings_open {
@@ -5073,6 +5113,7 @@ impl ConverterApp {
         let lw = self.measure_button(ui, log_label, Some(Icon::List), log_font.clone(), 11.0);
         let log_rect = Rect::from_center_size(pos2(x - lw / 2.0, cy), vec2(lw, 32.0));
         let lr = ui.interact(log_rect, Id::new("btn_log"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+        a11y::button(&lr, ui.is_enabled(), log_label);
         let lkey = lr.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space));
         let lhov = lr.hovered();
         let (lfill, lstroke, lfg) = if log_open {
@@ -5138,6 +5179,8 @@ impl ConverterApp {
         // Quiet shortcut: open the output folder.
         let out_rect = Rect::from_center_size(pos2(right - 18.0, cy), Vec2::splat(36.0));
         let (oresp, oclicked) = self.button(ui, out_rect, Id::new("btn_open_output"), "", None, BtnKind::Ghost, true, theme::font(theme::scale::COMPACT), 9);
+        // Icon-only on screen; keep its action named in every language.
+        a11y::button(&oresp, ui.is_enabled(), tr(lang, "menu_open_output"));
         let ohover = oresp.hovered();
         icons::output_folder(&painter, Rect::from_center_size(out_rect.center(), Vec2::splat(17.0)), if ohover { p.accent_text } else { p.muted }, 1.6);
         let _ = oresp.on_hover_text(tr(lang, "menu_open_output"));

@@ -6,6 +6,7 @@
 // deliberately (not with a blind mechanical replacement).
 #![allow(deprecated)]
 
+pub mod a11y;
 pub mod app;
 pub mod batch_plan;
 pub mod cli;

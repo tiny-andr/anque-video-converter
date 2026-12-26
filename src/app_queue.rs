@@ -564,6 +564,7 @@ impl ConverterApp {
                     painter.rect_filled(row, CornerRadius::same(4), with_alpha(p.danger, 0.16));
                 }
                 let resp = ui.interact(row, Id::new(("err_file_pick", failed.id)), Sense::click());
+                a11y::list_item(&resp, ui.is_enabled(), selected, &failed.name);
                 if resp.hovered() && !selected {
                     painter.rect_filled(row, CornerRadius::same(4), p.row_hover);
                 }
@@ -647,6 +648,11 @@ impl ConverterApp {
             let row_clickable = matches!(view.status, RowStatus::Failed { .. });
             let resp = ui.interact(row, Id::new(("task_file_row", task.id, view.id)), if row_clickable { Sense::click() } else { Sense::hover() });
             if row_clickable {
+                a11y::button(&resp, ui.is_enabled(), format!("{}: {}", view.name, status_text));
+            } else {
+                a11y::text(&resp, format!("{}: {}", view.name, status_text));
+            }
+            if row_clickable {
                 if resp.hovered() {
                     painter.rect_filled(row, CornerRadius::same(6), p.row_hover);
                 }
@@ -714,7 +720,10 @@ impl ConverterApp {
             painter.rect_stroke(kind_btn.expand(1.0), CornerRadius::same(9), Stroke::new(1.5, p.accent), StrokeKind::Inside);
         }
         let kind = self.now_params().kind();
-        painter.text(pos2(kind_btn.left() + 12.0, kind_btn.center().y), Align2::LEFT_CENTER, tr(lang, kind.label_key()), theme::font(theme::scale::COMPACT), p.text);
+        let kind_label = tr(lang, kind.label_key());
+        a11y::disclosure(&kind_resp, ui.is_enabled(), self.task_menu_open, kind_label);
+        a11y::describe(&kind_resp, step1_label);
+        painter.text(pos2(kind_btn.left() + 12.0, kind_btn.center().y), Align2::LEFT_CENTER, kind_label, theme::font(theme::scale::COMPACT), p.text);
         let kind_chev = Rect::from_center_size(pos2(kind_btn.right() - 16.0, kind_btn.center().y), Vec2::splat(10.0));
         if self.task_menu_open {
             icons::chevron_up(&painter, kind_chev, p.accent_text, 1.6);
@@ -722,7 +731,7 @@ impl ConverterApp {
             icons::chevron_down(&painter, kind_chev, p.muted, 1.6);
         }
         let task_menu_anchor = Some(kind_btn);
-        if kind_resp.clicked() {
+        if kind_resp.clicked() || a11y::disclosure_action(ui, &kind_resp, ui.is_enabled(), self.task_menu_open) {
             actions.push(Action::ToggleTaskMenu);
         }
         if kind_resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space)) {
@@ -791,13 +800,14 @@ impl ConverterApp {
         let draft_toggle = ui
             .interact(draft_toggle_rect, Id::new("draft_toggle"), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
+        a11y::disclosure(&draft_toggle, ui.is_enabled(), !self.draft_collapsed, raw_title);
         let draft_chev = Rect::from_center_size(pos2(x0 + 5.0, header_mid), Vec2::splat(10.0));
         if self.draft_collapsed {
             icons::chevron_down(&painter, draft_chev, if draft_toggle.hovered() { p.text } else { p.muted }, 1.6);
         } else {
             icons::chevron_up(&painter, draft_chev, if draft_toggle.hovered() { p.text } else { p.muted }, 1.6);
         }
-        if draft_toggle.clicked() {
+        if draft_toggle.clicked() || a11y::disclosure_action(ui, &draft_toggle, ui.is_enabled(), !self.draft_collapsed) {
             actions.push(Action::ToggleDraftCollapsed);
         }
         let draft_tip = if self.draft_collapsed { tr(lang, "expand_section") } else { tr(lang, "collapse_section") };
@@ -856,6 +866,11 @@ impl ConverterApp {
                 let r_clear = Rect::from_min_size(pos2(rx - w_clear, header_mid - 15.0), vec2(w_clear, 30.0));
                 rx -= w_clear + 6.0;
                 let (cresp, cclick) = self.button(ui, r_clear, Id::new("btn_clear_queue"), clear_label, Some(Icon::Trash), BtnKind::Ghost, true, btn_font.clone(), 8);
+                if clear_label.is_empty() {
+                    // Compact layout paints only the trash icon; do not leave
+                    // the accessible name empty.
+                    a11y::button(&cresp, ui.is_enabled(), tr(lang, "clear_queue"));
+                }
                 if !labelled {
                     let _ = cresp.on_hover_text(tr(lang, "clear_queue"));
                 }
@@ -987,6 +1002,7 @@ impl ConverterApp {
             }
             let close_rect = Rect::from_center_size(pos2(banner.right() - pad - 10.0, banner.top() + pad + 2.0), Vec2::splat(24.0));
             let cr = ui.interact(close_rect, Id::new("notice_close"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+            a11y::button(&cr, ui.is_enabled(), tr(lang, "dismiss"));
             if cr.hovered() {
                 painter.circle_filled(close_rect.center(), 11.0, with_alpha(p.text, 0.08));
             }
@@ -1097,13 +1113,14 @@ impl ConverterApp {
         let tasks_toggle = ui
             .interact(tasks_toggle_rect, Id::new("tasks_toggle"), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
+        a11y::disclosure(&tasks_toggle, ui.is_enabled(), !self.tasks_collapsed, tr(lang, "tasks_section_title"));
         let tasks_chev = Rect::from_center_size(pos2(x0 + 5.0, tasks_header_mid), Vec2::splat(10.0));
         if self.tasks_collapsed {
             icons::chevron_down(&painter, tasks_chev, if tasks_toggle.hovered() { p.text } else { p.muted }, 1.6);
         } else {
             icons::chevron_up(&painter, tasks_chev, if tasks_toggle.hovered() { p.text } else { p.muted }, 1.6);
         }
-        if tasks_toggle.clicked() {
+        if tasks_toggle.clicked() || a11y::disclosure_action(ui, &tasks_toggle, ui.is_enabled(), !self.tasks_collapsed) {
             actions.push(Action::ToggleTasksCollapsed);
         }
         let tasks_tip = if self.tasks_collapsed { tr(lang, "expand_section") } else { tr(lang, "collapse_section") };
@@ -1116,6 +1133,13 @@ impl ConverterApp {
         let any_checked = tasks_snapshot.iter().any(|t| !t.state.is_completed() && t.checked);
         let cb = Rect::from_center_size(pos2(ttitle.right() + 22.0, tasks_header_mid), Vec2::splat(16.0));
         let master = ui.interact(cb.expand(5.0), Id::new("tasks_master_check"), if busy || active_total == 0 { Sense::hover() } else { Sense::click() });
+        a11y::tri_state_checkbox(
+            &master,
+            !busy && active_total > 0 && ui.is_enabled(),
+            all_checked,
+            any_checked && !all_checked,
+            tr(lang, "a11y_select_all_tasks"),
+        );
         let mc_active = all_checked || any_checked;
         painter.rect_filled(cb, CornerRadius::same(4), if all_checked { p.accent } else if any_checked { p.accent_tint } else { p.well });
         painter.rect_stroke(cb, CornerRadius::same(4), Stroke::new(1.0, if mc_active { p.accent_border } else { p.line_strong }), StrokeKind::Inside);
@@ -1188,6 +1212,8 @@ impl ConverterApp {
         let can_plus = can_conc && self.concurrency < 16;
         let mr = ui.interact(minus_r, Id::new("conc_minus"), if can_minus { Sense::click() } else { Sense::hover() });
         let pr = ui.interact(plus_r, Id::new("conc_plus"), if can_plus { Sense::click() } else { Sense::hover() });
+        a11y::button(&mr, can_minus && ui.is_enabled(), tr(lang, "a11y_decrease_concurrency"));
+        a11y::button(&pr, can_plus && ui.is_enabled(), tr(lang, "a11y_increase_concurrency"));
         icons::minus(&painter, Rect::from_center_size(minus_r.center(), Vec2::splat(11.0)), if can_minus { if mr.hovered() { p.accent_text } else { p.text } } else { p.disabled }, 1.6);
         icons::plus(&painter, Rect::from_center_size(plus_r.center(), Vec2::splat(11.0)), if can_plus { if pr.hovered() { p.accent_text } else { p.text } } else { p.disabled }, 1.6);
         painter.text(stepper.center(), Align2::CENTER_CENTER, self.concurrency.to_string(), theme::font(theme::scale::BODY), if can_conc { p.text } else { p.muted });
@@ -1284,6 +1310,50 @@ impl ConverterApp {
                     let base_h = if enter_progress < 1.0 { (TASK_CARD_H * back.max(0.0)).clamp(8.0, TASK_CARD_H * 1.04) } else { TASK_CARD_H };
                     let card_h = base_h + if enter_progress >= 1.0 { error_extra.max(files_extra) } else { 0.0 };
                     let (rect, resp) = ui.allocate_exact_size(vec2(width, card_h), Sense::click());
+                    let task_a11y_name = Self::task_display_name(task, lang);
+                    // The right-hand status is painted, so give assistive technology
+                    // the same live outcome/progress plus the frozen recipe as the
+                    // item's description. It is recomputed every frame from the same
+                    // task/batch state that paints the badge.
+                    let task_a11y_status = if is_running {
+                        let (pct, paused_now) = self
+                            .batch
+                            .as_ref()
+                            .filter(|b| b.task_id == id)
+                            .map(|b| {
+                                let total = b.total.max(1) as f32;
+                                let sum: f32 = b.displayed.iter().map(|v| *v as f32).sum();
+                                (((sum / total).clamp(0.0, 1.0) * 100.0).floor() as i64, self.lifecycle == Lifecycle::Paused)
+                            })
+                            .unwrap_or((0, false));
+                        format!("{} · {pct}%", tr(lang, if paused_now { "paused" } else { "a11y_task_running" }))
+                    } else if is_editing {
+                        tr(lang, "editing_badge").to_string()
+                    } else if is_completed {
+                        let (done, failed) = task.state.completion_counts().unwrap_or((0, 0));
+                        if failed == 0 && done > 0 {
+                            tr(lang, "task_status_done").to_string()
+                        } else {
+                            tr(lang, if done == 0 { "task_status_failed" } else { "task_status_partial" }).to_string()
+                        }
+                    } else if task.state.is_interrupted() {
+                        tr(lang, "task_status_interrupted").to_string()
+                    } else if busy && task.checked {
+                        tr(lang, "task_status_future").to_string()
+                    } else if !task.checked {
+                        tr(lang, "task_status_unchecked").to_string()
+                    } else {
+                        tr(lang, "task_status_queued").to_string()
+                    };
+                    // Put the live status in the item's own name so it is visible to
+                    // every UIA client, not only those that read FullDescription.
+                    a11y::list_item(
+                        &resp,
+                        input_allowed && ui.is_enabled(),
+                        self.task_focus == Some(id),
+                        format!("{task_a11y_name} — {task_a11y_status}"),
+                    );
+                    a11y::describe(&resp, self.task_summary_with_inputs(&task.params, task.inputs.len()));
                     if scroll_to == Some(id) {
                         ui.scroll_to_rect(rect, None);
                         self.scroll_task_to = None;
@@ -1341,6 +1411,9 @@ impl ConverterApp {
                     let cb = Rect::from_center_size(pos2(rect.left() + 24.0, cy), Vec2::splat(17.0));
                     let cb_selectable = !busy && click_allowed && !is_completed;
                     let mut cb_resp = ui.interact(cb.expand(5.0), Id::new(("task_cb", id)), if cb_selectable { Sense::click() } else { Sense::hover() });
+                    if !is_completed {
+                        a11y::checkbox(&cb_resp, cb_selectable && ui.is_enabled(), task.checked, &task_a11y_name);
+                    }
                     if cb_selectable {
                         cb_resp = cb_resp.on_hover_cursor(CursorIcon::PointingHand);
                     }
@@ -1388,6 +1461,9 @@ impl ConverterApp {
                     // Drag grip.
                     let grip = Rect::from_center_size(pos2(rect.left() + 46.0, cy), Vec2::splat(14.0));
                     let mut grip_resp = ui.interact(grip.expand(5.0), Id::new(("task_grip", id)), if busy || !click_allowed { Sense::hover() } else { Sense::drag() });
+                    // Pointer-only drag handle: do not publish an unnamed drag node.
+                    // Reordering keeps its keyboard path on the focused card.
+                    a11y::hidden(&grip_resp);
                     if !busy && click_allowed {
                         grip_resp = grip_resp.on_hover_cursor(CursorIcon::Grab);
                     }
@@ -1557,7 +1633,21 @@ impl ConverterApp {
                         rx_right
                     };
                     let files_btn = Rect::from_min_size(pos2(files_btn_right - flw, rect.top() + TASK_CARD_H - 24.0), vec2(flw, 20.0));
-                    if self.button(ui, files_btn, Id::new(("task_files_btn", id)), files_label, None, BtnKind::Ghost, true, flf, 5).1 {
+                    if self
+                        .button_ex(
+                            ui,
+                            files_btn,
+                            Id::new(("task_files_btn", id)),
+                            files_label,
+                            None,
+                            BtnKind::Ghost,
+                            true,
+                            flf,
+                            5,
+                            ButtonSemantic::Disclosure(self.task_files_open == Some(id)),
+                        )
+                        .1
+                    {
                         actions.push(Action::ToggleTaskFiles(id));
                     }
                     // Failures stay actionable in place: running, interrupted and
@@ -1569,6 +1659,7 @@ impl ConverterApp {
                         let fr = Rect::from_min_size(pos2(rx_right - fw, rect.top() + TASK_CARD_H - 24.0), vec2(fw, 20.0))
                             .translate(vec2(alert_dx, 0.0));
                         let cr = ui.interact(fr, Id::new(("task_err_chip", id)), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                        a11y::button(&cr, ui.is_enabled(), &label);
                         if cr.hovered() {
                             painter.rect_filled(fr.expand(1.0), CornerRadius::same(6), with_alpha(p.danger, 0.12));
                         }
@@ -1840,6 +1931,7 @@ impl ConverterApp {
         // keyboard handlers below must ignore it until the dialog closes.
         let input_allowed = !self.modal_blocks_list_shortcuts();
         let bg_resp = ui.interact(Rect::from_min_max(inner.min, inner.max), list_focus_id, Sense::click());
+        a11y::list_box(&bg_resp, input_allowed && ui.is_enabled(), tr(lang, "a11y_file_list"));
 
         let scroll_to = self.scroll_to_idx.take();
         let mut row_rects: Vec<(ItemId, Rect)> = Vec::new();
@@ -1865,6 +1957,8 @@ impl ConverterApp {
                     }
                     let row_resp = row_resp.on_hover_cursor(CursorIcon::PointingHand);
                     let selected = self.selected.contains(&idx);
+                    a11y::list_item(&row_resp, input_allowed && ui.is_enabled(), selected, &self.queue[idx].name);
+                    a11y::describe(&row_resp, self.queue[idx].path.clone());
                     let hovered = row_resp.hovered();
                     let cy = rect.top() + ROW_H / 2.0;
 
@@ -1969,6 +2063,7 @@ impl ConverterApp {
                             let resp = ui
                                 .interact(ar, Id::new(("draft_reorder", item_id, dir)), if enabled { Sense::click() } else { Sense::hover() })
                                 .on_hover_cursor(if enabled { CursorIcon::PointingHand } else { CursorIcon::Default });
+                            a11y::button(&resp, enabled && ui.is_enabled(), tr(lang, if dir { "merge_move_down" } else { "merge_move_up" }));
                             let fill = if !enabled { p.well } else if resp.hovered() { p.raised_hover } else { p.raised };
                             let fg = if enabled { p.text } else { p.disabled };
                             painter.rect_filled(ar, CornerRadius::same(7), fill);
@@ -2310,7 +2405,7 @@ impl ConverterApp {
                     .text_color(p.muted)
                     .cursor_at_end(false)
                     .layouter(&mut layouter);
-                let _ = ui.add(editor);
+                let _ = a11y::name_widget(ui.add(editor), tr(lang, "log_title"));
             });
         });
     }

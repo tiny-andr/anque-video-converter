@@ -260,12 +260,14 @@ impl ConverterApp {
                 } else {
                     template_choice_label(template)
                 };
+                a11y::disclosure(&card_resp, !audio_only && ui.is_enabled(), self.template_menu_open && !audio_only, &choice);
                 let _ = painter.text(pos2(x + 16.0, y + 39.0), Align2::LEFT_CENTER, choice, theme::font_display(theme::scale::READOUT), p.label_text);
                 let key_click = card_resp.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space));
+                let card_at = a11y::disclosure_action(ui, &card_resp, !audio_only && ui.is_enabled(), self.template_menu_open);
                 // Enter/Space on the card opens the menu. While the menu is
                 // already open those keys belong to the highlighted row, so
                 // the card must not also toggle it closed.
-                if !audio_only && (card_resp.clicked() || (key_click && !self.template_menu_open)) {
+                if !audio_only && (card_resp.clicked() || card_at || (key_click && !self.template_menu_open)) {
                     self.template_menu_open = !self.template_menu_open;
                     if self.template_menu_open {
                         self.task_menu_open = false;
@@ -315,6 +317,7 @@ impl ConverterApp {
                     let r = if cs.output_content { r.on_hover_cursor(CursorIcon::PointingHand) } else { r };
                     let active_cell = *content == self.output_content;
                     let label = tr(lang, output_content_short_key(*content));
+                    a11y::radio(&r, cs.output_content && ui.is_enabled(), active_cell, tr(lang, output_content_label_key(*content)));
                     if active_cell {
                         painter.text(cell.center(), Align2::CENTER_CENTER, label, theme::font(theme::scale::COMPACT), p.accent_text);
                     } else {
@@ -344,6 +347,7 @@ impl ConverterApp {
                     let row = Rect::from_min_size(pos2(x, y), vec2(w, 34.0));
                     let copy_enabled = cs.copy_video_switch;
                     let cr = ui.interact(row, Id::new("p0_copy_video_row"), if copy_enabled { Sense::click() } else { Sense::hover() });
+                    a11y::switch(&cr, copy_enabled && ui.is_enabled(), self.copy_video_stream, tr(lang, "copy_video_label"));
                     let cr = if copy_enabled { cr.on_hover_cursor(CursorIcon::PointingHand) } else { cr };
                     if cr.hovered() && copy_enabled {
                         painter.rect_filled(row, CornerRadius::same(8), p.raised);
@@ -395,6 +399,7 @@ impl ConverterApp {
                         let r = ui.interact(cell, Id::new(("seg_p0_audio_fmt", fmt.key())), if cs.audio_format { Sense::click() } else { Sense::hover() });
                         let r = if cs.audio_format { r.on_hover_cursor(CursorIcon::PointingHand) } else { r };
                         let active_cell = *fmt == self.audio_format;
+                        a11y::radio(&r, cs.audio_format && ui.is_enabled(), active_cell, fmt.display());
                         if active_cell {
                             painter.text(cell.center(), Align2::CENTER_CENTER, fmt.display(), theme::font(theme::scale::COMPACT), p.accent_text);
                         } else {
@@ -418,6 +423,7 @@ impl ConverterApp {
                 {
                     let hdr = Rect::from_min_size(pos2(x, y), vec2(w, 32.0));
                     let hr = ui.interact(hdr, Id::new("p0_advanced_header"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                    a11y::disclosure(&hr, ui.is_enabled(), self.advanced_open, tr(lang, "advanced_section"));
                     if hr.hovered() {
                         painter.rect_filled(hdr, CornerRadius::same(8), p.raised);
                     }
@@ -454,7 +460,11 @@ impl ConverterApp {
                     if !summary.is_empty() {
                         painter.text(pos2(hdr.right() - 2.0, hdr.center().y), Align2::RIGHT_CENTER, summary, mode_font, p.faint);
                     }
-                    if clicked_or_key(ui, &hr, true) {
+                    // Disclosure: UIA Expand/Collapse are absolute state requests,
+                    // while a click or Enter/Space toggles. Both use this command.
+                    let hr_at = a11y::disclosure_action(ui, &hr, ui.is_enabled(), self.advanced_open);
+                    let hr_key = hr.has_focus() && ui.input(|i| i.key_pressed(Key::Enter) || i.key_pressed(Key::Space));
+                    if hr.clicked() || hr_at || hr_key {
                         actions.push(Action::ToggleAdvanced);
                     }
                     y += 32.0 + 10.0;
@@ -479,6 +489,7 @@ impl ConverterApp {
                                 let r = if cs.remux_switch { r.on_hover_cursor(CursorIcon::PointingHand) } else { r };
                                 let active_cell = self.remux_only == remux_cell_flag;
                                 let label = tr(lang, if remux_cell_flag { "encoding_remux" } else { "encoding_reencode" });
+                                a11y::radio(&r, cs.remux_switch && ui.is_enabled(), active_cell, label);
                                 if active_cell {
                                     painter.text(cell.center(), Align2::CENTER_CENTER, label, theme::font(theme::scale::COMPACT), p.accent_text);
                                 } else {
@@ -511,6 +522,7 @@ impl ConverterApp {
                         let row = Rect::from_min_size(pos2(x, y), vec2(w, 34.0));
                         let loud_enabled = cs.loudness && !self.remux_only;
                         let lr = ui.interact(row, Id::new("p0_loudness_row"), if loud_enabled { Sense::click() } else { Sense::hover() });
+                        a11y::switch(&lr, loud_enabled && ui.is_enabled(), self.loudness, tr(lang, "loudness_section"));
                         let lr = if loud_enabled { lr.on_hover_cursor(CursorIcon::PointingHand) } else { lr };
                         if lr.hovered() && loud_enabled {
                             painter.rect_filled(row, CornerRadius::same(8), p.raised);
@@ -596,6 +608,7 @@ impl ConverterApp {
                     let available = state == ProbeState::Available && cs.video_encoder;
                     let selected = self.selected_backend == Some(backend.key);
                     let mut r = ui.interact(row, Id::new(("backend_row", backend.key)), if available { Sense::click() } else { Sense::hover() });
+                    a11y::radio(&r, available && ui.is_enabled(), selected, backend.label);
                     if available {
                         r = r.on_hover_cursor(CursorIcon::PointingHand);
                     }
@@ -665,6 +678,7 @@ impl ConverterApp {
                         ProbeState::Unavailable => tr(lang, "log_unavailable"),
                         ProbeState::Pending => tr(lang, "probing_short"),
                     };
+                    a11y::describe(&r, status_text);
                     painter.text(pos2(row.right() - 12.0, row.center().y), Align2::RIGHT_CENTER, status_text, theme::font(theme::scale::CAPTION), status_col);
                     if available {
                         let r = r.on_hover_text(tr(lang, "tip_encoder"));
@@ -750,6 +764,7 @@ impl ConverterApp {
                             .interact(cell, Id::new(("seg_prores", profile.key())), if cs.quality { Sense::click() } else { Sense::hover() });
                         let r = if cs.quality { r.on_hover_cursor(CursorIcon::PointingHand) } else { r };
                         let active_cell = *profile == self.prores_profile;
+                        a11y::radio(&r, cs.quality && ui.is_enabled(), active_cell, &content);
                         if active_cell {
                             painter.text(cell.center(), Align2::CENTER_CENTER, content, theme::font(theme::scale::COMPACT), p.accent_text);
                         } else {
@@ -799,6 +814,7 @@ impl ConverterApp {
                         let r = ui.interact(hit_r, Id::new(("seg_quality", q.key())), if cs.quality { Sense::click() } else { Sense::hover() });
                         let r = if cs.quality { r.on_hover_cursor(CursorIcon::PointingHand) } else { r };
                         let active_cell = !target_active && *q == self.quality;
+                        a11y::radio(&r, cs.quality && ui.is_enabled(), active_cell, &content);
                         if active_cell {
                             painter.text(cell.center(), Align2::CENTER_CENTER, content, qf.clone(), p.accent_text);
                         } else {
@@ -929,6 +945,7 @@ impl ConverterApp {
                                 .align(Align2::CENTER_CENTER)
                                 .interactive(can_edit),
                         );
+                        let er = a11y::name_widget(er, tr(lang, "a11y_target_size"));
                         if er.has_focus() && can_edit {
                             let focus_col = if raw_invalid { p.danger } else { p.accent };
                             painter.rect_stroke(field, CornerRadius::same(9), Stroke::new(1.5, focus_col), StrokeKind::Inside);
@@ -1013,6 +1030,7 @@ impl ConverterApp {
                     let r = ui.interact(hit_r, Id::new(("seg_res", res.key())), if cs.resolution { Sense::click() } else { Sense::hover() });
                     let r = if cs.resolution { r.on_hover_cursor(CursorIcon::PointingHand) } else { r };
                     let active_cell = *res == self.resolution;
+                    a11y::radio(&r, cs.resolution && ui.is_enabled(), active_cell, &content);
                     if active_cell {
                         painter.text(cell.center(), Align2::CENTER_CENTER, content, theme::font(theme::scale::COMPACT), p.accent_text);
                     } else {
@@ -1074,6 +1092,7 @@ impl ConverterApp {
                         r = r.on_hover_cursor(CursorIcon::PointingHand);
                     }
                     let active_cell = *mode == effective_name_mode;
+                    a11y::radio(&r, !disabled && ui.is_enabled(), active_cell, &content);
                     if active_cell {
                         painter.text(cell.center(), Align2::CENTER_CENTER, content, theme::font(theme::scale::COMPACT), p.accent_text);
                     } else {
@@ -1133,6 +1152,7 @@ impl ConverterApp {
                             .align(Align2::LEFT_CENTER)
                             .interactive(cs.file_name_mode),
                     );
+                    let er = a11y::name_widget(er, tr(lang, "file_name_custom"));
                     if er.has_focus() {
                         painter.rect_stroke(field, CornerRadius::same(9), Stroke::new(1.5, p.accent), StrokeKind::Inside);
                     }
@@ -1182,6 +1202,7 @@ impl ConverterApp {
                         .margin(egui::Margin::ZERO)
                         .align(Align2::LEFT_CENTER),
                 );
+                let er = a11y::name_widget(er, tr(lang, "a11y_output_folder"));
                 if er.has_focus() {
                     painter.rect_stroke(input, CornerRadius::same(9), Stroke::new(1.5, p.accent), StrokeKind::Inside);
                 } else if !valid {
@@ -1396,6 +1417,8 @@ impl ConverterApp {
                             let row = slot.shrink2(vec2(8.0, 0.0));
                             let selected = *kind == current_kind;
                             let lit = idx == highlight;
+                            a11y::menu_radio(&resp, ui.is_enabled(), selected, tr(lang, kind.label_key()));
+                            a11y::describe(&resp, tr(lang, kind_desc_key(*kind)));
                             if selected {
                                 painter.rect_filled(row, CornerRadius::same(8), p.accent_tint);
                                 painter.rect_stroke(row, CornerRadius::same(8), Stroke::new(1.0, p.accent_border), StrokeKind::Inside);
@@ -1538,6 +1561,7 @@ impl ConverterApp {
                             }
                             let selected = template.id == self.template.id;
                             let lit = idx == highlight;
+                            a11y::menu_radio(&resp, ui.is_enabled(), selected, template.label());
                             let row = slot.shrink2(vec2(TEMPLATE_MENU_ROW_INSET_X, 0.0));
                             let row_radius = CornerRadius::same(8);
                             if selected {

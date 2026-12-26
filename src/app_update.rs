@@ -83,6 +83,7 @@ impl ConverterApp {
         painter.rect_stroke(chip, CornerRadius::same(6), Stroke::new(1.0, p.line), StrokeKind::Inside);
         painter.text(pos2(chip.center().x, chip.center().y - 0.5), Align2::CENTER_CENTER, version_label, version_font, p.muted);
         let vr = ui.interact(chip, Id::new("version_chip"), Sense::hover());
+        a11y::text(&vr, format!("v{}", update::CURRENT_VERSION));
         let _ = vr.on_hover_text(self.version_tooltip());
 
         // Upgrade pill follows only while a newer release exists or is installing.
@@ -126,6 +127,7 @@ impl ConverterApp {
         let rect = Rect::from_min_size(pos2(chip.right() + 8.0, row_cy - h / 2.0), vec2(w, h));
         let sense = if enabled { Sense::click() } else { Sense::hover() };
         let mut resp = ui.interact(rect, Id::new("update_badge"), sense);
+        a11y::button(&resp, enabled && ui.is_enabled(), &label);
         if enabled {
             resp = resp.on_hover_cursor(CursorIcon::PointingHand);
         }

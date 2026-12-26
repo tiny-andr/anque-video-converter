@@ -630,6 +630,32 @@ impl ConverterApp {
         let painter = ui.painter().clone();
         let resp = ui.interact(area, Id::new("p0_trim_timeline"), Sense::click_and_drag());
         let n = meta.total_frames.max(1);
+        let slider_enabled = ui.is_enabled();
+        let fps = if meta.fps.is_finite() && meta.fps > 0.0 { meta.fps } else { 1.0 };
+        a11y::slider(
+            &resp,
+            slider_enabled,
+            dlg.playhead,
+            0.0,
+            meta.duration_sec.max(0.0).max(1e-9),
+            1.0 / fps,
+            tr(self.lang, "a11y_trim_playhead"),
+        );
+        if slider_enabled {
+            // UIA RangeValue.SetValue and Left/Right arrows both land in the
+            // same playhead command the pointer scrub uses.
+            let requested = a11y::numeric_set_value(ui, resp.id);
+            let (left, right) = ui.input(|i| (i.key_pressed(Key::ArrowLeft), i.key_pressed(Key::ArrowRight)));
+            if let Some(sec) = requested {
+                trim_set_playhead(dlg, meta, sec);
+                ctx.request_repaint();
+            } else if resp.has_focus() && (left || right) {
+                let cur = ((dlg.playhead * fps).round() as i64).clamp(0, meta.total_frames.saturating_sub(1) as i64);
+                let next = (cur + if right { 1 } else { -1 }).clamp(0, meta.total_frames.saturating_sub(1) as i64) as u64;
+                trim_set_playhead(dlg, meta, meta.frame_start_sec(next));
+                ctx.request_repaint();
+            }
+        }
         let x_of = |boundary: u64| track.left() + track.width() * (boundary as f32 / n as f32);
 
         // Drag state is owned by the dialog so leaving the track mid-drag
@@ -812,6 +838,7 @@ impl ConverterApp {
                 painter.text(pos2(header.left(), header.center().y), Align2::LEFT_CENTER, title, title_font, p.text);
                 let close_rect = Rect::from_center_size(pos2(header.right() - 12.0, header.center().y), Vec2::splat(30.0));
                 let cr = ui.interact(close_rect, Id::new("p0_trim_close"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                a11y::button(&cr, ui.is_enabled(), tr(lang, "trim_cancel"));
                 if cr.hovered() {
                     painter.circle_filled(close_rect.center(), 13.0, p.raised);
                 }
@@ -935,8 +962,12 @@ impl ConverterApp {
                         let idb = if is_end { "p0_trim_end" } else { "p0_trim_start" };
                         let tip = if is_end { tr(lang, "trim_end_nudge_tip") } else { tr(lang, "trim_start_nudge_tip") };
                         let (mr, mc) = self.button(ui, minus_r, Id::new((idb, "minus")), "-1", None, BtnKind::Secondary, true, theme::font(theme::scale::COMPACT), 6);
+                        // The painted "-1"/"+1" glyphs are too terse when spoken:
+                        // give the same button a directional localized name.
+                        a11y::button(&mr, ui.is_enabled(), tr(lang, if is_end { "a11y_end_earlier" } else { "a11y_start_earlier" }));
                         let _ = mr.on_hover_text(tip);
                         let (pr, pc) = self.button(ui, plus_r, Id::new((idb, "plus")), "+1", None, BtnKind::Secondary, true, theme::font(theme::scale::COMPACT), 6);
+                        a11y::button(&pr, ui.is_enabled(), tr(lang, if is_end { "a11y_end_later" } else { "a11y_start_later" }));
                         let _ = pr.on_hover_text(tip);
                         if mc {
                             trim_nudge(&mut dlg, &meta, is_end, -1);
@@ -1174,6 +1205,7 @@ impl ConverterApp {
                 painter.text(pos2(header.left(), header.center().y), Align2::LEFT_CENTER, title, title_font, p.text);
                 let close_rect = Rect::from_center_size(pos2(header.right() - 12.0, header.center().y), Vec2::splat(30.0));
                 let cr = ui.interact(close_rect, Id::new("p0_subs_close"), Sense::click()).on_hover_cursor(CursorIcon::PointingHand);
+                a11y::button(&cr, ui.is_enabled(), tr(lang, "trim_cancel"));
                 if cr.hovered() {
                     painter.circle_filled(close_rect.center(), 13.0, p.raised);
                 }
@@ -1196,14 +1228,14 @@ impl ConverterApp {
                 let soft_rect = Rect::from_min_size(pos2(mode_row.left(), mode_row.top() + 1.0), vec2(soft_w, 30.0));
                 let burn_rect = Rect::from_min_size(pos2(soft_rect.right() + 8.0, mode_row.top() + 1.0), vec2(burn_w, 30.0));
                 let soft_kind = if dlg.burn_in { BtnKind::Secondary } else { BtnKind::Primary };
-                if self.button(ui, soft_rect, Id::new("p0_subs_mode_soft"), soft_label, None, soft_kind, true, mode_font.clone(), 10).1 && dlg.burn_in {
+                if self.button_ex(ui, soft_rect, Id::new("p0_subs_mode_soft"), soft_label, None, soft_kind, true, mode_font.clone(), 10, ButtonSemantic::Radio(!dlg.burn_in)).1 && dlg.burn_in {
                     dlg.burn_in = false;
                     dlg.hint = None;
                     ctx.request_repaint();
                 }
                 let burn_enabled = burn_capable && has_burnable_file;
                 let burn_kind = if dlg.burn_in { BtnKind::Primary } else { BtnKind::Secondary };
-                if self.button(ui, burn_rect, Id::new("p0_subs_mode_burn"), burn_label, None, burn_kind, burn_enabled, mode_font.clone(), 10).1 && !dlg.burn_in && burn_enabled {
+                if self.button_ex(ui, burn_rect, Id::new("p0_subs_mode_burn"), burn_label, None, burn_kind, burn_enabled, mode_font.clone(), 10, ButtonSemantic::Radio(dlg.burn_in)).1 && !dlg.burn_in && burn_enabled {
                     let first_supported = dlg.available.iter().find(|p| p0::burn_in_supported(p) && Path::new(p).is_file()).cloned();
                     dlg.burn_in = true;
                     // Burn-in renders one file: keep the first current choice
@@ -1261,11 +1293,11 @@ impl ConverterApp {
                         x += kw + 6.0;
                         let uw = self.measure_button(ui, unified_label, None, theme::font(theme::scale::COMPACT), 9.0).max(122.0);
                         let unified_rect = Rect::from_min_size(pos2(x, style_row.top() + 2.0), vec2(uw, 26.0));
-                        if self.button(ui, keep_rect, Id::new("p0_subs_style_keep"), keep_label, None, if style_unified { BtnKind::Secondary } else { BtnKind::Primary }, true, theme::font(theme::scale::COMPACT), 8).1 && style_unified {
+                        if self.button_ex(ui, keep_rect, Id::new("p0_subs_style_keep"), keep_label, None, if style_unified { BtnKind::Secondary } else { BtnKind::Primary }, true, theme::font(theme::scale::COMPACT), 8, ButtonSemantic::Radio(!style_unified)).1 && style_unified {
                             dlg.subtitle_style = SubtitleStyle::Auto;
                             ctx.request_repaint();
                         }
-                        if self.button(ui, unified_rect, Id::new("p0_subs_style_unified"), unified_label, None, if style_unified { BtnKind::Primary } else { BtnKind::Secondary }, true, theme::font(theme::scale::COMPACT), 8).1 && !style_unified {
+                        if self.button_ex(ui, unified_rect, Id::new("p0_subs_style_unified"), unified_label, None, if style_unified { BtnKind::Primary } else { BtnKind::Secondary }, true, theme::font(theme::scale::COMPACT), 8, ButtonSemantic::Radio(style_unified)).1 && !style_unified {
                             dlg.subtitle_style = SubtitleStyle::Unified;
                             ctx.request_repaint();
                         }
@@ -1340,6 +1372,12 @@ impl ConverterApp {
                                 // instead of being locked out of Apply.
                                 let row_clickable = supported || checked;
                                 let (row, resp) = ui.allocate_exact_size(vec2(row_w, 40.0), Sense::click());
+                                let file_name = Path::new(&path).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| path.clone());
+                                if dlg.burn_in {
+                                    a11y::radio(&resp, row_clickable && ui.is_enabled(), checked, &file_name);
+                                } else {
+                                    a11y::checkbox(&resp, row_clickable && ui.is_enabled(), checked, &file_name);
+                                }
                                 let resp = if !supported {
                                     resp.on_hover_text(tr(lang, "tip_sub_incompatible_row"))
                                 } else {

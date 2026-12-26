@@ -93,6 +93,7 @@ impl ConverterApp {
                             .on_hover_cursor(CursorIcon::PointingHand);
                         let active = *step == self.ui_scale;
                         let text = tr(lang, step.label_key());
+                        a11y::radio(&r, ui.is_enabled(), active, &text);
                         if active {
                             painter.text(cell.center(), Align2::CENTER_CENTER, text, option_font.clone(), p.accent_text);
                         } else {
@@ -116,6 +117,7 @@ impl ConverterApp {
 
                 let (row, resp) = ui.allocate_exact_size(vec2(row_w, 68.0), Sense::click());
                 let resp = resp.on_hover_cursor(CursorIcon::PointingHand);
+                a11y::switch(&resp, ui.is_enabled(), self.notify_on_success, &label);
                 let hovered = resp.hovered();
 
                 // ---- success notification master switch (default on)
@@ -222,6 +224,7 @@ impl ConverterApp {
                             .on_hover_cursor(CursorIcon::PointingHand);
                         let active = *step == self.notify_volume;
                         let text = format!("{step}%");
+                        a11y::radio(&r, ui.is_enabled(), active, &text);
                         if active {
                             painter.text(cell.center(), Align2::CENTER_CENTER, &text, selected_font.clone(), p.accent_text);
                         } else {
@@ -247,6 +250,7 @@ impl ConverterApp {
                 ui.add_space(12.0);
                 let (menu_row, menu_resp) = ui.allocate_exact_size(vec2(row_w, 68.0), Sense::click());
                 let menu_resp = menu_resp.on_hover_cursor(CursorIcon::PointingHand);
+                a11y::switch(&menu_resp, ui.is_enabled(), self.context_menu_enabled, &menu_label);
                 let menu_hovered = menu_resp.hovered();
                 {
                     let painter = ui.painter();
@@ -304,6 +308,7 @@ impl ConverterApp {
                 ui.add_space(12.0);
                 let (integrity_row, integrity_resp) = ui.allocate_exact_size(vec2(row_w, 68.0), Sense::click());
                 let integrity_resp = integrity_resp.on_hover_cursor(CursorIcon::PointingHand);
+                a11y::switch(&integrity_resp, ui.is_enabled(), self.verify_output_integrity, &integrity_label);
                 let integrity_hovered = integrity_resp.hovered();
                 {
                     let painter = ui.painter();

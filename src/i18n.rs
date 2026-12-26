@@ -28,6 +28,17 @@ impl Lang {
         }
     }
 
+    /// The language's own name for screen readers. The header pill paints
+    /// short badges ("中", "日", "EN"); assistive technology gets the full
+    /// autonym so each option is unambiguous when spoken.
+    pub fn autonym(self) -> &'static str {
+        match self {
+            Lang::Zh => "中文",
+            Lang::Ja => "日本語",
+            Lang::En => "English",
+        }
+    }
+
     pub fn from_key(key: &str) -> Option<Lang> {
         match key {
             // CLI docs use zh-CN; saved GUI preferences and automation use
@@ -55,6 +66,21 @@ macro_rules! strings {
 }
 
 strings! {
+    // ------------------------------------------- accessible control names
+    // Icon-only / glyph-only controls whose spoken name needs to say what
+    // the action does in each interface language.
+    "a11y_decrease_concurrency" => { en: "Decrease concurrency", zh: "减少同时处理数", ja: "同時処理数を減らす" },
+    "a11y_increase_concurrency" => { en: "Increase concurrency", zh: "增加同时处理数", ja: "同時処理数を増やす" },
+    "a11y_select_all_tasks" => { en: "Select all unfinished tasks", zh: "全选未完成任务", ja: "未完了のタスクをすべて選択" },
+    "a11y_trim_playhead" => { en: "Trim playhead", zh: "剪辑播放位置", ja: "トリミング再生位置" },
+    "a11y_file_list" => { en: "File list", zh: "待处理文件列表", ja: "ファイル一覧" },
+    "a11y_target_size" => { en: "Target size in MB", zh: "目标大小（MB）", ja: "目標サイズ（MB）" },
+    "a11y_output_folder" => { en: "Output folder", zh: "输出目录", ja: "出力先フォルダ" },
+    "a11y_task_running" => { en: "Running", zh: "正在处理", ja: "処理中" },
+    "a11y_start_earlier" => { en: "Move start one frame earlier", zh: "起点提前一帧", ja: "開始位置を1フレーム前に移動" },
+    "a11y_start_later" => { en: "Move start one frame later", zh: "起点推后一帧", ja: "開始位置を1フレーム後に移動" },
+    "a11y_end_earlier" => { en: "Move end one frame earlier", zh: "末尾提前一帧", ja: "末尾フレームを1フレーム前に移動" },
+    "a11y_end_later" => { en: "Move end one frame later", zh: "末尾推后一帧", ja: "末尾フレームを1フレーム後に移動" },
     // ------------------------------------------------------------ actions
     "add_folder" => { en: "Add Folder", zh: "添加文件夹", ja: "フォルダを追加" },
     "add_files" => { en: "Add Files", zh: "添加文件", ja: "ファイルを追加" },
