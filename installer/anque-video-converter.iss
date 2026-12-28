@@ -67,6 +67,18 @@ japanese.AutostartTask=Windows の起動時に {#MyAppName} を自動で起動�
 japanese.ShellMenuLabel={#MyAppName} で開く
 japanese.UninstallKillFailed=インストールフォルダーから実行中のプログラムを終了できなかったため、アンインストールを中止しました。ファイルは削除されていません。
 japanese.WaitForExitFailed=実行中のプログラムが時間内に終了しなかったため、更新を中止しました。ファイルは変更されていません。
+chinesesimplified.UninstallDeleteDataTitle=卸载时的用户数据
+chinesesimplified.UninstallDeleteDataPrompt=是否同时删除本机的用户设置和更新缓存？你的视频、成片目录和原文件不会被删除。
+chinesesimplified.UninstallDeleteDataYes=同时删除用户设置和缓存
+chinesesimplified.UninstallDeleteDataKeep=保留用户设置（推荐）
+english.UninstallDeleteDataTitle=User data during uninstall
+english.UninstallDeleteDataPrompt=Also delete this computer's user settings and update cache? Your videos, output folders and original files will not be deleted.
+english.UninstallDeleteDataYes=Also delete settings and cache
+english.UninstallDeleteDataKeep=Keep user settings (recommended)
+japanese.UninstallDeleteDataTitle=アンインストール時のユーザーデータ
+japanese.UninstallDeleteDataPrompt=この PC のユーザー設定と更新キャッシュも削除しますか？動画、出力先フォルダー、元ファイルは削除されません。
+japanese.UninstallDeleteDataYes=設定とキャッシュも削除
+japanese.UninstallDeleteDataKeep=設定を残す（推奨）
 
 [Tasks]
 ; Desktop shortcut is checked by default.
@@ -85,6 +97,12 @@ Source: "..\FFmpeg-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 [InstallDelete]
 ; Retired from older releases; the current installer no longer ships this file.
 Type: files; Name: "{app}\FFmpeg-README.txt"
+
+[UninstallDelete]
+; The installer writes a fresh per-install token; the app compares it with
+; the acknowledged token so the first-run tour opens once after each install,
+; overwrite install or reinstall. The uninstaller removes only this exact file.
+Type: files; Name: "{app}\install.id"
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExe}"
@@ -176,6 +194,9 @@ const
   { How long a silent self-upgrade waits for the app that launched us to exit. }
   SELF_UPDATE_WAIT_MS = 120000;
 
+var
+  DeleteUserDataRequested: Boolean;
+
 function WinOpenProcess(DesiredAccess: DWORD; InheritHandle: BOOL; ProcessId: DWORD): THandle;
   external 'OpenProcess@kernel32.dll stdcall';
 function WinTerminateProcess(Process: THandle; ExitCode: DWORD): BOOL;
@@ -196,6 +217,8 @@ function WinCloseHandle(Handle: THandle): BOOL;
   external 'CloseHandle@kernel32.dll stdcall';
 function WinGetLastError: DWORD;
   external 'GetLastError@kernel32.dll stdcall';
+function WinGetTickCount: DWORD;
+  external 'GetTickCount@kernel32.dll stdcall';
 
 { True only once the process object is signaled: all its threads, windows and
   handles are gone, so the old exe is no longer locked. OpenProcess failure is
@@ -242,6 +265,21 @@ end;
 function RelaunchRequested: Boolean;
 begin
   Result := ExpandConstant('{param:RELAUNCH|0}') = '1';
+end;
+
+{ Every install, overwrite install and reinstall writes a fresh installation
+  token beside the exe. The app compares it with the token it recorded when
+  the first-run tour was acknowledged, so the tour opens once per install. }
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  Token: String;
+begin
+  if CurStep = ssPostInstall then
+  begin
+    Token := GetDateTimeString('yyyymmddhhnnss', '-', ':') + '-' + IntToStr(WinGetTickCount);
+    if not SaveStringToFile(ExpandConstant('{app}\install.id'), Token, False) then
+      Log('Could not write install.id; the first-run tour falls back to the legacy seen flag.');
+  end;
 end;
 
 { True only when ImagePath lives inside the install directory. }
@@ -337,10 +375,48 @@ begin
   WinCloseHandle(Snapshot);
 end;
 
+{ Deletes the saved settings and disposable update cache only after the
+  user explicitly opted in during an interactive uninstall. }
+procedure DeleteUserSettingsAndCache;
+var
+  SettingsFile: String;
+  CacheDir: String;
+begin
+  SettingsFile := ExpandConstant('{userappdata}\anque_video_converter.json');
+  if FileExists(SettingsFile) then
+  begin
+    if DeleteFile(SettingsFile) then
+      Log('Uninstall cleanup: removed user settings ' + SettingsFile)
+    else
+      Log('Uninstall cleanup: could not remove user settings ' + SettingsFile);
+  end;
+  CacheDir := ExpandConstant('{localappdata}\anque-video-converter');
+  if DirExists(CacheDir) then
+  begin
+    if DelTree(CacheDir, True, True, True) then
+      Log('Uninstall cleanup: removed update cache ' + CacheDir)
+    else
+      Log('Uninstall cleanup: could not remove update cache ' + CacheDir);
+  end;
+end;
+
+{ InitializeUninstall runs before Inno asks the user to confirm; it only
+  resets the opt-in flag. Forced termination and cleanup happen after the
+  user confirms, inside CurUninstallStepChanged(usUninstall). }
+function InitializeUninstall(): Boolean;
+begin
+  DeleteUserDataRequested := False;
+  Result := True;
+end;
+
 { Runs after the user confirms uninstall and before Inno deletes any file.
-  Only this app's own Run/StartupApproved values are cleaned; user data is
-  never touched here. }
+  Only this app's own Run/StartupApproved values are cleaned by default.
+  Interactive uninstalls show one explicit choice to also delete the saved
+  settings and update cache; default is to keep them. Silent uninstalls
+  never delete user data. }
 procedure CurUninstallStepChanged(UninstallStep: TUninstallStep);
+var
+  Choice: Integer;
 begin
   if UninstallStep = usUninstall then
   begin
@@ -348,5 +424,20 @@ begin
       RaiseException(CustomMessage('UninstallKillFailed'));
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run', '{#MyAutostartValueName}');
     RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run', '{#MyAutostartValueName}');
+    if not UninstallSilent then
+    begin
+      Choice := TaskDialogMsgBox(
+        CustomMessage('UninstallDeleteDataPrompt'),
+        CustomMessage('UninstallDeleteDataTitle'),
+        mbConfirmation,
+        MB_YESNO, [CustomMessage('UninstallDeleteDataYes'), CustomMessage('UninstallDeleteDataKeep')],
+        IDNO);
+      DeleteUserDataRequested := Choice = IDYES;
+    end;
+  end
+  else if UninstallStep = usPostUninstall then
+  begin
+    if DeleteUserDataRequested then
+      DeleteUserSettingsAndCache;
   end;
 end;

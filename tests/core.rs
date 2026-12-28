@@ -1067,3 +1067,30 @@ fn segment_list_parser_keeps_only_well_formed_rows() {
         ]
     );
 }
+
+#[test]
+fn onboarding_tour_is_pending_on_fresh_install_and_only_a_real_true_marks_it_seen() {
+    let fresh = SavedState::from_map(&Map::new());
+    assert!(!fresh.onboarding_tour_seen, "fresh installs get the first-run tour");
+    assert_eq!(fresh.onboarding_tour_install_id, None);
+    let legacy: Map<String, Value> = json!({"language": "zh", "theme": "light", "ui_scale": "large"}).as_object().unwrap().clone();
+    assert!(!SavedState::from_map(&legacy).onboarding_tour_seen, "profiles that never saw the tour get it once");
+    let seen: Map<String, Value> = json!({"onboarding_tour_seen": true}).as_object().unwrap().clone();
+    assert!(SavedState::from_map(&seen).onboarding_tour_seen);
+    let skipped: Map<String, Value> = json!({"onboarding_tour_seen": false}).as_object().unwrap().clone();
+    assert!(!SavedState::from_map(&skipped).onboarding_tour_seen);
+    for junk in [json!(null), json!(0), json!(1), json!("true"), json!("yes"), json!([]), json!({})] {
+        let saved: Map<String, Value> = json!({"onboarding_tour_seen": junk}).as_object().unwrap().clone();
+        assert!(!SavedState::from_map(&saved).onboarding_tour_seen, "malformed {junk} keeps the tour pending");
+    }
+    let token: Map<String, Value> = json!({"onboarding_tour_install_id": " 20261229-153045-123456 \r\n"}).as_object().unwrap().clone();
+    assert_eq!(
+        SavedState::from_map(&token).onboarding_tour_install_id.as_deref(),
+        Some("20261229-153045-123456"),
+        "the installer token is trimmed and kept"
+    );
+    for junk in [json!(null), json!(0), json!(true), json!(""), json!("bad token"), json!("x".repeat(129)), json!([]), json!({})] {
+        let saved: Map<String, Value> = json!({"onboarding_tour_install_id": junk}).as_object().unwrap().clone();
+        assert_eq!(SavedState::from_map(&saved).onboarding_tour_install_id, None, "malformed token {junk} falls back to the seen flag");
+    }
+}

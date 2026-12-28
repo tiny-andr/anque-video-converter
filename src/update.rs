@@ -1371,6 +1371,6 @@ mod tests {
             }
             assert!(row.1.contains("{version}") == row.2.contains("{version}") && row.1.contains("{version}") == row.3.contains("{version}"), "{key}");
         }
-        assert_eq!(CURRENT_VERSION, "1.1.2");
+        assert_eq!(CURRENT_VERSION, "1.1.3");
     }
 }

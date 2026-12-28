@@ -352,3 +352,30 @@ fn agent_doc_links_point_to_existing_files() {
     }
     assert!(broken.is_empty(), "broken documentation links:\n{}", broken.join("\n"));
 }
+
+#[test]
+fn installer_writes_a_per_install_token_and_offers_opt_in_user_data_cleanup() {
+    let script = fs::read_to_string(repo_root().join("installer/anque-video-converter.iss"))
+        .expect("read installer/anque-video-converter.iss");
+    assert!(script.contains("procedure CurStepChanged(CurStep: TSetupStep);"), "installer must write an install token after files are copied");
+    assert!(script.contains("if CurStep = ssPostInstall then"), "the token is written in ssPostInstall");
+    assert!(script.contains("ExpandConstant('{app}\\install.id')"), "the token file must be named install.id beside the exe");
+    assert!(script.contains("SaveStringToFile("), "the installer writes the token file");
+    assert!(script.contains("Type: files; Name: \"{app}\\install.id\""), "uninstall must delete only the exact install.id file");
+    assert!(script.contains("UninstallSilent"), "silent uninstall must be detected so it never deletes user data");
+    assert!(script.contains("DeleteUserSettingsAndCache"), "opt-in data cleanup procedure is missing");
+    assert!(script.contains("{userappdata}\\anque_video_converter.json"), "data cleanup must target the app's real settings file");
+    assert!(script.contains("{localappdata}\\anque-video-converter"), "data cleanup must target the app's real update cache");
+    for language in ["chinesesimplified", "english", "japanese"] {
+        for key in ["UninstallDeleteDataTitle", "UninstallDeleteDataPrompt", "UninstallDeleteDataYes", "UninstallDeleteDataKeep"] {
+            assert!(script.contains(&format!("{language}.{key}=")), "installer is missing {language}.{key}");
+        }
+    }
+    let prompt = script
+        .split("Choice := TaskDialogMsgBox(")
+        .nth(1)
+        .and_then(|rest| rest.split(");").next())
+        .expect("uninstall opt-in prompt");
+    assert!(prompt.contains("IDNO"), "the default uninstall choice must keep user data");
+    assert!(!script.contains("[UninstallDelete]\nType: filesandordirs"), "uninstall must not wipe user data directories");
+}

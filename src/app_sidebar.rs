@@ -113,6 +113,7 @@ impl ConverterApp {
         let painter = ui.painter().clone();
         painter.rect_filled(rect, CornerRadius::ZERO, p.panel);
         painter.vline(rect.left() + 0.5, rect.y_range(), Stroke::new(1.0, p.line));
+        self.tour_anchors.sidebar = Some(rect);
 
         let pad_x = 22.0f32;
         let inner = Rect::from_min_max(pos2(rect.left() + pad_x, rect.top() + 14.0), pos2(rect.right() - pad_x, rect.bottom() - 8.0));
@@ -202,6 +203,7 @@ impl ConverterApp {
                 // The oxidized-red label is the single place that answers
                 // "what is this batch making?". It is now the template picker.
                 let card = Rect::from_min_size(pos2(x, y), vec2(w, 68.0));
+                self.tour_anchors.template = Some(card);
                 menu_anchor = Some(card);
                 let card_fill = icons::lerp_color(p.label_bg_top, p.label_bg_bottom, 0.45);
                 painter.rect_filled(card, CornerRadius::same(12), card_fill);

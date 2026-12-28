@@ -13,6 +13,7 @@ impl ConverterApp {
         let volume_label = tr(lang, "settings_notify_volume").to_string();
         let volume_tip = tr(lang, "tip_notify_volume").to_string();
         let done_label = tr(lang, "done").to_string();
+        let replay_label = tr(lang, "tour_replay").to_string();
         let scale_label = tr(lang, "settings_ui_scale").to_string();
         let scale_tip = tr(lang, "tip_ui_scale").to_string();
         let menu_label = tr(lang, "settings_context_menu").to_string();
@@ -26,6 +27,7 @@ impl ConverterApp {
         let mut scale_choice: Option<theme::UiScale> = None;
         let mut context_menu_choice: Option<bool> = None;
         let mut integrity_choice: Option<bool> = None;
+        let mut replay_tour = false;
         let mut close = false;
 
         egui::Window::new(RichText::new(title).font(theme::font_semibold(theme::scale::TITLE)).color(p.text))
@@ -34,7 +36,7 @@ impl ConverterApp {
             .resizable(false)
             .movable(false)
             .anchor(Align2::CENTER_CENTER, vec2(0.0, 0.0))
-            // Five compact preference rows and the Done button, no blank
+            // Five compact preference rows plus the Done and replay actions, no blank
             // resizable panel below them. Widths are logical points and zoom
             // with the interface, so every preset keeps the same proportions.
             .fixed_size([446.0, 468.0])
@@ -373,6 +375,17 @@ impl ConverterApp {
                     if ui.add(button).clicked() {
                         close = true;
                     }
+                    ui.add_space(4.0);
+                    let replay = egui::Button::new(
+                        RichText::new(replay_label.as_str())
+                            .font(theme::font(theme::scale::BODY))
+                            .color(p.muted),
+                    )
+                    .fill(Color32::TRANSPARENT)
+                    .stroke(Stroke::NONE);
+                    if ui.add(replay).clicked() {
+                        replay_tour = true;
+                    }
                 });
                 ui.add_space(4.0);
             });
@@ -395,7 +408,9 @@ impl ConverterApp {
         if let Some(enabled) = integrity_choice {
             self.apply_action(Action::SetVerifyOutputIntegrity(enabled), ctx);
         }
-        if close {
+        if replay_tour {
+            self.apply_action(Action::ReplayTour, ctx);
+        } else if close {
             self.apply_action(Action::CloseSettings, ctx);
         }
     }

@@ -36,6 +36,7 @@ use crate::task_model::{
 use crate::worker::{BatchControl, BatchJob, FailKind, FileOutcome, WorkerEvent};
 use crate::target_size::{self, TargetSizeInputError};
 use crate::{explorer, ffmpeg, icons, naming, notifications, platform, progress, settings, shell_integration, worker};
+use crate::onboarding;
 
 const HEADER_H: f32 = 62.0;
 /// Footer: 84 px transport/readout row + 28 px lifecycle status strip.
@@ -758,6 +759,8 @@ enum Action {
     /// Open the small settings dialog from the header.
     ShowSettings,
     CloseSettings,
+    /// Replay the guided tour from Settings without writing preferences.
+    ReplayTour,
     /// Persisted preference for the system notice + bundled completion chime.
     SetNotifyOnSuccess(bool),
     /// Persisted chime loudness, one of 35 / 50 / 75 / 100.
@@ -1074,6 +1077,16 @@ pub struct ConverterApp {
     scale_resize: Option<PendingScaleResize>,
     /// Whether the compact settings dialog opened from the header is visible.
     settings_dialog: bool,
+    /// Active first-run or replay guided tour, if any.
+    tour: Option<TourSession>,
+    /// True in a real GUI launch when the current installation has not
+    /// finished or skipped its first-run tour yet.
+    tour_pending_first_run: bool,
+    /// Installer token beside the executable (`install.id`), when present.
+    /// A new installation token reopens the tour once after reinstall/upgrade.
+    tour_install_id: Option<String>,
+    /// Screen rectangles recorded by the normal draw pass for the tour.
+    tour_anchors: TourAnchors,
     /// Desktop success-notification sink (title, body, volume percent).
     /// Injectable so unit tests can assert exactly when it fires without
     /// showing toasts or playing audio.
@@ -1325,7 +1338,16 @@ impl ConverterApp {
         }));
 
         let (ffmpeg_cmd, ffmpeg_source) = ffmpeg::resolve_ffmpeg();
+        let onboarding_tour_seen = saved.onboarding_tour_seen;
+        let onboarding_tour_install_id = saved.onboarding_tour_install_id.clone();
+        let install_id = onboarding::current_install_id();
         let mut app = Self::from_saved(saved, ffmpeg_cmd, ffmpeg_source, restored_report, lang, th);
+        app.tour_install_id = install_id.clone();
+        app.tour_pending_first_run = onboarding::is_tour_pending(
+            onboarding_tour_install_id.as_deref(),
+            install_id.as_deref(),
+            onboarding_tour_seen,
+        );
         app.settings_file = settings::settings_path();
         app.center_on_startup = 2;
         if let Some(inbox) = shell_inbox {
@@ -1399,6 +1421,10 @@ impl ConverterApp {
             shell_inbox: None,
             scale_resize: None,
             settings_dialog: false,
+            tour: None,
+            tour_pending_first_run: false,
+            tour_install_id: None,
+            tour_anchors: TourAnchors::default(),
             notify_success: notifications::notify_task_success,
             play_sound_preview: notifications::play_completion_sound,
             // Every launch opens a fresh task draft with product defaults.
@@ -4064,6 +4090,7 @@ fn handle_shell_open_paths(&mut self, paths: Vec<String>) {
                 self.settings_dialog = false;
                 ctx.request_repaint();
             }
+            Action::ReplayTour => self.begin_tour_replay(ctx),
             Action::SetNotifyOnSuccess(enabled) => {
                 if self.notify_on_success == enabled {
                     return;
@@ -4657,6 +4684,7 @@ impl ConverterApp {
         let dt = ((now - self.last_frame) as f32).clamp(0.0, 0.25);
         self.last_frame = now;
         self.frame_dt = dt;
+        self.tour_anchors = TourAnchors::default();
         // Commit any pending magnification geometry hand-off first. Only a
         // settled window reports its normal inner size; transient frames while
         // egui zoom and the native resize cross over must not be remembered.
@@ -4785,6 +4813,10 @@ impl ConverterApp {
             }
         }
 
+        // First-run tour opens as soon as no other dialog or update report
+        // owns the window; it then blocks the workspace like any modal.
+        self.start_first_run_tour_if_ready(ctx);
+
         // A background update *check* is not a modal: it must never dim or
         // disable the workspace. Only an active download/install owns input.
         let had_overlay = self.trim_dialog.is_some()
@@ -4794,6 +4826,7 @@ impl ConverterApp {
             || self.confirm_rerun_dialog
             || self.clear_tasks_dialog
             || self.settings_dialog
+            || self.tour.is_some()
             || self.is_updating();
 
         // Files dropped onto the window. OS drop events bypass widget hit-testing,
@@ -4885,6 +4918,9 @@ impl ConverterApp {
         }
         self.draw_update_dialogs(ctx);
         self.draw_p0_dialogs(ui, ctx, gl);
+        if self.tour.is_some() {
+            self.draw_tour(ui, ctx, full);
+        }
 
         let had_actions = !actions.is_empty();
         for action in actions {
@@ -5072,6 +5108,7 @@ impl ConverterApp {
         let settings_font = theme::font(theme::scale::COMPACT);
         let sw = self.measure_button(ui, settings_label, Some(Icon::Gear), settings_font.clone(), 11.0);
         let settings_rect = Rect::from_center_size(pos2(x - sw / 2.0, cy), vec2(sw, 32.0));
+        self.tour_anchors.settings = Some(settings_rect);
         x -= sw + 8.0;
         let sr = ui
             .interact(settings_rect, Id::new("btn_settings"), Sense::click())
@@ -5196,6 +5233,7 @@ impl ConverterApp {
         let btn_w = 204.0 + (102.0 - 204.0) * t;
         let btn_h = 48.0f32;
         let btn_rect = Rect::from_center_size(pos2(x0 + btn_w / 2.0, cy), vec2(btn_w, btn_h));
+        self.tour_anchors.start = Some(btn_rect);
         let btn_font = theme::font(theme::scale::HEADING);
         let mut cluster_right = btn_rect.right();
         let stopping = self.batch.as_ref().map(|b| b.stopping).unwrap_or(false);
@@ -8379,6 +8417,7 @@ include!("app_update.rs");
 include!("app_p0.rs");
 include!("app_merge.rs");
 include!("app_settings.rs");
+include!("app_onboarding.rs");
 
 impl eframe::App for ConverterApp {
     fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
@@ -8526,5 +8565,243 @@ mod preference_persistence_tests {
         assert!(!app.persist_preference(settings::Preference::NotifyVolume(60)));
         assert_eq!(std::fs::read(&config).unwrap(), before, "an unoffered volume must not rewrite or normalize the file");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod onboarding_tour_tests {
+    use super::task_ui_state_tests::test_app;
+    use super::*;
+    use serde_json::{Map, Value};
+    use std::fs;
+
+    fn temp_config(tag: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("anque-tour-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir.join("settings.json")
+    }
+
+    fn painted_texts(shape: &egui::Shape, out: &mut Vec<(String, Pos2, Vec2)>) {
+        match shape {
+            egui::Shape::Text(t) => {
+                let painted = t.galley.rect.translate(t.pos.to_vec2());
+                out.push((t.galley.text().to_string(), painted.min, painted.size()));
+            }
+            egui::Shape::Vec(items) => {
+                for item in items {
+                    painted_texts(item, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn run_frame(
+        app: &mut ConverterApp,
+        ctx: &egui::Context,
+        time: f64,
+        events: Vec<egui::Event>,
+    ) -> Vec<(String, Pos2, Vec2)> {
+        let mut input = egui::RawInput::default();
+        input.screen_rect = Some(Rect::from_min_size(Pos2::ZERO, vec2(1222.0, 952.0)));
+        input.time = Some(time);
+        input.events = events;
+        let ui_ctx = ctx.clone();
+        let mut output = ctx.run_ui(input, |ui| app.update_ui(ui, &ui_ctx, None));
+        output.textures_delta.clear();
+        let mut texts = Vec::new();
+        for clipped in &output.shapes {
+            painted_texts(&clipped.shape, &mut texts);
+        }
+        texts
+    }
+
+    fn click_text(
+        app: &mut ConverterApp,
+        ctx: &egui::Context,
+        time: &mut f64,
+        texts: &[(String, Pos2, Vec2)],
+        label: &str,
+    ) {
+        let (_, pos, size) = texts
+            .iter()
+            .find(|(text, _, _)| text == label)
+            .cloned()
+            .unwrap_or_else(|| panic!("missing clickable text {label:?}; painted: {:?}", texts.iter().map(|t| &t.0).collect::<Vec<_>>()));
+        let click = pos2(pos.x + size.x * 0.5, pos.y + size.y * 0.5);
+        *time += 0.1;
+        run_frame(app, ctx, *time, vec![egui::Event::PointerMoved(click)]);
+        *time += 0.01;
+        run_frame(
+            app,
+            ctx,
+            *time,
+            vec![egui::Event::PointerButton {
+                pos: click,
+                button: egui::PointerButton::Primary,
+                pressed: true,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+        *time += 0.01;
+        run_frame(
+            app,
+            ctx,
+            *time,
+            vec![egui::Event::PointerButton {
+                pos: click,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            }],
+        );
+    }
+
+    #[test]
+    fn first_run_tour_waits_for_other_dialogs_and_then_blocks_the_workspace() {
+        let mut app = test_app();
+        let ctx = egui::Context::default();
+        app.tour_pending_first_run = true;
+        app.settings_dialog = true;
+        app.start_first_run_tour_if_ready(&ctx);
+        assert!(app.tour.is_none(), "the tour waits while the settings modal owns the window");
+        assert!(app.tour_pending_first_run, "the pending flag survives until the tour actually opens");
+        app.settings_dialog = false;
+        app.discard_edit_dialog = true;
+        app.start_first_run_tour_if_ready(&ctx);
+        assert!(app.tour.is_none(), "any other modal keeps the tour waiting");
+        app.discard_edit_dialog = false;
+        app.start_first_run_tour_if_ready(&ctx);
+        assert!(app.tour.is_some(), "with the window clear the tour opens");
+        assert!(!app.tour_pending_first_run);
+        assert!(had_modal_overlay(&app), "an open tour blocks the workspace like a modal");
+        assert!(app.modal_blocks_list_shortcuts(), "keyboard shortcuts behind the tour are blocked");
+    }
+
+    #[test]
+    fn finishing_first_run_tour_persists_only_the_seen_key_and_replay_leaves_the_file_untouched() {
+        let config = temp_config("persist");
+        let mut original = Map::new();
+        original.insert("language".into(), Value::String("zh".into()));
+        assert!(settings::save_settings(&original, &config));
+        let ctx = egui::Context::default();
+
+        let mut app = test_app();
+        app.settings_file = Some(config.clone());
+        app.tour = Some(TourSession { index: 1, replay: false });
+        app.tour_finish(&ctx);
+        assert!(app.tour.is_none());
+        let saved = settings::load_settings(&config);
+        assert_eq!(saved.get(settings::ONBOARDING_TOUR_SEEN_KEY), Some(&Value::Bool(true)));
+        assert_eq!(saved.get("language").and_then(Value::as_str), Some("zh"), "unrelated preferences stay intact");
+        assert_eq!(saved.len(), 2, "finishing the tour writes exactly one key");
+        assert!(!onboarding::is_tour_pending(None, None, settings::SavedState::from_map(&saved).onboarding_tour_seen));
+
+        let bytes_before = fs::read(&config).unwrap();
+        app.tour = Some(TourSession { index: onboarding::STEPS.len() - 1, replay: true });
+        app.tour_next(&ctx);
+        assert!(app.tour.is_none(), "the last step of a replay closes it");
+        assert_eq!(fs::read(&config).unwrap(), bytes_before, "replaying the tour never writes preferences");
+        let _ = fs::remove_dir_all(config.parent().unwrap());
+    }
+
+    #[test]
+    fn first_run_tour_renders_highlights_and_click_paths_in_all_languages() {
+        for lang in [Lang::En, Lang::Zh, Lang::Ja] {
+            let config = temp_config(&format!("ui-{}", lang.key()));
+            let mut original = Map::new();
+            original.insert("theme".into(), Value::String("light".into()));
+            assert!(settings::save_settings(&original, &config));
+            let mut app = test_app();
+            app.lang = lang;
+            app.settings_file = Some(config.clone());
+            app.tour_pending_first_run = true;
+            let ctx = egui::Context::default();
+            theme::install_fonts(&ctx, lang);
+            theme::install_style(&ctx, ThemeKind::Dark);
+            let mut t = 0.0f64;
+
+            let first = run_frame(&mut app, &ctx, t, vec![]);
+            assert!(app.tour.is_some(), "{lang:?}: the pending first-run tour opens on the first clear frame");
+            let title = tr(lang, onboarding::STEPS[0].title_key);
+            let body = tr(lang, onboarding::STEPS[0].body_key);
+            assert!(first.iter().any(|(text, _, _)| text == title), "{lang:?}: welcome title painted");
+            let body_prefix: String = body.chars().take(10).collect();
+            assert!(first.iter().any(|(text, _, _)| text.contains(body_prefix.as_str())), "{lang:?}: welcome body painted");
+            assert!(first.iter().any(|(text, _, _)| text == "1 / 7"), "{lang:?}: step counter painted");
+
+            // Click Next: the tour moves to step 2 and keeps the workspace blocked.
+            click_text(&mut app, &ctx, &mut t, &first, tr(lang, "tour_next"));
+            t += 0.1;
+            let second = run_frame(&mut app, &ctx, t, vec![]);
+            assert_eq!(app.tour.as_ref().map(|s| s.index), Some(1), "{lang:?}: Next advances one step");
+            assert!(second.iter().any(|(text, _, _)| text == "2 / 7"), "{lang:?}: second step counter painted");
+            assert!(second.iter().any(|(text, _, _)| text == tr(lang, onboarding::STEPS[1].title_key)));
+
+            // Skip closes the tour and records the first-run seen flag.
+            click_text(&mut app, &ctx, &mut t, &second, tr(lang, "tour_skip"));
+            assert!(app.tour.is_none(), "{lang:?}: Skip closes the tour");
+            let saved = settings::load_settings(&config);
+            assert_eq!(saved.get(settings::ONBOARDING_TOUR_SEEN_KEY), Some(&Value::Bool(true)), "{lang:?}: Skip records seen");
+            assert_eq!(saved.get("theme").and_then(Value::as_str), Some("light"), "{lang:?}: other keys preserved");
+            t += 0.1;
+            let third = run_frame(&mut app, &ctx, t, vec![]);
+            assert!(app.tour.is_none(), "{lang:?}: a seen profile never re-opens the tour");
+            assert!(!third.iter().any(|(text, _, _)| text == tr(lang, "tour_skip")), "{lang:?}: no tour chrome remains");
+            let _ = fs::remove_dir_all(config.parent().unwrap());
+        }
+    }
+
+    #[test]
+    fn a_new_install_token_reopens_the_tour_once_and_records_the_acknowledged_install() {
+        let config = temp_config("reinstall");
+        let ctx = egui::Context::default();
+
+        let mut app = test_app();
+        app.settings_file = Some(config.clone());
+        app.tour_install_id = Some("install-a".into());
+        app.tour_pending_first_run = true;
+        app.start_first_run_tour_if_ready(&ctx);
+        assert!(app.tour.is_some(), "first launch after installing gets the tour");
+        app.tour_finish(&ctx);
+        let saved = settings::load_settings(&config);
+        assert_eq!(saved.get(settings::ONBOARDING_TOUR_SEEN_KEY), Some(&Value::Bool(true)));
+        assert_eq!(saved.get(settings::ONBOARDING_TOUR_INSTALL_ID_KEY).and_then(Value::as_str), Some("install-a"));
+        let restored = settings::SavedState::from_map(&saved);
+        assert!(!onboarding::is_tour_pending(
+            restored.onboarding_tour_install_id.as_deref(),
+            Some("install-a"),
+            restored.onboarding_tour_seen
+        ), "relaunching the same installation does not repeat the tour");
+        assert!(onboarding::is_tour_pending(
+            restored.onboarding_tour_install_id.as_deref(),
+            Some("install-b"),
+            restored.onboarding_tour_seen
+        ), "an overwrite install or reinstall writes a new token and reopens the tour once");
+
+        // Simulate the next launch after an overwrite install/reinstall: the
+        // new token differs from the acknowledged one even though seen=true.
+        let mut reinstalled = test_app();
+        reinstalled.settings_file = Some(config.clone());
+        reinstalled.tour_install_id = Some("install-b".into());
+        reinstalled.tour_pending_first_run = onboarding::is_tour_pending(
+            restored.onboarding_tour_install_id.as_deref(),
+            reinstalled.tour_install_id.as_deref(),
+            restored.onboarding_tour_seen,
+        );
+        reinstalled.start_first_run_tour_if_ready(&ctx);
+        assert!(reinstalled.tour.is_some(), "reinstall gets the first-run tour again");
+        reinstalled.tour_finish(&ctx);
+        let saved = settings::load_settings(&config);
+        assert_eq!(saved.get(settings::ONBOARDING_TOUR_INSTALL_ID_KEY).and_then(Value::as_str), Some("install-b"));
+        assert_eq!(saved.get(settings::ONBOARDING_TOUR_SEEN_KEY), Some(&Value::Bool(true)));
+        let restored = settings::SavedState::from_map(&saved);
+        assert!(!onboarding::is_tour_pending(
+            restored.onboarding_tour_install_id.as_deref(),
+            Some("install-b"),
+            restored.onboarding_tour_seen
+        ));
+        let _ = fs::remove_dir_all(config.parent().unwrap());
     }
 }

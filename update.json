@@ -1,19 +1,19 @@
 {
   "schema": 1,
-  "version": "1.1.2",
+  "version": "1.1.3",
   "channel": "stable",
-  "published_at": "2026-12-26T02:47:07Z",
+  "published_at": "2026-12-28T16:10:58Z",
   "notes": {
-    "zh": "• 新增出队前预检和清楚的失败说明：不兼容的剪辑、字幕或合并设置会在加入队列前被拦下，失败文件也会直接说明原因和改法。\n• 任务队列更好用：开始按钮同样先冻结任务快照，编码器探测完成前自动等待；可展开每个文件的处理状态和输出位置，一键重跑失败项，并保留原任务记录。\n• 添加文件更省心：按自然数字顺序排列，支持带 BOM 的 UTF-8/UTF-16 list.txt 和含 junction 的文件夹，并明确提示被跳过的非视频文件。\n• 字幕、剪辑与键盘操作更顺手：字幕修改可先预览再应用，可跳过不兼容的字幕或一键移除合并草稿里的软字幕，按播放器当前帧精确设置剪辑边界；常用控件支持屏幕阅读器和键盘操作。\n• 命令行说明支持中文、日语和英语切换，NDJSON 输出保持不变。",
-    "ja": "• キューに入る前の事前チェックと分かりやすい失敗説明を追加しました。互換性のないトリム・字幕・結合設定は追加前に止まり、失敗したファイルは原因と直し方をそのまま表示します。\n• タスクキューを使いやすくしました。開始ボタンもタスクのスナップショットを固定し、エンコーダーの確認が終わるまで自動で待機します。ファイルごとの状態と出力先を開けて確認でき、失敗項目だけを新しいタスクとして再実行し、元の記録は残せます。\n• ファイル追加が楽になりました。自然な番号順に並べ、BOM 付き UTF-8/UTF-16 の list.txt やジャンクションを含むフォルダーに対応し、スキップした非動画ファイルを分かりやすく知らせます。\n• 字幕・トリム・キーボード操作を改善しました。字幕の変更は適用前に確認でき、互換性のない字幕の除外や結合ドラフトからのソフト字幕の一括削除、プレーヤーの現在フレームでのトリム境界設定ができます。一般的なコントロールはスクリーンリーダーとキーボードに対応しています。\n• コマンドラインの説明を中国語・日本語・英語で切り替えられます。NDJSON 出力は変わりません。",
-    "en": "• Added pre-flight checks and clear failure explanations: incompatible trim, subtitle or merge settings are stopped before queueing, and failed files explain the reason and how to fix it.\n• Better task queue workflow: Start freezes the same task snapshot as before, waits automatically for encoder probing, shows each file's status and output path, and lets you rerun only failed items as a new task while keeping the original card.\n• Easier file adding: natural numeric ordering, UTF-8/UTF-16 list.txt with BOM, junction-safe folder scanning, and visible feedback for skipped non-video files.\n• Smoother subtitles, trimming and keyboard use: stage subtitle edits before applying, skip incompatible subtitles, remove soft subtitles from a merge draft in one click, set trim bounds on the exact playhead frame, and use screen readers or the keyboard with common controls.\n• Command-line narration now switches between Chinese, Japanese and English while NDJSON output stays unchanged."
+    "zh": "• 首次启动的 7 步新手引导改为每次安装后的首次启动出现一次：覆盖安装、卸载重装或通过更新安装都会重新显示一次，设置里也可以随时重看。\n• 卸载时可以明确选择是否同时删除用户设置和更新缓存，默认保留；静默卸载不会删除用户数据。\n• 统一安装包与更新清单命名规则，应用内更新只通过校验过摘要的安装器静默升级。",
+    "ja": "• 初回起動時の 7 ステップガイドは、インストール後の初回起動ごとに 1 回表示されるようになりました。上書きインストール、再インストール、更新後にもう一度表示され、設定からいつでも再表示できます。\n• アンインストール時には、ユーザー設定と更新キャッシュも削除するかどうかを明示的に選択できます。既定では保持され、サイレントアンインストールではユーザーデータを削除しません。\n• インストーラーと更新マニフェストの命名を統一し、アプリ内更新は検証済みインストーラーによるサイレント更新のみを行います。",
+    "en": "• The 7-step first-run tour now opens once after every installation: overwrite installs, uninstalls followed by reinstall, and in-app updates each show it once again, and it can still be replayed from Settings at any time.\n• Uninstall now offers an explicit opt-in to also delete saved settings and the update cache; the default keeps them, and silent uninstall never deletes user data.\n• Unified installer and update-manifest naming; in-app updates install only through a verified installer with silent handoff."
   },
   "downloads": {
     "windows-x86_64": {
-      "name": "AnqueVideoConverter-v1.1.2-win-x64.exe",
-      "url": "https://github.com/tiny-andr/anque-video-converter/releases/download/v1.1.2/AnqueVideoConverter-v1.1.2-win-x64.exe",
-      "sha256": "edace2597a1ee510b1edfc147660ac1586b4ea1af2d15644d8bea728aaf1402d",
-      "size": 82789621
+      "name": "AnqueVideoConverter-v1.1.3-win-x64.exe",
+      "url": "https://github.com/tiny-andr/anque-video-converter/releases/download/v1.1.3/AnqueVideoConverter-v1.1.3-win-x64.exe",
+      "sha256": "e5ba3f0f86ebfc0820f23306a6630d99c52089372cfa01081b49259676f6e769",
+      "size": 82798908
     }
   }
 }

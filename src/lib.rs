@@ -22,6 +22,7 @@ pub mod icons;
 pub mod merge;
 pub mod naming;
 pub mod notifications;
+pub mod onboarding;
 pub mod p0;
 pub mod platform;
 pub mod presets;

@@ -77,6 +77,7 @@ impl ConverterApp {
             || self.confirm_rerun_dialog
             || self.clear_tasks_dialog
             || self.settings_dialog
+            || self.tour.is_some()
             || self.is_updating()
     }
 }
@@ -706,6 +707,7 @@ impl ConverterApp {
             pos2(step1_rect.right() + 12.0, y),
             vec2(220.0f32.min((right - (step1_rect.right() + 12.0)).max(120.0)), STEP1_ROW_H),
         );
+        self.tour_anchors.task_kind = Some(kind_btn);
         let kind_resp = ui
             .interact(kind_btn, Id::new("task_kind_picker"), Sense::click())
             .on_hover_cursor(CursorIcon::PointingHand);
@@ -898,6 +900,7 @@ impl ConverterApp {
                 if self.button(ui, r_add, Id::new("btn_add_files"), add_label, Some(Icon::Plus), BtnKind::Tonal, true, btn_font.clone(), 8).1 {
                     actions.push(Action::AddFiles);
                 }
+                self.tour_anchors.add_files = Some(r_add.expand(2.0).union(r_folder.expand(2.0)));
                 stats_max_right = rx - 16.0;
             }
             let mut total_bytes: u64 = 0;
@@ -952,6 +955,7 @@ impl ConverterApp {
             if self.button(ui, r_add, Id::new("btn_add_files"), add_label, Some(Icon::Plus), BtnKind::Tonal, true, btn_font.clone(), 8).1 {
                 actions.push(Action::AddFiles);
             }
+            self.tour_anchors.add_files = Some(r_add.expand(2.0).union(r_folder.expand(2.0)));
         }
         // Add Files is a steady control: no glow, pulse, or continuous
         // repaint while the draft is empty. Feedback comes from hover/press.
@@ -1088,6 +1092,7 @@ impl ConverterApp {
         // bottom-anchored task queue.
         let draft_h = (draft_nominal_h - notice_h).max(0.0);
         let draft_rect = Rect::from_min_max(pos2(x0, y), pos2(right, y + draft_h));
+        self.tour_anchors.draft_area = Some(draft_rect);
 
         // ------------------------------------------------ draft trough (upper half)
         if draft_h > 0.0 {
@@ -1857,6 +1862,7 @@ impl ConverterApp {
             let r_folder = Rect::from_min_size(pos2(bx, by), vec2(w_folder, h));
             bx += w_folder + gap;
             let r_list = Rect::from_min_size(pos2(bx, by), vec2(w_list, h));
+            self.tour_anchors.add_files = Some(r_add.expand(2.0).union(r_folder.expand(2.0)));
             if self.button(ui, r_add, Id::new("empty_add_files"), l_add, Some(Icon::Plus), BtnKind::Primary, true, f_primary, 10).1 {
                 actions.push(Action::AddFiles);
             }
@@ -1895,6 +1901,7 @@ impl ConverterApp {
         let r_folder = Rect::from_min_size(pos2(bx, by), vec2(w_folder, h));
         bx += w_folder + gap;
         let r_list = Rect::from_min_size(pos2(bx, by), vec2(w_list, h));
+        self.tour_anchors.add_files = Some(r_add.expand(2.0).union(r_folder.expand(2.0)));
         if self.button(ui, r_add, Id::new("empty_add_files"), l_add, Some(Icon::Plus), BtnKind::Primary, true, f_primary, 11).1 {
             actions.push(Action::AddFiles);
         }

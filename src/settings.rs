@@ -80,6 +80,8 @@ pub enum Preference {
     UiScale(crate::theme::UiScale),
     ContextMenu(bool),
     VerifyOutputIntegrity(bool),
+    OnboardingTourSeen(bool),
+    OnboardingTourInstallId(String),
 }
 
 impl Preference {
@@ -110,6 +112,11 @@ impl Preference {
             Preference::UiScale(scale) => (UI_SCALE_KEY, Value::String(scale.key().to_string())),
             Preference::ContextMenu(enabled) => (CONTEXT_MENU_KEY, Value::Bool(enabled)),
             Preference::VerifyOutputIntegrity(enabled) => (VERIFY_OUTPUT_INTEGRITY_KEY, Value::Bool(enabled)),
+            Preference::OnboardingTourSeen(seen) => (ONBOARDING_TOUR_SEEN_KEY, Value::Bool(seen)),
+            Preference::OnboardingTourInstallId(id) => match crate::onboarding::normalize_install_id(&id) {
+                Some(clean) => (ONBOARDING_TOUR_INSTALL_ID_KEY, Value::String(clean)),
+                None => return false,
+            },
         };
         map.insert(key.to_string(), value);
         true
@@ -220,6 +227,14 @@ pub const CONTEXT_MENU_KEY: &str = "context_menu_enabled";
 /// input probes, failure detection, target-size caps, colour checks and safe
 /// publishing always run. Missing, malformed or false uses the off default.
 pub const VERIFY_OUTPUT_INTEGRITY_KEY: &str = "verify_output_integrity";
+/// Whether the first-run guided tour was finished or skipped. Missing, malformed
+/// or false keeps the tour pending, so a fresh install (and an older profile
+/// that has never seen the tour) gets guided once.
+pub const ONBOARDING_TOUR_SEEN_KEY: &str = "onboarding_tour_seen";
+/// Installer-generated installation token the first-run tour was acknowledged
+/// for. Missing or different from the current `install.id` opens the tour once
+/// again after an overwrite install or reinstall.
+pub const ONBOARDING_TOUR_INSTALL_ID_KEY: &str = "onboarding_tour_install_id";
 
 pub fn saved_ui_scale(settings: &Map<String, Value>) -> crate::theme::UiScale {
     settings
@@ -313,6 +328,13 @@ pub struct SavedState {
     /// Expensive post-encode integrity count passes. Only an explicit saved
     /// `true` enables them; the default is off to avoid extra full decodes.
     pub verify_output_integrity: bool,
+    /// First-run guided tour completion. Missing in older profiles, so they
+    /// are guided once like a fresh install; finishing or skipping saves true
+    /// and it never auto-opens again.
+    pub onboarding_tour_seen: bool,
+    /// Installation token the tour was acknowledged for; None when the app was
+    /// run without an installer token (portable/dev build) or never finished.
+    pub onboarding_tour_install_id: Option<String>,
 }
 
 impl SavedState {
@@ -329,6 +351,11 @@ impl SavedState {
             ui_scale: saved_ui_scale(settings),
             context_menu_enabled: saved_bool(settings, CONTEXT_MENU_KEY, true),
             verify_output_integrity: saved_bool(settings, VERIFY_OUTPUT_INTEGRITY_KEY, false),
+            onboarding_tour_seen: saved_bool(settings, ONBOARDING_TOUR_SEEN_KEY, false),
+            onboarding_tour_install_id: settings
+                .get(ONBOARDING_TOUR_INSTALL_ID_KEY)
+                .and_then(Value::as_str)
+                .and_then(crate::onboarding::normalize_install_id),
         }
     }
 
@@ -412,6 +439,8 @@ mod preference_tests {
             (Preference::UiScale(UiScale::Large), UI_SCALE_KEY, Value::String(UiScale::Large.key().into())),
             (Preference::ContextMenu(false), CONTEXT_MENU_KEY, Value::Bool(false)),
             (Preference::VerifyOutputIntegrity(true), VERIFY_OUTPUT_INTEGRITY_KEY, Value::Bool(true)),
+            (Preference::OnboardingTourSeen(true), ONBOARDING_TOUR_SEEN_KEY, Value::Bool(true)),
+            (Preference::OnboardingTourInstallId("install-2026-a".into()), ONBOARDING_TOUR_INSTALL_ID_KEY, Value::String("install-2026-a".into())),
         ];
         for (preference, key, expected) in updates {
             let before = load_settings(&path);
@@ -450,6 +479,9 @@ mod preference_tests {
             Preference::WindowSize([99999.0, 800.0]),
             Preference::NotifyVolume(60),
             Preference::NotifyVolume(0),
+            Preference::OnboardingTourInstallId(String::new()),
+            Preference::OnboardingTourInstallId("bad token".into()),
+            Preference::OnboardingTourInstallId("x".repeat(129)),
         ];
         for preference in invalid {
             assert!(!save_preference(&path, preference.clone()), "{preference:?} must be rejected");
@@ -475,6 +507,8 @@ mod preference_tests {
             Preference::UiScale(UiScale::ExtraLarge),
             Preference::ContextMenu(false),
             Preference::VerifyOutputIntegrity(true),
+            Preference::OnboardingTourSeen(true),
+            Preference::OnboardingTourInstallId("install-2026-a".into()),
         ] {
             assert!(save_preference(&path, preference));
         }
@@ -489,6 +523,8 @@ mod preference_tests {
         assert_eq!(restored.ui_scale, UiScale::ExtraLarge);
         assert!(!restored.context_menu_enabled);
         assert!(restored.verify_output_integrity);
+        assert!(restored.onboarding_tour_seen);
+        assert_eq!(restored.onboarding_tour_install_id.as_deref(), Some("install-2026-a"));
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 }
